@@ -2493,7 +2493,7 @@ class PeripheralFactory:
             else "STM32USBDeviceDevFs"
         )
 
-        _use_header("stm32_usb_dev.hpp")
+        _use_header("stm32_usb_otg.hpp" if is_otg else "stm32_usb_fsdev.hpp")
         _use_header("cdc_uart.hpp")
         if is_otg:
             vector = _otg_vector(name, config)
@@ -2631,10 +2631,12 @@ _HEADER_NAMES = {
     "stm32_pwm.hpp": ("STM32PWM",),
     "stm32_spi.hpp": ("STM32SPI",),
     "stm32_uart.hpp": ("STM32UART",),
-    "stm32_usb_dev.hpp": (
-        "STM32USBDeviceDevFs",
+    "stm32_usb_fsdev.hpp": ("STM32USBDeviceDevFs",),
+    "stm32_usb_otg.hpp": (
         "STM32USBDeviceOtgFS",
         "STM32USBDeviceOtgHS",
+        "STM32USBDeviceOtgHS1",
+        "STM32USBDeviceOtgHS2",
         "STM32USBOtgDevice",
     ),
     "stm32_watchdog.hpp": ("STM32Watchdog",),
