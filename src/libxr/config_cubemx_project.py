@@ -246,7 +246,12 @@ CMakeFiles/**
 GITATTRIBUTES_COMMENT = (
     "# Text files are LF in the repository; the working tree follows the platform."
 )
-GITATTRIBUTES_LINES = ("* text=auto", "*.sh text eol=lf", "*.bat text eol=crlf")
+GITATTRIBUTES_LINES = (
+    "* text=auto",
+    "*.sh text eol=lf",
+    "*.bat text eol=crlf",
+    "*.cmd text eol=lf",
+)
 
 
 def create_gitattributes_file(project_dir):

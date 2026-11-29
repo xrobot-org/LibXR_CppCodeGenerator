@@ -378,8 +378,12 @@ class PeripheralObjects(GeneratorTestCase):
         # 高速时数据端点每个槽至少 512 字节；speed 为 *_HIGH_IN_FULL 时以全速枚举。
         # At high speed each slot of a data endpoint is at least 512 bytes; with speed
         # *_HIGH_IN_FULL the device enumerates at full speed.
-        for speed, high, size in (("", "true", 1024), ("PCD_SPEED_HIGH_IN_FULL", "false", 128)):
+        for speed, high, size, ep0_enum in (
+            ("", "true", 1024, "SIZE_64"),
+            ("PCD_SPEED_HIGH_IN_FULL", "false", 128, "SIZE_8"),
+        ):
             with self.subTest(speed=speed):
+                self.setUp()
                 ioc = {"Role": "Device", "VirtualMode": "Device_HS"}
                 if speed:
                     ioc["speed"] = speed
@@ -387,6 +391,7 @@ class PeripheralObjects(GeneratorTestCase):
                 self.assertIn(f"usb_otg_hs_ep1_in_buf[{size}];\n", code)
                 self.assertIn(f"usb_otg_hs_ep1_out_buf[{size}];\n", code)
                 self.assertIn(f"{{STM32USBOtgDevice::Phy::ULPI, false, false, {high}}}", code)
+                self.assertIn(f"USB::DeviceDescriptor::PacketSize0::{ep0_enum},", code)
 
     def test_the_embedded_high_speed_phy_runs_at_high_speed(self):
         # STM32F723 这类芯片的 OTG_HS 内置高速 PHY，CubeMX 的模式为 Internal_Phy_Device。
@@ -429,10 +434,7 @@ class PeripheralObjects(GeneratorTestCase):
         )
         code = self.generate(project)
         self.assertIn(
-            'extern "C" void OTG_HS_IRQHandler(void)\n'
-            "{\n"
-            "  STM32USBOtgDevice::Dispatch(USB_OTG_HS);\n"
-            "}\n"
+            'extern "C" void OTG_HS_IRQHandler(void) { STM32USBOtgDevice::Dispatch(USB_OTG_HS); }\n'
             "\n"
             'extern "C" void app_main(void)\n',
             code,
@@ -645,14 +647,14 @@ class PeripheralObjects(GeneratorTestCase):
         self,
     ):
         # FSDEV/DRD 的 RX/TX 列表按端点号从 EP0 起，每项 {槽内存, PMA 字节数}：第 i 路 CDC
-        # 的数据端点是 EP(2i+1)（IN 与 OUT 同号）、通知端点是 EP(2i+2)，数据 OUT 在 OUT 侧按
-        # 顺序占号为 EP(i+1)。
+        # 的数据端点共用 EP(2i+1)（IN 与 OUT 同号），通知端点在 EP(2i+2)，不用的偶号 OUT 传
+        # {{nullptr, 0}, 0} 跳过，数据端点 PMA 上限为单包 64 字节。
         # On FSDEV/DRD the RX/TX lists run from EP0 with {slot memory, PMA bytes} each: CDC
-        # i has its data endpoints on EP(2i+1) (IN and OUT sharing the number), its
-        # notification endpoint on EP(2i+2), and the data OUT endpoints number themselves in
-        # order as EP(i+1).
+        # i shares odd EP(2i+1) for data IN and OUT, puts notification IN on EP(2i+2), skips
+        # unused even OUT indices with {{nullptr, 0}, 0}, and caps bulk PMA at one 64 B packet.
         generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {
             "enable": True,
+            "rx_buffer_size": 512,
             "cdc": [{}, {"queue_size": 5}],
         }
         project = self.project(
@@ -661,19 +663,313 @@ class PeripheralObjects(GeneratorTestCase):
             family="STM32H5",
         )
         code = self.generate(project)
+        self.assertIn("alignas(32) static uint8_t usb_fs_ep3_out_buf[512];\n", code)
         self.assertIn(
             "  static USB::CDCUart usb_fs_cdc2(USB::Endpoint::EPNumber::EP3,\n"
-            "                                  USB::Endpoint::EPNumber::EP2,\n"
+            "                                  USB::Endpoint::EPNumber::EP3,\n"
             "                                  USB::Endpoint::EPNumber::EP4, 128, 128, 5);\n"
-            "  static STM32USBDeviceDevFs usb_fs(\n"
-            "      {{usb_fs_ep0_out_buf, 8}, {usb_fs_ep1_out_buf, 128}, {usb_fs_ep2_out_buf, 128}},\n"
-            "      {{usb_fs_ep0_in_buf, 8},\n"
-            "       {usb_fs_ep1_in_buf, 128},\n"
-            "       {usb_fs_ep2_in_buf, 16},\n"
-            "       {usb_fs_ep3_in_buf, 128},\n"
-            "       {usb_fs_ep4_in_buf, 16}},\n",
+            "  static STM32USBDeviceDevFs usb_fs({{usb_fs_ep0_out_buf, 8},\n"
+            "                                     {usb_fs_ep1_out_buf, 64},\n"
+            "                                     {{nullptr, 0}, 0},\n"
+            "                                     {usb_fs_ep3_out_buf, 64}},\n"
+            "                                    {{usb_fs_ep0_in_buf, 8},\n"
+            "                                     {usb_fs_ep1_in_buf, 64},\n"
+            "                                     {usb_fs_ep2_in_buf, 16},\n"
+            "                                     {usb_fs_ep3_in_buf, 64},\n"
+            "                                     {usb_fs_ep4_in_buf, 16}},\n",
             code,
         )
+
+    def test_high_speed_otg_raises_rx_and_tx_fifos_and_aligns_rx(self):
+        code = self.generate(self.usb_otg_hs({"Role": "Device", "VirtualMode": "Device_HS"}))
+        self.assertIn(
+            "      {STM32USBOtgDevice::Phy::ULPI, false, false, true}, 588,\n",
+            code,
+        )
+        self.assertIn("usb_otg_hs_ep0_in_buf[64];\n", code)
+        self.assertIn("      {{usb_otg_hs_ep0_in_buf, 64},\n", code)
+        self.assertIn("       {usb_otg_hs_ep1_in_buf, 512},\n", code)
+        self.assertIn("       {usb_otg_hs_ep2_in_buf, 64}},\n", code)
+        self.assertIn("USB::DeviceDescriptor::PacketSize0::SIZE_64,", code)
+        settings = generator.libxr_settings["USB"]["usb_otg_hs"]
+        self.assertEqual(
+            (settings["ep0_packet_size"], settings["tx_fifo_size"], settings["rx_fifo_size"]),
+            (64, 512, 588),
+        )
+
+    def test_h7_usb_dtcm_warning_only_for_otg_dma(self):
+        # Non-DMA OTG FIFO and FSDEV access endpoint buffers only from CPU: no DTCM warning.
+        for instance, instance_cfg in (
+            ("USB_OTG_HS", {"Role": "Device"}),
+            ("USB", {"Role": "Device", "PCDHandle": "hpcd_USB_DRD_FS"}),
+        ):
+            with self.subTest(instance=instance):
+                self.setUp()
+                key = "usb_otg_hs" if instance == "USB_OTG_HS" else "usb_fs"
+                generator.libxr_settings.setdefault("USB", {})[key] = {"enable": True}
+                proj = self.project(
+                    peripherals={"USB": {instance: instance_cfg}},
+                    mcu="STM32H723VGT6",
+                    family="STM32H7",
+                )
+                with self.assertNoLogs(level="WARNING"):
+                    self.generate(proj)
+        # With OTG internal DMA enabled and empty dma_section, DTCMRAM warning fires.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_hs"] = {"enable": True}
+        proj_dma = self.project(
+            peripherals={
+                "USB": {
+                    "USB_OTG_HS": {
+                        "Role": "Device",
+                        "profiles": {
+                            "Device_Only_FS": {
+                                "VirtualMode": "Device_Only_FS",
+                                "dma_enable": "ENABLE",
+                            }
+                        },
+                    }
+                }
+            },
+            mcu="STM32H723VGT6",
+            family="STM32H7",
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self.generate(proj_dma)
+        self.assertTrue(any("USB.usb_otg_hs" in line and "DTCMRAM" in line for line in logs.output))
+
+    def test_usb_vectors_for_wba_fsdev_and_missing_recorded_nvic(self):
+        # WBA uses USB_OTG_HS_IRQHandler.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_hs"] = {"enable": True}
+        wba = self.project(
+            peripherals={
+                "USB": {
+                    "USB_OTG_HS": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {"USB_OTG_HS_IRQn": {"Enabled": True, "Handler": False}},
+                    }
+                }
+            },
+            mcu="STM32WBA65RI",
+            family="STM32WBA",
+        )
+        self.assertIn('extern "C" void USB_OTG_HS_IRQHandler(void)', self.generate(wba))
+
+        # CodeGenRecorded with missing main IRQ warns loudly and still emits fallback Handler.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_hs"] = {"enable": True}
+        missing = self.project(
+            peripherals={
+                "USB": {
+                    "USB_OTG_HS": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {
+                            "OTG_HS_EP1_IN_IRQn": {"Enabled": True, "Handler": False},
+                        },
+                    }
+                }
+            },
+            mcu="STM32H723VGT6",
+            family="STM32H7",
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            missing_code = self.generate(missing)
+        self.assertTrue(any("OTG_HS_IRQn is not enabled" in line for line in logs.output))
+        self.assertIn('extern "C" void OTG_HS_IRQHandler(void)', missing_code)
+        self.assertIn('extern "C" void OTG_HS_EP1_IN_IRQHandler(void)', missing_code)
+
+        # Total OTG FIFO RAM budget check: F4 OTG_FS limit is 1280 B, H7 OTG_FS limit is 4096 B.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {
+            "enable": True,
+            "tx_fifo_size": 512,
+            "cdc": [{}, {}],
+        }
+        f4_overflow = self.project(
+            peripherals={"USB": {"USB_OTG_FS": {"Role": "Device"}}},
+            mcu="STM32F446ZET6",
+            family="STM32F4",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "libxr_config.yaml: USB.usb_otg_fs uses 1472 bytes of OTG FIFO RAM across RX (256), "
+            "EP0 and 2 CDC(s), exceeding the 1280-byte controller limit",
+        ):
+            self.generate(f4_overflow)
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {
+            "enable": True,
+            "tx_fifo_size": 512,
+            "cdc": [{}, {}],
+        }
+        h7_ok = self.project(
+            peripherals={"USB": {"USB_OTG_FS": {"Role": "Device"}}},
+            mcu="STM32H723VGT6",
+            family="STM32H7",
+        )
+        self.assertIn("STM32USBDeviceOtgFS usb_otg_fs(", self.generate(h7_ok))
+
+        # F3 remapped LP + HP vs unremapped F302 shared CAN/USB.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f3_remap = self.project(
+            peripherals={
+                "USB": {
+                    "USB": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "UsbItRemap": True,
+                        "Vectors": {
+                            "USB_LP_IRQn": {"Enabled": True, "Handler": False},
+                            "USB_HP_IRQn": {"Enabled": True, "Handler": False},
+                            "USB_LP_CAN_RX0_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F302CBT6",
+            family="STM32F3",
+        )
+        code = self.generate(f3_remap)
+        self.assertIn('extern "C" void USB_LP_IRQHandler(void)', code)
+        self.assertIn('extern "C" void USB_HP_IRQHandler(void)', code)
+        self.assertNotIn("USB_LP_CAN_RX0_IRQHandler", code)
+
+        # U5 must select USB_IRQn even when PCDHandle is hpcd_USB_DRD_FS.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        u5_drd = self.project(
+            peripherals={
+                "USB": {
+                    "USB_DRD_FS": {
+                        "Role": "Device",
+                        "PCDHandle": "hpcd_USB_DRD_FS",
+                        "CodeGenRecorded": True,
+                        "Vectors": {"USB_IRQn": {"Enabled": True, "Handler": False}},
+                    }
+                }
+            },
+            mcu="STM32U535RETx",
+            family="STM32U5",
+        )
+        u5_code = self.generate(u5_drd)
+        self.assertIn('extern "C" void USB_IRQHandler(void)', u5_code)
+        self.assertNotIn("USB_DRD_FS_IRQHandler", u5_code)
+
+        # Enabled OTG WKUP without a CubeMX handler is refused instead of ignoring EXTI clear.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {"enable": True}
+        wkup_proj = self.project(
+            peripherals={
+                "USB": {
+                    "USB_OTG_FS": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {
+                            "OTG_FS_IRQn": {"Enabled": True, "Handler": True},
+                            "OTG_FS_WKUP_IRQn": {"Enabled": True, "Handler": False},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F407IGH6",
+            family="STM32F4",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "USB_OTG_FS: OTG_FS_WKUP_IRQn is enabled in CubeMX NVIC without an IRQ handler; "
+            "disable OTG_FS_WKUP_IRQn in CubeMX NVIC or run `libxr stm32 sync`",
+        ):
+            self.generate(wkup_proj)
+
+        # Per-controller OTG CDC limit matches USB_OTG_*_MAX_IN_ENDPOINTS / stm32_usb_otg.cpp.
+        for instance, mcu, family, cdc_cnt, msg in (
+            (
+                "USB_OTG_HS",
+                "STM32H723VGT6",
+                "STM32H7",
+                5,
+                "4-CDC limit of USB_OTG_HS (9 endpoints)",
+            ),
+            (
+                "USB_OTG_HS",
+                "STM32F407IGH6",
+                "STM32F4",
+                3,
+                "2-CDC limit of USB_OTG_HS (6 endpoints)",
+            ),
+            (
+                "USB_OTG_FS",
+                "STM32F407IGH6",
+                "STM32F4",
+                2,
+                "1-CDC limit of USB_OTG_FS (4 endpoints)",
+            ),
+            (
+                "USB_OTG_FS",
+                "STM32F446ZET6",
+                "STM32F4",
+                3,
+                "2-CDC limit of USB_OTG_FS (6 endpoints)",
+            ),
+            (
+                "USB_OTG_FS",
+                "STM32F105RBT6",
+                "STM32F1",
+                2,
+                "1-CDC limit of USB_OTG_FS (4 endpoints)",
+            ),
+        ):
+            with self.subTest(instance=instance, family=family, cdc_cnt=cdc_cnt):
+                self.setUp()
+                generator.libxr_settings.setdefault("USB", {})[instance.lower()] = {
+                    "enable": True,
+                    "rx_fifo_size": 512,
+                    "cdc": [{}] * cdc_cnt,
+                }
+                proj = self.project(
+                    peripherals={"USB": {instance: {"Role": "Device"}}},
+                    mcu=mcu,
+                    family=family,
+                )
+                with self.assertRaises(LibXRConfigError) as ctx:
+                    self.generate(proj)
+                self.assertIn(msg, str(ctx.exception))
+
+        # 512-byte FSDEV PMA (F103): 3 CDCs with EP0=8 fits (504 B), EP0=16 overflows (520 B).
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {
+            "enable": True,
+            "ep0_packet_size": 8,
+            "cdc": [{}] * 3,
+        }
+        f103_ok = self.project(
+            peripherals={"USB": {"USB": {"Role": "Device"}}},
+            mcu="STM32F103C8Tx",
+            family="STM32F1",
+        )
+        self.assertIn("usb_fs_cdc3", self.generate(f103_ok))
+
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {
+            "enable": True,
+            "ep0_packet_size": 16,
+            "cdc": [{}] * 3,
+        }
+        f103_over = self.project(
+            peripherals={"USB": {"USB": {"Role": "Device"}}},
+            mcu="STM32F103C8Tx",
+            family="STM32F1",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "libxr_config.yaml: USB.usb_fs uses 520 bytes of PMA across BTABLE, EP0 (16) and 3 "
+            "CDC(s), exceeding the 512-byte controller limit",
+        ):
+            self.generate(f103_over)
 
     def test_the_terminal_can_use_any_cdc(self):
         project = self.usb_otg_hs(cdc=[{}, {}])
@@ -784,18 +1080,43 @@ class PeripheralObjects(GeneratorTestCase):
                 [{}] * 4,
                 256,
                 "USB.usb_otg_hs.rx_fifo_size 256 is too small for 4 CDCs; the receive FIFO needs "
-                "64 bytes for EP0 and for the OUT endpoint of each CDC, 320 in all",
+                "320 bytes in all",
+            ),
+            (
+                [{}],
+                128,
+                "USB.usb_otg_hs.rx_fifo_size 128 is too small for 1 CDCs; the receive FIFO needs "
+                "140 bytes in all",
             ),
         ):
-            with self.subTest(cdc=len(cdc)):
+            with self.subTest(cdc=len(cdc), rx_fifo_size=rx_fifo_size):
                 self.setUp()
                 project = self.usb_otg_hs(cdc=cdc, rx_fifo_size=rx_fifo_size)
                 with self.assertRaisesMessage(LibXRConfigError, f"libxr_config.yaml: {problem}"):
                     self.generate(project)
         self.setUp()
-        self.assertIn(
-            "usb_otg_hs_cdc4", self.generate(self.usb_otg_hs(cdc=[{}] * 4, rx_fifo_size=320))
+        generator.libxr_settings["USB"] = {
+            "usb_otg_hs": {"enable": True, "rx_fifo_size": 320, "cdc": [{}] * 4}
+        }
+        h7_4cdc = self.project(
+            peripherals={"USB": {"USB_OTG_HS": {"Role": "Device"}}},
+            mcu="STM32H723VGT6",
+            family="STM32H7",
         )
+        self.assertIn("usb_otg_hs_cdc4", self.generate(h7_4cdc))
+        # FSDEV/DRD holds at most 3 CDCs (EP1..EP6).
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True, "cdc": [{}] * 4}
+        fs_proj = self.project(
+            peripherals={"USB": {"USB": {"Role": "Device", "PCDHandle": "hpcd_USB_DRD_FS"}}},
+            mcu="STM32H503RBT6",
+            family="STM32H5",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "libxr_config.yaml: USB.usb_fs.cdc lists 4 CDCs, but the endpoint numbers hold 3",
+        ):
+            self.generate(fs_proj)
 
     def usb_fs(self, role):
         """启用 usb_fs 的 STM32H503 工程数据；USB 实例的角色和 PCD 句柄是 parse 读出的值。

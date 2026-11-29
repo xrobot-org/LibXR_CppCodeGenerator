@@ -489,24 +489,29 @@ class SetupProject(GeneratorTestCase):
         self.assertEqual(
             (self.root / ".gitattributes").read_text(encoding="utf-8"),
             "# Text files are LF in the repository; the working tree follows the platform.\n"
-            "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n",
+            "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n*.cmd text eol=lf\n",
         )
 
     def test_an_existing_gitattributes_only_gets_the_missing_lines(self):
         path = self.root / ".gitattributes"
         for before, after in (
-            ("* text=auto\n", "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n"),
+            (
+                "* text=auto\n",
+                "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n*.cmd text eol=lf\n",
+            ),
             (
                 "*.png binary\n* text=auto",
-                "*.png binary\n* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n",
+                "*.png binary\n* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n"
+                "*.cmd text eol=lf\n",
             ),
             (
                 "* text=auto\r\n*.png binary\r\n",
-                "* text=auto\r\n*.png binary\r\n*.sh text eol=lf\r\n*.bat text eol=crlf\r\n",
+                "* text=auto\r\n*.png binary\r\n*.sh text eol=lf\r\n*.bat text eol=crlf\r\n"
+                "*.cmd text eol=lf\r\n",
             ),
             (
-                "# mine\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
-                "# mine\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
+                "# mine\n*.cmd text eol=lf\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
+                "# mine\n*.cmd text eol=lf\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
             ),
         ):
             with self.subTest(before=before):

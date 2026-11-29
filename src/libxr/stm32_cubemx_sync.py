@@ -88,7 +88,10 @@ HOOK_SH_TEXT = """#!/bin/sh
 # Written by `libxr stm32 setup`.
 cd "$(dirname "$0")/.." || exit 1
 mkdir -p .libxr
-for py in ${LIBXR_PYTHON:-} python3 python; do
+if [ -n "${LIBXR_PYTHON:-}" ] && command -v "$LIBXR_PYTHON" >/dev/null 2>&1 && "$LIBXR_PYTHON" -c "import libxr.stm32_cubemx_sync" >/dev/null 2>&1; then
+  exec "$LIBXR_PYTHON" -m libxr stm32 sync --after-cubemx -d .
+fi
+for py in python3 python; do
   if command -v "$py" >/dev/null 2>&1 && "$py" -c "import libxr.stm32_cubemx_sync" >/dev/null 2>&1; then
     exec "$py" -m libxr stm32 sync --after-cubemx -d .
   fi
@@ -175,19 +178,38 @@ def otg_ioc_edits(text: str, instances: Iterable[str]) -> tuple[str, list[str]]:
                         )
                     )
             text = text[: match.start(1)] + ",".join(entries) + text[match.end(1) :]
-        irq = f"{name[len('USB_') :]}_IRQn"
-        nvic = _line_pattern(f"NVIC.{irq}").search(text)
-        if nvic:
-            fields = nvic.group(1).split("\\:")
+        stem = name[len("USB_") :]
+        main_irq_re = re.compile(rf"(?:USB_)?{re.escape(stem)}_IRQn")
+        irq_pattern = re.compile(
+            rf"^NVIC\.((?:USB_)?{re.escape(stem)}(?:_\w+)?_IRQn)=([^\r\n]*)", re.MULTILINE
+        )
+        pos = 0
+        out = []
+        for match in irq_pattern.finditer(text):
+            out.append(text[pos : match.start(2)])
+            irq = match.group(1)
+            fields = match.group(2).split("\\:")
+            is_secondary = not main_irq_re.fullmatch(irq)
+            if is_secondary and fields and fields[0] != "false":
+                fields[0] = "false"
+                changes.append(
+                    tr(
+                        f"{irq}: disabled in NVIC (main IRQ only)",
+                        f"{irq}：已在 NVIC 中关闭（仅保留主中断）",
+                    )
+                )
             if len(fields) > 5 and fields[5] != "false":
                 fields[5] = "false"
-                text = text[: nvic.start(1)] + "\\:".join(fields) + text[nvic.end(1) :]
                 changes.append(
                     tr(
                         f"{irq}: the IRQ handler is not generated",
                         f"{irq}：不生成中断函数",
                     )
                 )
+            out.append("\\:".join(fields))
+            pos = match.end(2)
+        out.append(text[pos:])
+        text = "".join(out)
     return text, changes
 
 

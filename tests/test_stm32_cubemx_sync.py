@@ -53,6 +53,21 @@ class IocChanges(TestCase):
         # A second run changes nothing.
         self.assertEqual(cubemx_sync.otg_ioc_edits(text, ["USB_OTG_FS"]), (text, []))
 
+    def test_otg_ioc_edits_disables_secondary_and_wba_handlers(self):
+        ioc = (
+            "NVIC.OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
+            "NVIC.OTG_HS_EP1_IN_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
+            "NVIC.OTG_HS_EP1_OUT_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
+            "NVIC.OTG_HS_WKUP_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
+            "NVIC.USB_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
+        )
+        updated, changes = cubemx_sync.otg_ioc_edits(ioc, ["USB_OTG_HS"])
+        self.assertEqual(len(changes), 8)
+        for main_key in ("OTG_HS_IRQn", "USB_OTG_HS_IRQn"):
+            self.assertIn(f"NVIC.{main_key}=true\\:5\\:0\\:false\\:false\\:false\\:", updated)
+        for sub_key in ("OTG_HS_EP1_IN_IRQn", "OTG_HS_EP1_OUT_IRQn", "OTG_HS_WKUP_IRQn"):
+            self.assertIn(f"NVIC.{sub_key}=false\\:5\\:0\\:false\\:false\\:false\\:", updated)
+
     def test_the_post_generation_script_is_registered_once(self):
         text, other = cubemx_sync.set_after_script(IOC, cubemx_sync.HOOK_CMD)
         self.assertIsNone(other)
@@ -96,10 +111,23 @@ class HookScripts(TestCase):
         # The comment at the end absorbs the carriage return of a CRLF checkout.
         self.assertTrue(first.endswith(" #"))
 
+    def test_sh_quotes_libxr_python_with_spaces(self):
+        self.assertIn('command -v "$LIBXR_PYTHON"', cubemx_sync.HOOK_SH_TEXT)
+        self.assertIn(
+            'exec "$LIBXR_PYTHON" -m libxr stm32 sync --after-cubemx -d .', cubemx_sync.HOOK_SH_TEXT
+        )
+        self.assertNotIn("for py in ${LIBXR_PYTHON:-}", cubemx_sync.HOOK_SH_TEXT)
+
     @unittest.skipUnless(shutil.which("sh"), "sh is not available")
     def test_sh_reports_a_missing_libxr_in_the_log(self):
         with tempfile.TemporaryDirectory() as directory:
             os.makedirs(os.path.join(directory, "cmake"))
+            bin_dir = os.path.join(directory, "bin")
+            os.makedirs(bin_dir)
+            for cmd in ("sh", "dirname", "mkdir", "cat"):
+                found = shutil.which(cmd)
+                if found:
+                    os.symlink(found, os.path.join(bin_dir, cmd))
             for relative, text in (
                 (cubemx_sync.HOOK_CMD, cubemx_sync.HOOK_CMD_TEXT),
                 (cubemx_sync.HOOK_SH, cubemx_sync.HOOK_SH_TEXT),
@@ -111,7 +139,7 @@ class HookScripts(TestCase):
                 cwd=directory,
                 capture_output=True,
                 text=True,
-                env={"PATH": os.path.dirname(shutil.which("sh")), "LIBXR_PYTHON": ""},
+                env={"PATH": bin_dir, "LIBXR_PYTHON": ""},
             )
             self.assertEqual(result.returncode, 1)
             log = Path(directory, cubemx_sync.SYNC_LOG).read_text(encoding="utf-8")

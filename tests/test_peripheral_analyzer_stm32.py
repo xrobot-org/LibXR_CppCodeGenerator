@@ -530,6 +530,7 @@ class UsbRoles(TestCase):
                             "VirtualMode": mode,
                             "Role": role,
                             "PCDHandle": "hpcd_USB_DRD_FS",
+                            "CodeGenRecorded": True,
                         }
                     },
                 )
@@ -543,7 +544,10 @@ class UsbRoles(TestCase):
         ioc = "Mcu.Family=STM32G0\nMcu.CPN=STM32G0B1CBU6\nMcu.IP0=USB_DRD_FS\n"
         with self.assertLogs(level="WARNING"):
             usb = self.parse("", ioc)["Peripherals"]["USB"]
-        self.assertEqual(usb, {"USB_DRD_FS": {"PCDHandle": "hpcd_USB_DRD_FS"}})
+        self.assertEqual(
+            usb,
+            {"USB_DRD_FS": {"PCDHandle": "hpcd_USB_DRD_FS", "CodeGenRecorded": True}},
+        )
 
     def test_the_mode_of_a_profile_gives_the_role(self):
         # fixtures.IOC 中 USB_OTG_HS 只在 Device_Only_FS profile 下写了 VirtualMode。
@@ -557,6 +561,7 @@ class UsbRoles(TestCase):
                 "profiles": {"Device_Only_FS": {"VirtualMode": "Device_Only_FS"}},
                 "InitCalled": False,
                 "InitStatic": False,
+                "CodeGenRecorded": True,
             },
         )
         self.assertEqual(usb["USB_OTG_FS"]["Role"], "Device")
@@ -587,6 +592,38 @@ class UsbRoles(TestCase):
                 "OTG_FS_IRQn": {"Enabled": True, "Handler": False},
                 "OTG_FS_WKUP_IRQn": {"Enabled": True, "Handler": True},
             },
+        )
+
+    def test_fsdev_and_wba_record_vectors_and_remap(self):
+        ioc_f3 = (
+            "Mcu.Family=STM32F3\n"
+            "Mcu.CPN=STM32F302CBT6\n"
+            "Mcu.IP0=USB\n"
+            "USB.IPParameters=VirtualMode\n"
+            "USB.VirtualMode=Device_Only\n"
+            "SYSCFG.USB_IT_RMP=SYSCFG_USB_IT_RMP_ENABLE\n"
+            "NVIC.USB_LP_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\n"
+            "NVIC.USB_HP_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+            "NVIC.USB_LP_CAN_RX0_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_f3 = self.parse("", ioc_f3)["Peripherals"]["USB"]["USB"]
+        self.assertTrue(usb_f3["CodeGenRecorded"])
+        self.assertTrue(usb_f3["UsbItRemap"])
+        self.assertIn("USB_LP_IRQn", usb_f3["Vectors"])
+
+        ioc_wba = (
+            "Mcu.Family=STM32WBA\n"
+            "Mcu.CPN=STM32WBA65RI\n"
+            "Mcu.IP0=USB_OTG_HS\n"
+            "USB_OTG_HS.IPParameters=VirtualMode\n"
+            "USB_OTG_HS.VirtualMode=Device_Only\n"
+            "NVIC.USB_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_wba = self.parse("", ioc_wba)["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(
+            usb_wba["Vectors"], {"USB_OTG_HS_IRQn": {"Enabled": True, "Handler": False}}
         )
 
 

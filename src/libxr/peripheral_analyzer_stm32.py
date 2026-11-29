@@ -1256,6 +1256,23 @@ class USBParser(PeripheralParser):
                 cfg["PCDHandle"] = "hpcd_USB_DRD_FS"
             if usb_name.startswith("USB_OTG_"):
                 self._record_otg_code_generation(usb_name, cfg)
+            elif usb_name in ("USB", "USB_DRD_FS"):
+                self._record_fsdev_vectors(cfg)
+
+    _FSDEV_IRQS = frozenset(
+        {
+            "USB_LP_CAN1_RX0_IRQn",
+            "USB_HP_CAN1_TX_IRQn",
+            "USB_LP_CAN_RX0_IRQn",
+            "USB_HP_CAN_TX_IRQn",
+            "USB_LP_IRQn",
+            "USB_HP_IRQn",
+            "USB_UCPD1_2_IRQn",
+            "USB_FS_IRQn",
+            "USB_DRD_FS_IRQn",
+            "USB_IRQn",
+        }
+    )
 
     def _record_otg_code_generation(self, usb_name: str, cfg: dict) -> None:
         """记下 OTG 实例在 CubeMX 中的代码生成设置，供生成器检查。
@@ -1264,28 +1281,51 @@ class USBParser(PeripheralParser):
 
         InitCalled：main() 是否调用 MX_USB_OTG_*_PCD_Init()（Project Manager 中没有勾选 Do Not
         Generate Function Call）；InitStatic：该函数是否为 static。Vectors：该实例的每个 NVIC
-        中断（如 OTG_FS_IRQn、OTG_HS_EP1_OUT_IRQn）是否开启、是否生成 IRQ 处理函数；NVIC.<IRQ>
-        的第 1 项是开启，第 6 项是生成处理函数。
+        中断（如 OTG_FS_IRQn、OTG_HS_EP1_OUT_IRQn、WBA 的 USB_OTG_HS_IRQn）是否开启、是否生成
+        IRQ 处理函数；NVIC.<IRQ> 的第 1 项是开启，第 6 项是生成处理函数。CodeGenRecorded 表示已
+        从 .ioc 扫描代码生成设置（Vectors 为空时仍保留）。
         InitCalled: whether main() calls MX_USB_OTG_*_PCD_Init() (Do Not Generate Function Call
         is not set in the Project Manager); InitStatic: whether that function is static.
-        Vectors: for each NVIC interrupt of the instance (such as OTG_FS_IRQn or
-        OTG_HS_EP1_OUT_IRQn), whether it is enabled and whether its IRQ handler is generated;
-        field 1 of NVIC.<IRQ> is the enable and field 6 the handler generation.
+        Vectors: for each NVIC interrupt of the instance (such as OTG_FS_IRQn,
+        OTG_HS_EP1_OUT_IRQn or STM32WBA USB_OTG_HS_IRQn), whether it is enabled and whether its
+        IRQ handler is generated; field 1 of NVIC.<IRQ> is the enable and field 6 the handler
+        generation. CodeGenRecorded marks that the parser scanned these settings from the .ioc
+        file.
         """
         entries = [e for e in _init_functions(self.raw_map).get(usb_name, []) if e["generate"]]
         cfg["InitCalled"] = any(e["called"] for e in entries)
         cfg["InitStatic"] = any(e["static"] for e in entries)
+        cfg["CodeGenRecorded"] = True
         stem = usb_name[len("USB_") :]  # OTG_FS / OTG_HS
         vectors = {}
         for key, value in self.raw_map.items():
             root, _, irq = key.partition(".")
-            if root != "NVIC" or not re.fullmatch(rf"{stem}(_\w+)?_IRQn", irq):
+            if root != "NVIC" or not re.fullmatch(rf"(?:USB_)?{stem}(_\w+)?_IRQn", irq):
                 continue
             fields = str(value).replace("\\:", ":").split(":")
             vectors[irq] = {
                 "Enabled": fields[0] == "true",
                 "Handler": len(fields) > 5 and fields[5] == "true",
             }
+        cfg["Vectors"] = vectors
+
+    def _record_fsdev_vectors(self, cfg: dict) -> None:
+        """记下 FSDEV / DRD USB 实例的 NVIC 中断设置和 F3 USB 中断重映射标记。
+        Record the NVIC vector settings and the F3 USB interrupt remap flag for an FSDEV or DRD
+        USB instance.
+        """
+        cfg["CodeGenRecorded"] = True
+        vectors = {}
+        for key, value in self.raw_map.items():
+            root, _, irq = key.partition(".")
+            if root == "NVIC" and irq in self._FSDEV_IRQS:
+                fields = str(value).replace("\\:", ":").split(":")
+                vectors[irq] = {
+                    "Enabled": fields[0] == "true",
+                    "Handler": len(fields) > 5 and fields[5] == "true",
+                }
+            elif root == "SYSCFG" and "USB_IT_RMP" in irq and "ENABLE" in str(value).upper():
+                cfg["UsbItRemap"] = True
         cfg["Vectors"] = vectors
 
     def _ensure_usb_instance(self, usb_name: str) -> None:
