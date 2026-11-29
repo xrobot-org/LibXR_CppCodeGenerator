@@ -407,11 +407,15 @@ def sync(project_dir: str, after_cubemx: bool = False) -> int:
         yaml_path = os.path.join(project_dir, ".config.yaml")
         cpp_path = os.path.join(project_dir, "User", "app_main.cpp")
         use_xrobot = project_uses_xrobot(project_dir)
-        for _ in range(2):
+        parse_project(project_dir, yaml_path, summary=False)
+        managed_otg = generator_code_stm32.managed_otg_devices(yaml_path, os.path.dirname(cpp_path))
+        if apply_otg_settings(ioc_path, managed_otg):
             parse_project(project_dir, yaml_path, summary=False)
+        for _ in range(2):
             generator_code_stm32.generate(yaml_path, cpp_path, use_xrobot)
             if not apply_otg_settings(ioc_path, generator_code_stm32.otg_devices):
                 break
+            parse_project(project_dir, yaml_path, summary=False)
         integrate(project_dir)
         if os.path.exists(os.path.join(project_dir, HOOK_CMD)):
             for relative, text in ((HOOK_CMD, HOOK_CMD_TEXT), (HOOK_SH, HOOK_SH_TEXT)):

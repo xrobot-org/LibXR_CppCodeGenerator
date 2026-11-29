@@ -269,10 +269,11 @@ def generate_peripheral_instances(project_data: dict, use_xrobot: bool = False) 
     mcu = project_data.get("Mcu", {})
     family = str(mcu.get("Family") or "").strip().upper()
     mcu_type = str(mcu.get("Type") or "").strip().upper()
+    has_can = bool(project_data.get("Peripherals", {}).get("CAN"))
     for p_type, instances in project_data.get("Peripherals", {}).items():
         for instance_name, config in instances.items():
             kind, lines = PeripheralFactory.create(
-                p_type, instance_name, config, family=family, mcu=mcu_type
+                p_type, instance_name, config, family=family, mcu=mcu_type, has_can=has_can
             )
             if not lines:
                 continue
@@ -937,7 +938,6 @@ _USB_INSTANCES = {
     "USB": "USB_FS",
     "USB_FS": "USB_FS",
     "USB_DRD_FS": "USB_FS",
-    "USB_HS": "USB_HS",
     "USB_OTG_FS": "USB_OTG_FS",
     "USB_OTG_HS": "USB_OTG_HS",
 }
@@ -1104,10 +1104,10 @@ def _otg_vector(name: str, config: dict, family: str = "") -> list[str]:
     generated: list[str] = []
     if not main.get("Handler"):
         generated += _irq_vector_lines(handler, f"STM32USBOtgDevice::Dispatch({name});")
-    # 若 CubeMX 仍开启了 EP1_IN/EP1_OUT/WKUP 等副中断却未生成 Handler，也为其补上 Dispatch 转发，
-    # 避免进入 Default_Handler。
-    # If secondary OTG IRQs (EP1_IN/EP1_OUT/WKUP) remain enabled without CubeMX handlers, emit
-    # Dispatch wrappers so they never hit Default_Handler.
+    # 若 CubeMX 仍开启了 EP1_IN/EP1_OUT 等副中断却未生成 Handler，为其补上 Dispatch 转发；
+    # 若开启了无 Handler 的 WKUP 副中断则拒绝生成，避免未清 EXTI 挂起位导致重入。
+    # Emit Dispatch wrappers for enabled secondary OTG IRQs (such as EP1_IN/EP1_OUT) that lack
+    # CubeMX handlers; refuse enabled WKUP IRQs without handlers since EXTI is not cleared.
     if vectors:
         for irq in sorted(vectors):
             if irq == main_irq:
@@ -1495,6 +1495,7 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
         )
         cfg["ep0_packet_size"] = 8
     is_otg = name.startswith("USB_OTG_")
+    rx_fifo_defaulted = "rx_fifo_size" not in cfg
     defaults = {
         "tx_buffer_size": 128,
         "rx_buffer_size": 128,
@@ -1518,7 +1519,7 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
         "tx_fifo_size",
     ):
         _integer(f"{prefix}.{key}", cfg[key])
-    _check_cdc(prefix, cfg, is_otg)
+    _check_cdc(prefix, cfg, is_otg, rx_fifo_defaulted)
     for key in ("vid", "pid"):
         _integer(f"{prefix}.{key}", cfg[key], 0, 0xFFFF)
     bcd = _integer(f"{prefix}.bcd", cfg["bcd"], 0, 0xFFFF)
@@ -1620,7 +1621,7 @@ def _convert_legacy_cdc(prefix: str, cfg: dict) -> None:
     )
 
 
-def _check_cdc(prefix: str, cfg: dict, is_otg: bool) -> None:
+def _check_cdc(prefix: str, cfg: dict, is_otg: bool, rx_fifo_defaulted: bool = False) -> None:
     """检查 cdc 列表并给每项补上默认值：非空列表，每项是映射，各值是正整数。
     Check the cdc list and give each item its defaults: a non-empty list whose items are
     mappings with positive integer values.
@@ -1629,15 +1630,16 @@ def _check_cdc(prefix: str, cfg: dict, is_otg: bool) -> None:
     The optional interface is a string and gets no default.
 
     CDC 的路数不得超过端点号 EP1 到 EP15 能容纳的路数；OTG 设备的接收 FIFO 为 EP0 和每路 CDC 的
-    OUT 端点各留 64 字节。
+    OUT 端点各留 64 字节（加上 DWC2 状态字开销），未显式配置 rx_fifo_size 时自动提升到所需下限。
     The number of CDCs may not exceed what the endpoint numbers EP1 to EP15 hold; the receive
-    FIFO of an OTG device keeps 64 bytes for EP0 and for the OUT endpoint of each CDC.
+    FIFO of an OTG device keeps 64 bytes for EP0 and each CDC OUT endpoint plus DWC2 status
+    overhead, automatically raising a defaulted rx_fifo_size to the required minimum.
 
     Raises:
-        LibXRConfigError: cdc 不是非空列表、某项不是映射或某个值无效，路数过多，或 OTG 设备的
-            rx_fifo_size 太小。
+        LibXRConfigError: cdc 不是非空列表、某项不是映射或某个值无效，路数过多，或显式配置的
+            OTG rx_fifo_size 太小。
             cdc is not a non-empty list, an item is not a mapping or a value is invalid, there
-            are too many CDCs, or the rx_fifo_size of an OTG device is too small.
+            are too many CDCs, or an explicitly configured OTG rx_fifo_size is too small.
     """
     cdc = cfg["cdc"]
     key = f"{prefix}.cdc"
@@ -1661,16 +1663,22 @@ def _check_cdc(prefix: str, cfg: dict, is_otg: bool) -> None:
                 f"{libxr_config_origin}：{key} 列出了 {len(cdc)} 路 CDC，端点号最多容纳 {max_cdc} 路",
             )
         )
-    needed = _otg_min_rx_fifo(len(cdc), False)
-    if is_otg and _integer(f"{prefix}.rx_fifo_size", cfg["rx_fifo_size"]) < needed:
-        raise LibXRConfigError(
-            tr(
-                f"{libxr_config_origin}: {prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} is too "
-                f"small for {len(cdc)} CDCs; the receive FIFO needs {needed} bytes in all",
-                f"{libxr_config_origin}：{prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} 容不下 "
-                f"{len(cdc)} 路 CDC；接收 FIFO 至少需要 {needed} 字节",
-            )
-        )
+    if is_otg:
+        needed = _otg_min_rx_fifo(len(cdc), False)
+        rx_fifo = _integer(f"{prefix}.rx_fifo_size", cfg["rx_fifo_size"])
+        if rx_fifo < needed:
+            if rx_fifo_defaulted:
+                cfg["rx_fifo_size"] = needed
+            else:
+                raise LibXRConfigError(
+                    tr(
+                        f"{libxr_config_origin}: {prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} is "
+                        f"too small for {len(cdc)} CDCs; the receive FIFO needs {needed} bytes in "
+                        "all",
+                        f"{libxr_config_origin}：{prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} 容不下 "
+                        f"{len(cdc)} 路 CDC；接收 FIFO 至少需要 {needed} 字节",
+                    )
+                )
 
 
 # 有 L1 数据 cache 的 STM32 系列：Cortex-M7（F7、H7、H7RS）和 Cortex-M55（N6）。这些系列的 CMSIS
@@ -1912,12 +1920,10 @@ def _usb_buffer_plan(
 
 def _settle_usb_buffer(name: str, usb_cfg: dict, key: str, hardware: dict) -> int:
     """OTG 实例的数据端点缓冲区设置 key（tx_buffer_size 或 rx_buffer_size）实际分配的字节数；
-    与设置不同时写回 usb_cfg 并记录一条提示，libxr_config.yaml 随之写出分配的值。FSDEV 的
-    rx_buffer_size 同时是 PMA 的大小，不写回。
+    与设置不同时写回 usb_cfg 并记录一条提示，libxr_config.yaml 随之写出分配的值。
     The bytes actually allocated for the data endpoint buffer setting key (tx_buffer_size or
     rx_buffer_size) of an OTG instance; when they differ from the setting they are written back
-    to usb_cfg with a notice, so libxr_config.yaml shows the allocated value. The
-    rx_buffer_size of FSDEV is also the PMA size and is not written back.
+    to usb_cfg with a notice, so libxr_config.yaml shows the allocated value.
     """
     configured = _integer(key, usb_cfg[key])
     allocated = _usb_data_buffer(configured, hardware.get("high_speed", False))
@@ -2020,10 +2026,20 @@ def _check_fsdev_pma(
     mcu: str,
     has_can: bool = False,
 ) -> tuple[int, int]:
-    """计算 FSDEV/DRD 单包数据 PMA 尺寸并校验总 PMA 占用（含 BTABLE 与 EP0）是否超出器件上限。
-    Compute single-packet FSDEV/DRD data PMA sizes and check total PMA usage (BTABLE + EP0 +
-    CDC bulk/interrupt buffers) against the device PMA limit; returns (pma_rx, pma_tx).
+    """计算 FSDEV/DRD 单包数据 PMA 尺寸并校验 F1 CAN 互斥及总 PMA 占用（含 BTABLE 与 EP0）。
+    Compute single-packet FSDEV/DRD data PMA sizes, reject STM32F1 FSDEV + CAN coexistence, and
+    check total PMA usage (BTABLE + EP0 + CDC bulk/interrupt buffers) against the device PMA
+    limit; returns (pma_rx, pma_tx).
     """
+    if family.upper() == "STM32F1" and has_can:
+        raise LibXRConfigError(
+            tr(
+                f"{libxr_config_origin}: USB.{name.lower()} cannot be enabled together with CAN "
+                "on STM32F1 FSDEV parts (shared packet SRAM)",
+                f"{libxr_config_origin}：STM32F1 的 FSDEV（USB.{name.lower()}）与经典 CAN 共用分组"
+                "缓冲 SRAM，不能同时启用",
+            )
+        )
     pma_tx = min(_usb_data_buffer(tx_buf_sz, False) // 2, 64)
     pma_rx = min(_usb_data_buffer(rx_buf_sz, False) // 2, 64)
     limit = _fsdev_pma_limit(family, mcu, has_can)
@@ -2326,7 +2342,8 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 hardware = _otg_hardware(name, instances[instance]) if is_otg else {}
                 cdcs = _cdc_items(usb_cfg)
                 mcu_info = project_data.get("Mcu", {})
-                family_name = mcu_info.get("Family", "")
+                family_name = str(mcu_info.get("Family") or "")
+                mcu_name = str(mcu_info.get("Type") or "")
                 if is_otg:
                     ep0 = _settle_otg_ep0(name, usb_cfg, hardware)
                     tx_sz = _settle_usb_buffer(name, usb_cfg, "tx_buffer_size", hardware)
@@ -2338,7 +2355,7 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                         hardware,
                         ep0,
                         family_name,
-                        mcu_info.get("Type", ""),
+                        mcu_name,
                     )
                 else:
                     has_can = bool(project_data.get("Peripherals", {}).get("CAN"))
@@ -2349,7 +2366,7 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                         tx_sz,
                         rx_sz,
                         family_name,
-                        mcu_info.get("Type", ""),
+                        mcu_name,
                         has_can,
                     )
                 plan = _usb_buffer_plan(
@@ -2455,14 +2472,21 @@ class PeripheralFactory:
     """
 
     @staticmethod
-    def create(p_type: str, instance: str, config: dict, family: str = "", mcu: str = "") -> tuple:
+    def create(
+        p_type: str,
+        instance: str,
+        config: dict,
+        family: str = "",
+        mcu: str = "",
+        has_can: bool = False,
+    ) -> tuple:
         """调用 p_type 对应的生成方法并返回 (种类, 各行)；类型名不区分大小写，没有对应方法时
         为 ("", [])。
         Call the generator method of p_type, case-insensitively, and return (kind, lines);
         ("", []) when the type has none.
         """
         if p_type.upper() == "USB":
-            return PeripheralFactory._generate_usb(instance, config, family, mcu)
+            return PeripheralFactory._generate_usb(instance, config, family, mcu, has_can=has_can)
         handler_map = {
             "ADC": PeripheralFactory._generate_adc,
             "DAC": PeripheralFactory._generate_dac,
@@ -2760,7 +2784,9 @@ class PeripheralFactory:
         )
 
     @staticmethod
-    def _generate_usb(instance: str, config: dict, family: str = "", mcu: str = "") -> tuple:
+    def _generate_usb(
+        instance: str, config: dict, family: str = "", mcu: str = "", has_can: bool = False
+    ) -> tuple:
         """生成 USB 设备对象及其 CDC 串口，并把最终的 USB 设置写入 libxr_settings。
         Generate the USB device object with its CDC serial ports and write the final USB
         settings to libxr_settings.
@@ -2825,15 +2851,7 @@ class PeripheralFactory:
         # _usb_settings() has checked these numbers; this only reads the integers.
         number = {
             key: _integer(key, inst_cfg[key], 0)
-            for key in (
-                "tx_buffer_size",
-                "rx_buffer_size",
-                "tx_fifo_size",
-                "rx_fifo_size",
-                "vid",
-                "pid",
-                "bcd",
-            )
+            for key in ("tx_buffer_size", "rx_buffer_size", "vid", "pid", "bcd")
         }
         tx_buf_sz = number["tx_buffer_size"]
         rx_buf_sz = number["rx_buffer_size"]
@@ -2956,7 +2974,7 @@ class PeripheralFactory:
             # {slot memory, PMA bytes}; bulk data copies one packet (<= 64 B) per PMA half,
             # and unused even OUT indices pass {{nullptr, 0}, 0} to skip.
             pma_rx, pma_tx = _check_fsdev_pma(
-                name, len(cdcs), ep0_sz, tx_buf_sz, rx_buf_sz, family, mcu
+                name, len(cdcs), ep0_sz, tx_buf_sz, rx_buf_sz, family, mcu, has_can=has_can
             )
             out_configs = [Braces(buffer("ep0_out_buf"), str(ep0_sz))]
             in_configs = [Braces(buffer("ep0_in_buf"), str(ep0_sz))]
@@ -4338,6 +4356,35 @@ def _name_libxr_config(output_dir: str, config_source: str) -> None:
         libxr_config_label = os.path.basename(path) or "libxr_config.yaml"
     else:
         libxr_config_label = relative.replace(os.sep, "/")
+
+
+def managed_otg_devices(input_path: str, output_dir: str, libxr_config: str = "") -> list[str]:
+    """在不触发代码生成的前提下，识别当前配置中由 LibXR 接管的非 Host 模式 OTG 实例名。
+    Return the normalized names of OTG instances managed by LibXR (non-Host and enabled under
+    effective settings, respecting CubeMX middleware defaults) without running code generation.
+    """
+    if not os.path.exists(input_path):
+        return []
+    reset_settings()
+    project_data = load_configuration(input_path)
+    load_libxr_config(output_dir, libxr_config)
+    _name_libxr_config(output_dir, libxr_config)
+    peripherals = project_data.get("Peripherals", {})
+    _default_usb_enables(peripherals)
+    managed: list[str] = []
+    for instance, config in peripherals.get("USB", {}).items():
+        name = _USB_INSTANCES.get((instance or "").upper())
+        if name is None or not name.startswith("USB_OTG_"):
+            continue
+        if _pcd_handle(instance, config) is None:
+            continue
+        inst_cfg = _settings("USB", name.lower())
+        if (
+            _flag(f"USB.{name.lower()}.enable", inst_cfg.setdefault("enable", False))
+            and name not in managed
+        ):
+            managed.append(name)
+    return managed
 
 
 def generate(

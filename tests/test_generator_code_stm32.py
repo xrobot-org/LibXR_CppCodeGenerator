@@ -1094,6 +1094,48 @@ class PeripheralObjects(GeneratorTestCase):
                 project = self.usb_otg_hs(cdc=cdc, rx_fifo_size=rx_fifo_size)
                 with self.assertRaisesMessage(LibXRConfigError, f"libxr_config.yaml: {problem}"):
                     self.generate(project)
+        # Omitting rx_fifo_size on 4-CDC 9-endpoint OTG raises default to 320 and stays idempotent.
+        self.setUp()
+        generator.libxr_settings["USB"] = {"usb_otg_hs": {"enable": True, "cdc": [{}] * 4}}
+        h7_4cdc_default = self.project(
+            peripherals={"USB": {"USB_OTG_HS": {"Role": "Device"}}},
+            mcu="STM32H723VGT6",
+            family="STM32H7",
+        )
+        self.assertIn("usb_otg_hs_cdc4", self.generate(h7_4cdc_default))
+        self.assertEqual(generator.libxr_settings["USB"]["usb_otg_hs"]["rx_fifo_size"], 320)
+        self.assertIn("usb_otg_hs_cdc4", self.generate(h7_4cdc_default))
+        self.assertEqual(generator.libxr_settings["USB"]["usb_otg_hs"]["rx_fifo_size"], 320)
+
+        # F1 FSDEV cannot coexist with classic CAN (shared packet SRAM), while F105 OTG can.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f103_can = self.project(
+            peripherals={"USB": {"USB": {"Role": "Device"}}, "CAN": {"CAN1": {}}},
+            mcu="STM32F103C8Tx",
+            family="STM32F1",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "libxr_config.yaml: USB.usb_fs cannot be enabled together with CAN on STM32F1 FSDEV "
+            "parts (shared packet SRAM)",
+        ):
+            self.generate(f103_can)
+        # Direct generate_peripheral_instances() checks F1 CAN mutex too.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        with self.assertRaises(LibXRConfigError):
+            generator.generate_peripheral_instances(f103_can)
+        # F105 OTG_FS + CAN1 is valid.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {"enable": True}
+        f105_can = self.project(
+            peripherals={"USB": {"USB_OTG_FS": {"Role": "Device"}}, "CAN": {"CAN1": {}}},
+            mcu="STM32F105RBT6",
+            family="STM32F1",
+        )
+        self.assertIn("STM32USBDeviceOtgFS usb_otg_fs(", self.generate(f105_can))
+
         self.setUp()
         generator.libxr_settings["USB"] = {
             "usb_otg_hs": {"enable": True, "rx_fifo_size": 320, "cdc": [{}] * 4}
@@ -1212,7 +1254,7 @@ class PeripheralObjects(GeneratorTestCase):
             logs.output,
             [
                 "WARNING:root:USB instance 'USB_XYZ' is not one the generator knows (USB, USB_FS, "
-                "USB_DRD_FS, USB_HS, USB_OTG_FS, USB_OTG_HS); no USB device is generated for it"
+                "USB_DRD_FS, USB_OTG_FS, USB_OTG_HS); no USB device is generated for it"
             ],
         )
 

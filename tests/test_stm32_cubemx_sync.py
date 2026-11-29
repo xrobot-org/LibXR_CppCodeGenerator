@@ -247,6 +247,38 @@ class FailedSync(TestCase):
             self.assertIn("missing Core/ directory", log)
             self.assertIn("python -m libxr stm32 sync", log.strip().splitlines()[-1])
 
+    def test_sync_heals_otg_wkup_without_handler_before_generate(self):
+        wkup_ioc = (
+            "#MicroXplorer Configuration settings - do not modify\r\n"
+            "Mcu.Family=STM32F4\r\n"
+            "Mcu.Name=STM32F407I(E-G)Hx\r\n"
+            "Mcu.CPN=STM32F407IGH6\r\n"
+            "Mcu.IP0=USB_OTG_FS\r\n"
+            "Mcu.IPNb=1\r\n"
+            "Mcu.UserName=STM32F407IGH6\r\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\r\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\r\n"
+            "NVIC.OTG_FS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
+            "NVIC.OTG_FS_WKUP_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\r\n"
+            "ProjectManager.functionlistsort=1-SystemClock_Config-RCC-false-HAL-false,"
+            "2-MX_USB_OTG_FS_PCD_Init-USB_OTG_FS-false-HAL-true\r\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Core" / "Src").mkdir(parents=True)
+            (root / "User").mkdir()
+            (root / "Board.ioc").write_text(wkup_ioc, encoding="utf-8")
+            (root / "CMakeLists.txt").write_text("project(Board)\n", encoding="utf-8")
+            with self.assertLogs(level="INFO"):
+                rc = cubemx_sync.sync(str(root), after_cubemx=False)
+            self.assertEqual(rc, 0)
+            healed = (root / "Board.ioc").read_text(encoding="utf-8")
+            self.assertIn(
+                "NVIC.OTG_FS_WKUP_IRQn=false\\:5\\:0\\:false\\:false\\:false\\:",
+                healed,
+            )
+            self.assertTrue((root / "User" / "app_main.cpp").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

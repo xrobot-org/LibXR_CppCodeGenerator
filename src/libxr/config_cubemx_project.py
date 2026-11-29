@@ -779,6 +779,10 @@ def setup_project(
 
     logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
     parse_project(project_dir, yaml_output, summary=False)
+    if apply_otg_settings(
+        ioc_file, generator_code_stm32.managed_otg_devices(yaml_output, user_path)
+    ):
+        parse_project(project_dir, yaml_output, summary=False)
 
     logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))
     generate(yaml_output, cpp_output, xrobot_enable)
