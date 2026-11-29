@@ -516,7 +516,7 @@ class PeripheralObjects(GeneratorTestCase):
             "      {usb_otg_hs_ep0_out_buf, usb_otg_hs_ep1_out_buf},\n"
             "      {{usb_otg_hs_ep0_in_buf, 64},\n"
             "       {usb_otg_hs_ep1_in_buf, 192},\n"
-            "       {usb_otg_hs_ep2_in_buf, 16}},\n"
+            "       {usb_otg_hs_ep2_in_buf, 64}},\n"
             "      USB::DeviceDescriptor::PacketSize0::SIZE_64, 0x1234, 0x5678, 0x200,\n"
             "      {&usb_otg_hs_strings}, {{&usb_otg_hs_cdc}},\n"
             "      {reinterpret_cast<void*>(UID_BASE), 12});\n"
@@ -551,11 +551,11 @@ class PeripheralObjects(GeneratorTestCase):
             "  static STM32USBDeviceOtgHS usb_otg_hs(\n"
             "      {STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}, 256,\n"
             "      {usb_otg_hs_ep0_out_buf, usb_otg_hs_ep1_out_buf, usb_otg_hs_ep2_out_buf},\n"
-            "      {{usb_otg_hs_ep0_in_buf, 8},\n"
+            "      {{usb_otg_hs_ep0_in_buf, 64},\n"
             "       {usb_otg_hs_ep1_in_buf, 128},\n"
-            "       {usb_otg_hs_ep2_in_buf, 16},\n"
+            "       {usb_otg_hs_ep2_in_buf, 64},\n"
             "       {usb_otg_hs_ep3_in_buf, 128},\n"
-            "       {usb_otg_hs_ep4_in_buf, 16}},\n"
+            "       {usb_otg_hs_ep4_in_buf, 64}},\n"
             "      USB::DeviceDescriptor::PacketSize0::SIZE_8, 0x1D50, 0x6199, 0x100,\n"
             "      {&usb_otg_hs_strings}, {{&usb_otg_hs_cdc, &usb_otg_hs_cdc2}},\n"
             "      {reinterpret_cast<void*>(UID_BASE), 12});\n",
@@ -580,6 +580,16 @@ class PeripheralObjects(GeneratorTestCase):
         )
         for name in ("usb_otg_hs_cdc", "usb_otg_hs_cdc2"):
             self.assertIn(f"  XR_REGISTER({name}, LibXR::UART);\n", code)
+
+    def test_otg_tx_fifo_clamps_to_hardware_minimum_64(self):
+        project = self.usb_otg_hs(ep0_packet_size=8, tx_fifo_size=32)
+        code = self.generate(project)
+        self.assertIn(
+            "      {{usb_otg_hs_ep0_in_buf, 64},\n"
+            "       {usb_otg_hs_ep1_in_buf, 64},\n"
+            "       {usb_otg_hs_ep2_in_buf, 64}},\n",
+            code,
+        )
 
     def test_each_cdc_takes_its_own_queue_sizes(self):
         project = self.usb_otg_hs(
@@ -2084,6 +2094,22 @@ class GenerationRuns(GeneratorTestCase):
             "WARNING:root:USB usb_otg_fs: ep0_packet_size 12 is not 8, 16, 32 or 64; using 8",
             logs.output,
         )
+
+    def test_invalid_bcd_falls_back_to_0x0100(self):
+        generator.libxr_settings["USB"]["usb_otg_fs"] = {"enable": True, "bcd": 0xF407}
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(self.project(peripherals={"USB": {"USB_OTG_FS": {}}}))
+        self.assertIn("0x1D50, 0x6199, 0x100,", code)
+        self.assertEqual(generator.libxr_settings["USB"]["usb_otg_fs"]["bcd"], 0x0100)
+        self.assertIn(
+            "WARNING:root:USB usb_otg_fs: bcd 0xF407 is not valid BCD (each hex digit must be "
+            "0-9); using 0x0100",
+            logs.output,
+        )
+
+        generator.libxr_settings["USB"]["usb_otg_fs"]["bcd"] = 0x9999
+        code_valid = self.generate(self.project(peripherals={"USB": {"USB_OTG_FS": {}}}))
+        self.assertIn("0x1D50, 0x6199, 0x9999,", code_valid)
 
     def test_settings_are_checked_before_they_reach_the_code(self):
         # 以前数值原样写进 C++，到编译时才报错；开关、文本和设置段不检查类型，例如写成映射的
