@@ -1122,7 +1122,8 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     https://github.com/openmoko/openmoko-usb-oui/commit/27f3846d77e0d0d10271b809b831f70040c6197a）。
     旧版的 cdc_tx_fifo_size、cdc_rx_fifo_size 和 cdc_queue_size 转换为 cdc 的一项，并在原来的位置
     写回。ep0_packet_size 不是 8、16、32、64 时给出警告并改为 8；其余大小必须是正整数，vid、pid、
-    bcd 必须在 0 到 0xFFFF 之间。
+    bcd 必须在 0 到 0xFFFF 之间，bcd 的每一位十六进制数字必须在 0 到 9 之间（否则警告并改用
+    0x0100）。
     _default_usb_enables() writes the default enable first; when it is still missing it is
     false, and a disabled instance gets no other setting. An enabled instance gets its missing
     settings in a fixed order: packet size, buffer and FIFO sizes, dma_section, the cdc list (one
@@ -1132,8 +1133,9 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     allocation of 1d50:6199). The earlier cdc_tx_fifo_size, cdc_rx_fifo_size and
     cdc_queue_size become one item of cdc, written back where they were. An ep0_packet_size
     other than 8, 16, 32 or 64 is warned about and becomes 8; the other sizes must be positive
-    integers, vid, pid and bcd must lie between 0 and 0xFFFF, and dma_section and the
-    descriptor strings must be strings.
+    integers, vid, pid and bcd must lie between 0 and 0xFFFF, bcd must be valid BCD with each
+    hex digit in 0..9 (otherwise a warning is logged and it becomes 0x0100), and dma_section
+    and the descriptor strings must be strings.
 
     Raises:
         LibXRConfigError: 实例的设置不是映射或 enable 不是布尔值；已启用的实例设置了 cdc_count
@@ -1204,11 +1206,29 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     ):
         _integer(f"{prefix}.{key}", cfg[key])
     _check_cdc(prefix, cfg, is_otg)
-    for key in ("vid", "pid", "bcd"):
+    for key in ("vid", "pid"):
         _integer(f"{prefix}.{key}", cfg[key], 0, 0xFFFF)
+    bcd = _integer(f"{prefix}.bcd", cfg["bcd"], 0, 0xFFFF)
+    if not _is_valid_bcd(bcd):
+        logging.warning(
+            tr(
+                f"USB {name.lower()}: bcd 0x{bcd:04X} is not valid BCD (each hex digit must be "
+                "0-9); using 0x0100",
+                f"USB {name.lower()}：bcd 0x{bcd:04X} 不是有效的 BCD 编码（每一位十六进制数字必须在 "
+                "0 到 9 之间），改用 0x0100",
+            )
+        )
+        cfg["bcd"] = 0x0100
     for key in ("dma_section", "manufacturer", "product", "serial"):
         cfg[key] = _text(f"{prefix}.{key}", cfg[key])
     return name, cfg
+
+
+def _is_valid_bcd(value: int) -> bool:
+    """返回值是否为 4 位十六进制 BCD 编码（每个半字节 0 到 9）。
+    Return whether value is valid 4-digit Binary-Coded Decimal (every nibble 0 to 9).
+    """
+    return all(((value >> shift) & 0xF) <= 9 for shift in (0, 4, 8, 12))
 
 
 # 一路 CDC 的设置及默认值：发送和接收队列的容量，以及发送请求队列的容量。
@@ -1225,6 +1245,9 @@ _LEGACY_CDC_KEYS = {
 # 端点号 EP1 到 EP15 最多容纳的 CDC 路数：每路占两个 IN 端点号。
 # The most CDCs the endpoint numbers EP1 to EP15 hold: each takes two IN endpoint numbers.
 _MAX_CDC = 7
+# DWC2 OTG 控制器的 DIEPTXF0.TX0FD / DIEPTXFx.INEPTXFD 最小深度为 16 个 32 位字（64 字节）。
+# DWC2 OTG DIEPTXF0.TX0FD / DIEPTXFx.INEPTXFD minimum depth is 16 32-bit words (64 bytes).
+_OTG_MIN_TX_FIFO = 64
 
 
 def _convert_legacy_cdc(prefix: str, cfg: dict) -> None:
@@ -2216,12 +2239,15 @@ class PeripheralFactory:
             return dma_argument(f"{inst_lower}_{suffix}")
 
         if is_otg:
+            otg_tx_fifo = ((max(tx_fifo_size, _OTG_MIN_TX_FIFO) + 3) // 4) * 4
             out_buffers = [buffer("ep0_out_buf")]
-            in_configs = [Braces(buffer("ep0_in_buf"), str(ep0_sz))]
+            in_configs = [Braces(buffer("ep0_in_buf"), str(max(ep0_sz, _OTG_MIN_TX_FIFO)))]
             for index in range(len(cdcs)):
                 out_buffers.append(buffer(f"ep{index + 1}_out_buf"))
-                in_configs.append(Braces(buffer(f"ep{2 * index + 1}_in_buf"), str(tx_fifo_size)))
-                in_configs.append(Braces(buffer(f"ep{2 * index + 2}_in_buf"), "16"))
+                in_configs.append(Braces(buffer(f"ep{2 * index + 1}_in_buf"), str(otg_tx_fifo)))
+                in_configs.append(
+                    Braces(buffer(f"ep{2 * index + 2}_in_buf"), str(_OTG_MIN_TX_FIFO))
+                )
             endpoints = [str(rx_fifo_size), Braces(*out_buffers), Braces(*in_configs)]
         else:
             configs = [
