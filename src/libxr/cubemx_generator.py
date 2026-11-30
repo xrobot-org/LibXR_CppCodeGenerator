@@ -1391,10 +1391,14 @@ def generate_cubemx_project(
             popen_kwargs = {}
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
+            env = os.environ.copy()
+            if not env.get("LIBXR_PYTHON"):
+                env["LIBXR_PYTHON"] = sys.executable
 
             process = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 command,
                 cwd=project_dir,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

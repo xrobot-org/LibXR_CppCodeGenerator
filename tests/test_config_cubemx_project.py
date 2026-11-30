@@ -489,24 +489,29 @@ class SetupProject(GeneratorTestCase):
         self.assertEqual(
             (self.root / ".gitattributes").read_text(encoding="utf-8"),
             "# Text files are LF in the repository; the working tree follows the platform.\n"
-            "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n",
+            "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n*.cmd text eol=lf\n",
         )
 
     def test_an_existing_gitattributes_only_gets_the_missing_lines(self):
         path = self.root / ".gitattributes"
         for before, after in (
-            ("* text=auto\n", "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n"),
+            (
+                "* text=auto\n",
+                "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n*.cmd text eol=lf\n",
+            ),
             (
                 "*.png binary\n* text=auto",
-                "*.png binary\n* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n",
+                "*.png binary\n* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n"
+                "*.cmd text eol=lf\n",
             ),
             (
                 "* text=auto\r\n*.png binary\r\n",
-                "* text=auto\r\n*.png binary\r\n*.sh text eol=lf\r\n*.bat text eol=crlf\r\n",
+                "* text=auto\r\n*.png binary\r\n*.sh text eol=lf\r\n*.bat text eol=crlf\r\n"
+                "*.cmd text eol=lf\r\n",
             ),
             (
-                "# mine\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
-                "# mine\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
+                "# mine\n*.cmd text eol=lf\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
+                "# mine\n*.cmd text eol=lf\n*.bat text eol=crlf\n*.sh text eol=lf\n* text=auto\n",
             ),
         ):
             with self.subTest(before=before):
@@ -648,7 +653,22 @@ class SetupRun(LibXRRemote, GeneratorTestCase):
         self.assertEqual(git("rev-parse", "HEAD", cwd=checkout), self.default)
         self.assertEqual(
             (project / ".gitignore").read_text(encoding="utf-8"),
-            "build/**\n.history/**\n.cache/**\n.config.yaml\nCMakeFiles/**\n",
+            "build/**\n.history/**\n.cache/**\n.config.yaml\nCMakeFiles/**\n.libxr/\n",
+        )
+        # STM32CubeMX runs the post-generation script after every code generation.
+        self.assertIn(
+            "ProjectManager.UAScriptAfterPath=cmake/libxr_after_cubemx.cmd",
+            next(project.glob("*.ioc")).read_text(encoding="utf-8"),
+        )
+        self.assertTrue((project / "cmake" / "libxr_after_cubemx.cmd").is_file())
+        self.assertTrue((project / "cmake" / "libxr_after_cubemx.sh").is_file())
+        # app_main.cpp records the digest of the .ioc file as setup leaves it, so the project
+        # configures without another run of STM32CubeMX.
+        from libxr.stm32_cubemx_sync import ioc_digest
+
+        self.assertIn(
+            f" digest: {ioc_digest(str(next(project.glob('*.ioc'))))}\n",
+            (project / "User" / "app_main.cpp").read_text(encoding="utf-8"),
         )
         self.assertIn(
             "* text=auto\n*.sh text eol=lf\n*.bat text eol=crlf\n",

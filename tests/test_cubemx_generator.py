@@ -7,6 +7,7 @@ timeout), and the rules that answer dialogs.
 
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -297,6 +298,42 @@ class Generation(CubeMXTestCase):
             if heartbeat.read_text(encoding="utf-8") == before:
                 return
         self.fail("the child of the fake CubeMX kept running after the timeout")
+
+    def test_generation_sets_libxr_python_in_child_env_when_unset(self):
+        real_popen = subprocess.Popen
+        seen_envs = []
+
+        def record_popen(*args, **kwargs):
+            seen_envs.append(kwargs.get("env"))
+            return real_popen(*args, **kwargs)
+
+        cleaned_env = {k: v for k, v in os.environ.items() if k != "LIBXR_PYTHON"}
+        cleaned_env["FAKE_CUBEMX_MODE"] = "ok"
+        with (
+            mock.patch.dict(os.environ, cleaned_env, clear=True),
+            mock.patch("libxr.cubemx_generator.subprocess.Popen", side_effect=record_popen),
+        ):
+            generate_cubemx_project(
+                project_dir=str(self.project),
+                cubemx_cmd=str(self.fake),
+                launch_mode="direct",
+                timeout=5,
+            )
+        self.assertEqual(len(seen_envs), 1)
+        self.assertEqual(seen_envs[0]["LIBXR_PYTHON"], sys.executable)
+
+        with (
+            mock.patch.dict(os.environ, {"FAKE_CUBEMX_MODE": "ok", "LIBXR_PYTHON": "/custom/py"}),
+            mock.patch("libxr.cubemx_generator.subprocess.Popen", side_effect=record_popen),
+        ):
+            generate_cubemx_project(
+                project_dir=str(self.project),
+                cubemx_cmd=str(self.fake),
+                launch_mode="direct",
+                timeout=5,
+            )
+        self.assertEqual(len(seen_envs), 2)
+        self.assertEqual(seen_envs[1]["LIBXR_PYTHON"], "/custom/py")
 
 
 class DialogAnswers(TestCase):

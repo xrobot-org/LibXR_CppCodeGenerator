@@ -212,6 +212,9 @@ class RandomProjects(GeneratedFormat):
             # The USB of the STM32H5 is an FSDEV device, the other parts use OTG HS; one to
             # three CDCs.
             fsdev = family == "STM32H5"
+            # STM32F407 的 OTG_HS 仅支持最多 2 路 CDC（6 个端点）。
+            # The OTG_HS of the STM32F407 has 6 IN endpoints (at most 2 CDCs).
+            max_cdc = 2 if family == "STM32F4" else 3
             usb = {
                 "enable": True,
                 "dma_section": rng.choice(["", ".axi_ram", ".dma_buffers_in_a_long_section"]),
@@ -221,7 +224,7 @@ class RandomProjects(GeneratedFormat):
                         "rx_fifo_size": rng.choice([64, 128, 512]),
                         "queue_size": rng.randint(1, 12),
                     }
-                    for _ in range(rng.randint(1, 3))
+                    for _ in range(rng.randint(1, max_cdc))
                 ],
                 "manufacturer": self.word(rng, 3, 40),
                 "product": self.word(rng, 3, 40),

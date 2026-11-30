@@ -219,10 +219,11 @@ class LibXRSource:
 
 
 def create_gitignore_file(project_dir):
-    """工程目录没有 .gitignore 时创建一个，忽略 build、.history、.cache、CMakeFiles 和
-    .config.yaml；已有的 .gitignore 不改动。
+    """工程目录没有 .gitignore 时创建一个，忽略 build、.history、.cache、CMakeFiles、
+    .config.yaml 和 .libxr（CubeMX 生成后步骤的日志）；已有的 .gitignore 不改动。
     Create a .gitignore in the project directory that ignores build, .history, .cache,
-    CMakeFiles and .config.yaml; an existing .gitignore is left unchanged.
+    CMakeFiles, .config.yaml and .libxr (the log of the CubeMX post-generation step); an
+    existing .gitignore is left unchanged.
     """
     gitignore_path = os.path.join(project_dir, ".gitignore")
     if not os.path.exists(gitignore_path):
@@ -233,6 +234,7 @@ def create_gitignore_file(project_dir):
 .cache/**
 .config.yaml
 CMakeFiles/**
+.libxr/
 """)
 
 
@@ -244,7 +246,12 @@ CMakeFiles/**
 GITATTRIBUTES_COMMENT = (
     "# Text files are LF in the repository; the working tree follows the platform."
 )
-GITATTRIBUTES_LINES = ("* text=auto", "*.sh text eol=lf", "*.bat text eol=crlf")
+GITATTRIBUTES_LINES = (
+    "* text=auto",
+    "*.sh text eol=lf",
+    "*.bat text eol=crlf",
+    "*.cmd text eol=lf",
+)
 
 
 def create_gitattributes_file(project_dir):
@@ -667,6 +674,7 @@ def setup_project(
     from libxr.generator_code_stm32 import generate
     from libxr.generator_stm32_cmake import integrate, project_uses_xrobot
     from libxr.peripheral_analyzer_stm32 import parse_project
+    from libxr.stm32_cubemx_sync import install_hook
 
     if shutil.which("git") is None:
         logging.error(
@@ -760,6 +768,13 @@ def setup_project(
     # Record the terminal device for the code generator
     if terminal_source:
         set_terminal_source(user_path, terminal_source)
+
+    # 生成后脚本要登记进 .ioc，所以先于解析和生成：app_main.cpp 记下的摘要必须是 setup 结束
+    # 时的 .ioc 的摘要，否则工程在再次运行 STM32CubeMX 之前无法配置。
+    # The post-generation script is registered in the .ioc file, so it comes before parsing
+    # and generating: app_main.cpp has to record the digest of the .ioc file as setup leaves
+    # it, or the project would not configure until STM32CubeMX runs again.
+    install_hook(project_dir, ioc_file)
 
     logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
     parse_project(project_dir, yaml_output, summary=False)
