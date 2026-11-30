@@ -530,8 +530,6 @@ class UsbRoles(TestCase):
                             "VirtualMode": mode,
                             "Role": role,
                             "PCDHandle": "hpcd_USB_DRD_FS",
-                            "InitCalled": False,
-                            "InitStatic": False,
                             "CodeGenRecorded": True,
                         }
                     },
@@ -551,8 +549,6 @@ class UsbRoles(TestCase):
             {
                 "USB_DRD_FS": {
                     "PCDHandle": "hpcd_USB_DRD_FS",
-                    "InitCalled": False,
-                    "InitStatic": False,
                     "CodeGenRecorded": True,
                 }
             },
@@ -568,8 +564,6 @@ class UsbRoles(TestCase):
                 "IPParameters": ["VirtualMode-Device_Only_FS"],
                 "Role": "Device",
                 "profiles": {"Device_Only_FS": {"VirtualMode": "Device_Only_FS"}},
-                "InitCalled": False,
-                "InitStatic": False,
                 "CodeGenRecorded": True,
                 "Vectors": {"OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
             },

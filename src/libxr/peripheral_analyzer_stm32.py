@@ -1283,8 +1283,9 @@ class USBParser(PeripheralParser):
         Record whether CubeMX calls MX_<usb>_PCD_Init() and whether it is static.
         """
         entries = [e for e in _init_functions(self.raw_map).get(usb_name, []) if e["generate"]]
-        cfg["InitCalled"] = any(e["called"] for e in entries)
-        cfg["InitStatic"] = any(e["static"] for e in entries)
+        if entries:
+            cfg["InitCalled"] = any(e["called"] for e in entries)
+            cfg["InitStatic"] = any(e["static"] for e in entries)
         cfg["CodeGenRecorded"] = True
 
     def _record_otg_code_generation(self, usb_name: str, cfg: dict) -> None:

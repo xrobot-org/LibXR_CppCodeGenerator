@@ -1004,11 +1004,11 @@ def _otg_hardware(name: str, config: dict) -> dict:
     }
 
 
-def _warn_static_uncalled_init(name: str, config: dict) -> None:
+def _warn_static_uncalled_init(name: str, config: dict, instance: str = "") -> None:
     """初始化函数被取消调用但仍声明为 static 时发出警告。
-    Warn when MX_<name>_PCD_Init is not called while still marked static.
+    Warn when MX_<instance or name>_PCD_Init is not called while still marked static.
     """
-    function = f"MX_{name}_PCD_Init"
+    function = f"MX_{instance or name}_PCD_Init"
     if config.get("InitStatic") and not config.get("InitCalled", True):
         logging.warning(
             tr(
@@ -1036,7 +1036,7 @@ def _warn_missing_cubemx_handler(name: str, irq: str, dispatch: str) -> None:
     )
 
 
-def _check_otg_vectors(name: str, config: dict, family: str = "") -> None:
+def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str = "") -> None:
     """校验 OTG 实例在 STM32CubeMX NVIC 中的主中断与副中断配置。
     Validate the STM32CubeMX NVIC configuration of an OTG instance's main and secondary IRQs.
 
@@ -1063,7 +1063,7 @@ def _check_otg_vectors(name: str, config: dict, family: str = "") -> None:
         )
     if not main.get("Handler"):
         _warn_missing_cubemx_handler(name, main_irq, f"LibXR::STM32USBOtgDevice::Dispatch({name});")
-    _warn_static_uncalled_init(name, config)
+    _warn_static_uncalled_init(name, config, instance)
     if not vectors:
         return
     for irq in sorted(vectors):
@@ -1325,7 +1325,9 @@ _FSDEV_WAKEUP_IRQS = (
 )
 
 
-def _check_fsdev_vectors(name: str, config: dict, family: str = "", mcu: str = "") -> None:
+def _check_fsdev_vectors(
+    name: str, config: dict, family: str = "", mcu: str = "", instance: str = ""
+) -> None:
     """校验 FSDEV/DRD 实例在 STM32CubeMX NVIC 中的中断线、唤醒中断与初始化调用设置。
     Validate NVIC IRQ lines (both LP and HP on dual-line MCUs), wakeup IRQs, and init-call
     settings for an FSDEV or DRD instance.
@@ -1359,7 +1361,7 @@ def _check_fsdev_vectors(name: str, config: dict, family: str = "", mcu: str = "
         and config.get("CodeGenRecorded")
         and not config.get("InitCalled", True)
     ):
-        function = f"MX_{name}_PCD_Init"
+        function = f"MX_{instance or name}_PCD_Init"
         logging.warning(
             tr(
                 f"{name}: {family.upper()} FSDEV relies on {function}() to record the handle "
@@ -1368,7 +1370,7 @@ def _check_fsdev_vectors(name: str, config: dict, family: str = "", mcu: str = "
                 "调，请勿勾选 Do Not Generate Function Call",
             )
         )
-    _warn_static_uncalled_init(name, config)
+    _warn_static_uncalled_init(name, config, instance)
 
 
 def _usb_settings(instance: str) -> tuple[str, dict] | None:
@@ -2815,11 +2817,11 @@ class PeripheralFactory:
         _use_header("stm32_usb_otg.hpp" if is_otg else "stm32_usb_fsdev.hpp")
         _use_header("cdc_uart.hpp")
         if is_otg:
-            _check_otg_vectors(name, config, family)
+            _check_otg_vectors(name, config, family, instance)
             hardware = _otg_hardware(name, config)
             ep0_sz = _settle_otg_ep0(name, inst_cfg, hardware)
         else:
-            _check_fsdev_vectors(name, config, family, mcu)
+            _check_fsdev_vectors(name, config, family, mcu, instance)
 
         # EP0 包大小的枚举值
         # Size enum for EP0

@@ -927,8 +927,30 @@ class PeripheralObjects(GeneratorTestCase):
         with self.assertLogs(level="WARNING") as logs:
             self.generate(f1_no_init)
         self.assertTrue(
-            any("STM32F1 FSDEV relies on MX_USB_FS_PCD_Init()" in line for line in logs.output)
+            any("STM32F1 FSDEV relies on MX_USB_PCD_Init()" in line for line in logs.output)
         )
+
+        # Minimal F1 .ioc omitting InitCalled/functionlistsort does not falsely warn.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f1_minimal = self.project(
+            peripherals={
+                "USB": {
+                    "USB": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {
+                            "USB_LP_CAN1_RX0_IRQn": {"Enabled": True, "Handler": True},
+                            "USB_HP_CAN1_TX_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F103C8Tx",
+            family="STM32F1",
+        )
+        with self.assertNoLogs(level="WARNING"):
+            self.generate(f1_minimal)
 
         # Enabled FSDEV wakeup IRQ is refused strictly.
         self.setUp()
