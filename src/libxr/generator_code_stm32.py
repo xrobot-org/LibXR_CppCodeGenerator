@@ -943,17 +943,25 @@ def _is_otg_instance(name: str) -> bool:
     return name in _OTG_DEVICE_CLASSES
 
 
+_DEFAULT_PCD_HANDLES = {
+    "USB1_OTG_HS": "hpcd_USB_OTG_HS1",
+    "USB2_OTG_HS": "hpcd_USB_OTG_HS2",
+}
+
+
 def _pcd_handle(instance: str, config: dict) -> str | None:
-    """USB 实例的 PCD 句柄名，例如 hpcd_USB_FS、hpcd_USB_OTG_HS；USB_DRD_FS 系列取 parse 记下的
-    PCDHandle（hpcd_USB_DRD_FS）。中间件等其他实例名和主机模式（Role 为 Host）的实例为 None。
-    The PCD handle name of a USB instance, such as hpcd_USB_FS or hpcd_USB_OTG_HS; families with
-    USB_DRD_FS take the PCDHandle parse recorded (hpcd_USB_DRD_FS). Other instance names, such
-    as middleware, and instances in host mode (Role Host) give None.
+    """USB 实例的 PCD 句柄名，例如 hpcd_USB_FS、hpcd_USB_OTG_HS；USB1_OTG_HS / USB2_OTG_HS 为
+    hpcd_USB_OTG_HS1 / hpcd_USB_OTG_HS2；USB_DRD_FS 系列取 parse 记下的 PCDHandle
+    （hpcd_USB_DRD_FS）。中间件等其他实例名和主机模式（Role 为 Host）的实例为 None。
+    The PCD handle name of a USB instance, such as hpcd_USB_FS, hpcd_USB_OTG_HS,
+    hpcd_USB_OTG_HS1 or hpcd_USB_OTG_HS2; families with USB_DRD_FS take the PCDHandle parse
+    recorded (hpcd_USB_DRD_FS). Other instance names, such as middleware, and instances in host
+    mode (Role Host) give None.
     """
     name = _USB_INSTANCES.get((instance or "").upper())
     if name is None or config.get("Role") == "Host":
         return None
-    return config.get("PCDHandle") or f"hpcd_{name}"
+    return config.get("PCDHandle") or _DEFAULT_PCD_HANDLES.get(name) or f"hpcd_{name}"
 
 
 # CubeMX 中 OTG_HS 使用外部 ULPI PHY 和内置高速 PHY 的设备模式，取自 CubeMX 数据库中这些模式
@@ -1002,6 +1010,11 @@ def _otg_hardware(name: str, config: dict) -> dict:
     params = {key: value for key, value in config.items() if key != "profiles"}
     profiles = config.get("profiles") or {}
     active_mode = str(config.get("ActiveMode") or "").strip()
+    active_profiles = [
+        str(item).split("-", 1)[1]
+        for item in (config.get("IPParameters") or [])
+        if "-" in str(item)
+    ]
     if active_mode:
         matched_profile = next(
             (
@@ -1011,17 +1024,18 @@ def _otg_hardware(name: str, config: dict) -> dict:
             ),
             None,
         )
+        if matched_profile is None:
+            matched_profile = next(
+                (
+                    profiles[p]
+                    for p in active_profiles
+                    if p in profiles and "Device" in str(profiles[p].get("VirtualMode", ""))
+                ),
+                None,
+            )
         if matched_profile is not None:
             params.update(matched_profile)
-            params["VirtualMode"] = str(matched_profile.get("VirtualMode") or active_mode)
-        else:
-            params["VirtualMode"] = active_mode
     else:
-        active_profiles = [
-            str(item).split("-", 1)[1]
-            for item in (config.get("IPParameters") or [])
-            if "-" in str(item)
-        ]
         matched_by_ip = [
             profiles[p]
             for p in active_profiles
@@ -1034,7 +1048,7 @@ def _otg_hardware(name: str, config: dict) -> dict:
                 if "Device" in str(profile.get("VirtualMode", "")):
                     params.update(profile)
                     break
-    mode = str(params.get("VirtualMode", ""))
+    mode = active_mode or str(params.get("VirtualMode", ""))
     phy = _OTG_PHY_PARAMETERS.get(str(params.get("phy_itface", "")))
     if phy is None:
         phy = "EMBEDDED_FS"
@@ -1326,7 +1340,7 @@ def _default_usb_enables(peripherals: dict) -> None:
                 )
             continue
         settings["enable"] = not device_middleware and config.get("Role") != "Host"
-        if device_middleware:
+        if device_middleware and config.get("Role") != "Host":
             logging.info(
                 tr(
                     f"USB.{name.lower()}.enable defaults to false: the CubeMX middleware "

@@ -263,9 +263,10 @@ def recognize_stm32(signal: str) -> tuple[str, str, str] | None:
     OCTOSPIM_P1_IO2 have several parts and are handled separately. Recognition looks at the name
     only, whether or not LibXR has a matching peripheral.
     """
-    match = re.fullmatch(r"(USB_OTG|USB_DRD)_([A-Z]+)_(.+)", signal)
+    match = re.fullmatch(r"(USB\d*_OTG|USB_DRD)_([A-Z]+)_(.+)", signal)
     if match:
-        return f"{match.group(1)}_{match.group(2)}", match.group(1), match.group(3)
+        kind = "USB_OTG" if match.group(1).endswith("_OTG") else match.group(1)
+        return f"{match.group(1)}_{match.group(2)}", kind, match.group(3)
     match = re.fullmatch(r"(OCTOSPIM)_(P\d+)_(.+)", signal)
     if match:
         return f"{match.group(1)}_{match.group(2)}", match.group(1), match.group(3)

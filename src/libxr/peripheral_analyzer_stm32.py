@@ -1262,10 +1262,24 @@ class USBParser(PeripheralParser):
             "USBX" in self.config.peripherals["USB"]
             and "Role" not in self.config.peripherals["USB"]["USBX"]
         ):
-            has_ux_host = any(k.startswith("VP_USBX_VS_UXHost") for k in self.raw_map)
-            has_ux_device = any(k.startswith("VP_USBX_VS_UXDevice") for k in self.raw_map)
+            usbx_cfg = self.config.peripherals["USB"]["USBX"]
+            falsy = ("", "0", "false", "disable", "disabled", "none")
+            has_ux_device = any(
+                ("UX_DEVICE" in k.upper() or "DEVICE_CORESTACK" in k.upper())
+                and not isinstance(v, (dict, list))
+                and str(v).strip().lower() not in falsy
+                for k, v in usbx_cfg.items()
+            ) or any(k.startswith("VP_USBX_") and "device" in k.lower() for k in self.raw_map)
+            has_ux_host = any(
+                ("UX_HOST" in k.upper() or "HOST_CORESTACK" in k.upper())
+                and not isinstance(v, (dict, list))
+                and str(v).strip().lower() not in falsy
+                for k, v in usbx_cfg.items()
+            ) or any(k.startswith("VP_USBX_") and "host" in k.lower() for k in self.raw_map)
             if has_ux_host and not has_ux_device:
-                self.config.peripherals["USB"]["USBX"]["Role"] = "Host"
+                usbx_cfg["Role"] = "Host"
+            elif has_ux_device:
+                usbx_cfg["Role"] = "Device"
 
         family = self.config.mcu_config.get("Family") or ""
         init_funcs = _init_functions(self.raw_map)
@@ -1323,11 +1337,12 @@ class USBParser(PeripheralParser):
             elif self._ioc_key_startswith(key, "Mcu.ThirdParty") and "X-CUBE-AZRTOS" in str(value):
                 packs.setdefault(str(value).strip(), None)
 
-        has_vp = any(
-            re.match(r"^VP_.*X-CUBE-AZRTOS.*_VS_USBJjUSBX.*\.(Mode|Signal)$", k)
-            for k in self.raw_map
-        )
         for pack in packs:
+            pack_base = re.sub(r"\.\d+(?:\.\d+)*$", "", pack)
+            has_vp = any(
+                k.startswith(f"VP_{pack_base}_VS_USBJjUSBX") and k.endswith((".Mode", ".Signal"))
+                for k in self.raw_map
+            )
             checked = str(self.raw_map.get(f"{pack}.USBJjUSBX_Checked", "")).strip().lower()
             if checked != "true" and not (has_vp and checked != "false"):
                 continue
@@ -1344,12 +1359,12 @@ class USBParser(PeripheralParser):
                 return pack, "Device"
             if any("UXOoHost" in k for k in enabled_keys):
                 return pack, "Host"
-            return pack, "Device"
         return None
 
     def _usb_pin_modes(self, usb_names: Iterable[str]) -> dict[str, list[str]]:
-        """收集物理引脚和虚拟引脚上每个硬件 USB 实例当前的 Mode，按 .ioc 顺序去重。
-        Collect current pin and virtual-pin Mode values for each hardware USB instance.
+        """收集物理引脚、专用 USB 引脚和虚拟引脚上每个硬件 USB 实例当前的 Mode，按 .ioc 顺序去重。
+        Collect current pin, dedicated USB pin, and virtual-pin Mode values for each hardware USB
+        instance.
         """
         hw_names = sorted(
             (name for name in usb_names if name not in self._MIDDLEWARE_IPS),
@@ -1358,10 +1373,11 @@ class USBParser(PeripheralParser):
         )
         if not hw_names:
             return {}
+        excluded_pins = set(usb_names) | self._MIDDLEWARE_IPS
         pin_modes: dict[str, list[str]] = defaultdict(list)
         for key, value in self.raw_map.items():
             pin, _, prop = key.rpartition(".")
-            if prop != "Mode" or not (re.match(r"^P[A-Z]\d+", pin) or pin.startswith("VP_")):
+            if prop != "Mode" or pin in excluded_pins:
                 continue
             signal = str(self.raw_map.get(f"{pin}.Signal") or "").strip()
             if not signal:
@@ -1398,14 +1414,13 @@ class USBParser(PeripheralParser):
             if any("Host" in m for m in pin_modes):
                 return "Host"
         profiles = cfg.get("profiles", {})
-        active_profiles = [
-            str(item).split("-", 1)[1]
-            for item in (cfg.get("IPParameters") or [])
-            if "-" in str(item)
-        ]
+        ip_params = [str(item) for item in (cfg.get("IPParameters") or [])]
+        active_profiles = [item.split("-", 1)[1] for item in ip_params if "-" in item]
         active_modes = [profiles[p].get("VirtualMode") for p in active_profiles if p in profiles]
         if any(active_modes):
-            modes = [cfg.get("VirtualMode"), *active_modes]
+            modes = list(active_modes)
+            if "VirtualMode" in ip_params:
+                modes.append(cfg.get("VirtualMode"))
         else:
             modes = [
                 cfg.get("VirtualMode"),
