@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fixtures import GeneratorTestCase, TestCase
 
@@ -147,6 +148,58 @@ class HookScripts(TestCase):
             self.assertIn("pip install -U libxr", log)
             self.assertIn(log.strip(), result.stdout)
 
+    def test_hook_scripts_try_libxr_cli_and_quote_cd(self):
+        self.assertIn(
+            "where libxr >nul 2>&1 && libxr stm32 sync --help >nul 2>&1", cubemx_sync.HOOK_CMD_TEXT
+        )
+        self.assertIn("libxr stm32 sync --after-cubemx -d .", cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn('in "%CD%".', cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn(
+            "if command -v libxr >/dev/null 2>&1 && libxr stm32 sync --help >/dev/null 2>&1; then",
+            cubemx_sync.HOOK_SH_TEXT,
+        )
+        self.assertIn("exec libxr stm32 sync --after-cubemx -d .", cubemx_sync.HOOK_SH_TEXT)
+
+    @unittest.skipUnless(os.name == "nt", "Windows cmd.exe only")
+    def test_cmd_reports_missing_libxr_in_path_with_special_chars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "Board (Rev2) & Test"
+            (project / "cmake").mkdir(parents=True)
+            (project / cubemx_sync.HOOK_CMD).write_text(
+                cubemx_sync.HOOK_CMD_TEXT, encoding="utf-8", newline="\r\n"
+            )
+            system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+            system32 = os.path.join(system_root, "System32")
+            result = subprocess.run(
+                ["cmd.exe", "/c", str(Path(cubemx_sync.HOOK_CMD))],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                env={"PATH": system32, "SYSTEMROOT": system_root},
+            )
+            self.assertEqual(result.returncode, 1)
+            log = (project / cubemx_sync.SYNC_LOG).read_text(encoding="utf-8")
+            self.assertIn("[LibXR] FAILED: no Python with a libxr that has", log)
+            self.assertIn(f'"{project}"', log)
+
+    def test_install_hook_makes_both_cmd_and_sh_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ioc_path = root / "Board.ioc"
+            ioc_path.write_text(IOC, encoding="utf-8")
+            with (
+                mock.patch.object(cubemx_sync, "_make_executable") as make_exec,
+                self.assertLogs(level="INFO"),
+            ):
+                cubemx_sync.install_hook(str(root), str(ioc_path))
+            self.assertEqual(
+                make_exec.call_args_list,
+                [
+                    mock.call(str(root), cubemx_sync.HOOK_CMD),
+                    mock.call(str(root), cubemx_sync.HOOK_SH),
+                ],
+            )
+
 
 class GeneratedRecords(GeneratorTestCase):
     """生成器记下 .ioc 摘要，并按 Core/Src 中实际生成的中断函数决定是否补向量函数。
@@ -178,6 +231,17 @@ class GeneratedRecords(GeneratorTestCase):
         finally:
             generator.cubemx_irq_handlers = None
         self.assertEqual(generator.otg_devices, ["USB_OTG_HS"])
+
+    def test_cubemx_irq_handlers_detects_same_line_and_next_line_braces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src_dir = Path(directory) / "Core" / "Src"
+            src_dir.mkdir(parents=True)
+            (src_dir / "stm32f4xx_it.c").write_text(
+                "void OTG_FS_IRQHandler(void) {\n}\nvoid USART1_IRQHandler(void)\n{\n}\n",
+                encoding="utf-8",
+            )
+            handlers = generator._cubemx_irq_handlers(directory)
+            self.assertEqual(handlers, {"OTG_FS_IRQHandler", "USART1_IRQHandler"})
 
 
 @unittest.skipUnless(shutil.which("cmake"), "cmake is not available")

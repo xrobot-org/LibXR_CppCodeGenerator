@@ -4481,7 +4481,9 @@ def generate(
 
 # CubeMX 生成的中断函数定义，例如 void OTG_FS_IRQHandler(void)。
 # An interrupt handler definition CubeMX generates, such as void OTG_FS_IRQHandler(void).
-_IRQ_HANDLER_DEFINITION = re.compile(r"^\s*void\s+(\w+_IRQHandler)\s*\(\s*void\s*\)\s*$", re.M)
+_IRQ_HANDLER_DEFINITION = re.compile(
+    r"^\s*void\s+(\w+_IRQHandler)\s*\(\s*void\s*\)\s*\{?\s*$", re.M
+)
 
 
 def _cubemx_irq_handlers(project_root: str) -> set[str] | None:

@@ -779,9 +779,12 @@ def setup_project(
 
     logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
     parse_project(project_dir, yaml_output, summary=False)
-    if apply_otg_settings(
-        ioc_file, generator_code_stm32.managed_otg_devices(yaml_output, user_path)
-    ):
+    try:
+        managed_otg = generator_code_stm32.managed_otg_devices(yaml_output, user_path)
+    except generator_code_stm32.LibXRConfigError as error:
+        logging.error(str(error))
+        sys.exit(1)
+    if apply_otg_settings(ioc_file, managed_otg):
         parse_project(project_dir, yaml_output, summary=False)
 
     logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))

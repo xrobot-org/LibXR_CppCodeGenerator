@@ -68,6 +68,10 @@ if defined LIBXR_PYTHON (
     exit /b
   )
 )
+where libxr >nul 2>&1 && libxr stm32 sync --help >nul 2>&1 && (
+  libxr stm32 sync --after-cubemx -d .
+  exit /b
+)
 python -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && (
   python -m libxr stm32 sync --after-cubemx -d .
   exit /b
@@ -76,7 +80,7 @@ py -3 -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && (
   py -3 -m libxr stm32 sync --after-cubemx -d .
   exit /b
 )
-> .libxr\\after_cubemx.log echo [LibXR] FAILED: no Python with a libxr that has `libxr stm32 sync` was found (tried LIBXR_PYTHON, python, py -3). Install or update it with `pip install -U libxr`, or set LIBXR_PYTHON to the python.exe that has it, then run `python -m libxr stm32 sync` in %CD%.
+> .libxr\\after_cubemx.log echo [LibXR] FAILED: no Python with a libxr that has `libxr stm32 sync` was found (tried LIBXR_PYTHON, libxr, python, py -3). Install or update it with `pip install -U libxr`, or set LIBXR_PYTHON to the python.exe that has it, then run `python -m libxr stm32 sync` in "%CD%".
 type .libxr\\after_cubemx.log
 exit /b 1
 """
@@ -91,12 +95,15 @@ mkdir -p .libxr
 if [ -n "${LIBXR_PYTHON:-}" ] && command -v "$LIBXR_PYTHON" >/dev/null 2>&1 && "$LIBXR_PYTHON" -c "import libxr.stm32_cubemx_sync" >/dev/null 2>&1; then
   exec "$LIBXR_PYTHON" -m libxr stm32 sync --after-cubemx -d .
 fi
+if command -v libxr >/dev/null 2>&1 && libxr stm32 sync --help >/dev/null 2>&1; then
+  exec libxr stm32 sync --after-cubemx -d .
+fi
 for py in python3 python; do
   if command -v "$py" >/dev/null 2>&1 && "$py" -c "import libxr.stm32_cubemx_sync" >/dev/null 2>&1; then
     exec "$py" -m libxr stm32 sync --after-cubemx -d .
   fi
 done
-echo "[LibXR] FAILED: no Python with a libxr that has \\`libxr stm32 sync\\` was found (tried ${LIBXR_PYTHON:+$LIBXR_PYTHON, }python3, python). Install or update it with \\`pip install -U libxr\\`, or set LIBXR_PYTHON to the python that has it, then run \\`python3 -m libxr stm32 sync\\` in $(pwd)." > .libxr/after_cubemx.log
+echo "[LibXR] FAILED: no Python with a libxr that has \\`libxr stm32 sync\\` was found (tried ${LIBXR_PYTHON:+$LIBXR_PYTHON, }libxr, python3, python). Install or update it with \\`pip install -U libxr\\`, or set LIBXR_PYTHON to the python that has it, then run \\`python3 -m libxr stm32 sync\\` in $(pwd)." > .libxr/after_cubemx.log
 cat .libxr/after_cubemx.log
 exit 1
 """
@@ -313,6 +320,7 @@ def install_hook(project_dir: str, ioc_path: str) -> None:
         if _write_if_changed(os.path.join(project_dir, relative), text):
             logging.info(tr(f"Wrote {relative}", f"已写入 {relative}"))
     _make_executable(project_dir, HOOK_CMD)
+    _make_executable(project_dir, HOOK_SH)
     _ignore_log(project_dir)
     text = _read_ioc(ioc_path)
     new_text, other = set_after_script(text, HOOK_CMD)
@@ -421,6 +429,7 @@ def sync(project_dir: str, after_cubemx: bool = False) -> int:
             for relative, text in ((HOOK_CMD, HOOK_CMD_TEXT), (HOOK_SH, HOOK_SH_TEXT)):
                 _write_if_changed(os.path.join(project_dir, relative), text)
             _make_executable(project_dir, HOOK_CMD)
+            _make_executable(project_dir, HOOK_SH)
         ok = True
     except SystemExit as error:
         # The steps log their own error before they exit.
