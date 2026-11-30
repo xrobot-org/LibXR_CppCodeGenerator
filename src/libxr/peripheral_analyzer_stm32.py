@@ -1414,13 +1414,16 @@ class USBParser(PeripheralParser):
             if any("Host" in m for m in pin_modes):
                 return "Host"
         profiles = cfg.get("profiles", {})
-        ip_params = [str(item) for item in (cfg.get("IPParameters") or [])]
-        active_profiles = [item.split("-", 1)[1] for item in ip_params if "-" in item]
-        active_modes = [profiles[p].get("VirtualMode") for p in active_profiles if p in profiles]
-        if any(active_modes):
-            modes = list(active_modes)
-            if "VirtualMode" in ip_params:
-                modes.append(cfg.get("VirtualMode"))
+        ip_params = [str(item) for item in (cfg.get("IPParameters") or []) if item]
+        if ip_params:
+            modes = []
+            for item in ip_params:
+                if item == "VirtualMode":
+                    modes.append(cfg.get("VirtualMode"))
+                elif item.startswith("VirtualMode-"):
+                    prof_name = item.split("-", 1)[1]
+                    if prof_name in profiles:
+                        modes.append(profiles[prof_name].get("VirtualMode"))
         else:
             modes = [
                 cfg.get("VirtualMode"),

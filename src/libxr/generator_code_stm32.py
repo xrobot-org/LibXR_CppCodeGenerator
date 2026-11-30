@@ -1007,47 +1007,41 @@ def _otg_hardware(name: str, config: dict) -> dict:
     enumerates at high speed by default and at full speed when speed is *_HIGH_IN_FULL or
     *_FULL.
     """
-    params = {key: value for key, value in config.items() if key != "profiles"}
     profiles = config.get("profiles") or {}
     active_mode = str(config.get("ActiveMode") or "").strip()
-    active_profiles = [
-        str(item).split("-", 1)[1]
-        for item in (config.get("IPParameters") or [])
-        if "-" in str(item)
-    ]
-    if active_mode:
-        matched_profile = next(
-            (
-                profile
-                for profile_name, profile in profiles.items()
-                if profile_name == active_mode or str(profile.get("VirtualMode", "")) == active_mode
-            ),
-            None,
-        )
-        if matched_profile is None:
-            matched_profile = next(
-                (
-                    profiles[p]
-                    for p in active_profiles
-                    if p in profiles and "Device" in str(profiles[p].get("VirtualMode", ""))
-                ),
-                None,
-            )
-        if matched_profile is not None:
-            params.update(matched_profile)
+    ip_params = [str(item) for item in (config.get("IPParameters") or []) if item]
+    params: dict = {}
+    if ip_params:
+        for item in ip_params:
+            if "-" in item:
+                param, prof_name = item.split("-", 1)
+                prof = profiles.get(prof_name)
+                if isinstance(prof, dict) and param in prof:
+                    params[param] = prof[param]
+            elif item in config and item != "profiles":
+                params[item] = config[item]
     else:
-        matched_by_ip = [
-            profiles[p]
-            for p in active_profiles
-            if p in profiles and "Device" in str(profiles[p].get("VirtualMode", ""))
-        ]
-        if matched_by_ip:
-            params.update(matched_by_ip[0])
+        params = {key: value for key, value in config.items() if key != "profiles"}
+        matched_profile = None
+        if active_mode:
+            if isinstance(profiles.get(active_mode), dict):
+                matched_profile = profiles[active_mode]
+            else:
+                matched_profile = next(
+                    (
+                        profile
+                        for profile in profiles.values()
+                        if str(profile.get("VirtualMode", "")) == active_mode
+                    ),
+                    None,
+                )
         else:
             for profile in profiles.values():
                 if "Device" in str(profile.get("VirtualMode", "")):
-                    params.update(profile)
+                    matched_profile = profile
                     break
+        if matched_profile is not None:
+            params.update(matched_profile)
     mode = active_mode or str(params.get("VirtualMode", ""))
     phy = _OTG_PHY_PARAMETERS.get(str(params.get("phy_itface", "")))
     if phy is None:

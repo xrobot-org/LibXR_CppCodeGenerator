@@ -507,6 +507,60 @@ class PeripheralObjects(GeneratorTestCase):
             code_internal_vm,
         )
 
+        # 3) 跨 profile 逐参数引用时两个 profile 各自的参数均被保留。
+        self.setUp()
+        code_cross = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "IPParameters": ["VirtualMode-Device", "dma_enable-Device_HS"],
+                    "profiles": {
+                        "Device": {"VirtualMode": "Device"},
+                        "Device_HS": {"VirtualMode": "Device_HS", "dma_enable": "ENABLE"},
+                    },
+                }
+            )
+        )
+        self.assertIn(
+            "{STM32USBOtgDevice::Phy::EMBEDDED_FS, true, false, false, usb_otg_hs_ep0_dma_buf}",
+            code_cross,
+        )
+
+        # 4) IPParameters 存在但未包含顶层残留 dma_enable / vbus_sensing_enable / speed / phy_itface 时，顶层残留被忽略。
+        self.setUp()
+        code_stale_top = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "IPParameters": ["VirtualMode-Device_Only_FS"],
+                    "dma_enable": "ENABLE",
+                    "vbus_sensing_enable": "ENABLE",
+                    "speed": "PCD_SPEED_HIGH_IN_FULL",
+                    "phy_itface": "PCD_PHY_ULPI",
+                    "profiles": {
+                        "Device_Only_FS": {"VirtualMode": "Device_Only_FS"},
+                    },
+                }
+            )
+        )
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}", code_stale_top)
+
+        # 5) 无 IPParameters 时，精确同名 profile 优先于早先出现但 VirtualMode 撞名的旧 profile。
+        self.setUp()
+        code_exact = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "ActiveMode": "Device_Only_FS",
+                    "profiles": {
+                        "Legacy": {"VirtualMode": "Device_Only_FS", "dma_enable": "ENABLE"},
+                        "Device_Only_FS": {"VirtualMode": "Device_Only_FS"},
+                    },
+                }
+            )
+        )
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}", code_exact)
+
     def test_dual_hs_otg_controllers_generate_hs1_and_hs2(self):
         project = self.project(
             peripherals={
@@ -1572,6 +1626,19 @@ class PeripheralObjects(GeneratorTestCase):
         self.assertTrue(
             any("USB.usb_otg_hs.enable defaults to false" in line for line in info_logs.output)
         )
+
+        # 原生 Host-only USBX 与另一路 Device 控制器共存时，不应压低 Device 控制器的 enable。
+        self.setUp()
+        dual_usbx_host = {
+            "USB_OTG_FS": {"Role": "Host"},
+            "USB_OTG_HS": {"Role": "Device"},
+            "USBX": {"Role": "Host"},
+        }
+        code_usbx_host = self.generate(
+            self.project(peripherals={"USB": dual_usbx_host}), use_xrobot=False
+        )
+        self.assertTrue(generator.libxr_settings["USB"]["usb_otg_hs"]["enable"])
+        self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code_usbx_host)
 
         for mw in ("USB_DEVICE", "USBX"):
             with self.subTest(mw=mw):

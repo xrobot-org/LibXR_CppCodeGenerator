@@ -758,6 +758,19 @@ class UsbRoles(TestCase):
             usb_stale_top = self.parse("", ioc_stale_top)["Peripherals"]["USB"]["USB_OTG_HS"]
         self.assertEqual(usb_stale_top["Role"], "Host")
 
+        # IPParameters 只声明无后缀 VirtualMode=Host_Only 时，残留旧 Device_Only profile 不得覆盖角色。
+        ioc_bare_vm = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H723VGT6\n"
+            "Mcu.IP0=USB_OTG_HS\n"
+            "USB_OTG_HS.IPParameters=VirtualMode\n"
+            "USB_OTG_HS.VirtualMode=Host_Only\n"
+            "USB_OTG_HS.VirtualMode-Device_Only=Device_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_bare_vm = self.parse("", ioc_bare_vm)["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(usb_bare_vm["Role"], "Host")
+
     def test_dual_hs_otg_instances_record_role_and_vectors(self):
         ioc = (
             "Mcu.Family=STM32N6\n"
