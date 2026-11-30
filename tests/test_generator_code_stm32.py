@@ -403,6 +403,204 @@ class PeripheralObjects(GeneratorTestCase):
         self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_HS, false, false, true}", code)
         self.assertIn("usb_otg_hs_ep1_in_buf[1024];\n", code)
 
+    def test_otg_hardware_ignores_stale_profiles(self):
+        # 切换模式后 .ioc 残留历史 profile 时，只使用当前活跃模式/profile，不互相覆盖或泄漏 dma。
+        code_fs = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "ActiveMode": "Device_Only_FS",
+                    "profiles": {
+                        "Device_HS": {"VirtualMode": "Device_HS", "dma_enable": "ENABLE"},
+                        "Device_Only_FS": {"VirtualMode": "Device_Only_FS"},
+                    },
+                }
+            )
+        )
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}", code_fs)
+
+        self.setUp()
+        code_hs = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "ActiveMode": "Device_HS",
+                    "profiles": {
+                        "Device_HS": {"VirtualMode": "Device_HS", "dma_enable": "ENABLE"},
+                        "Device_Only_FS": {"VirtualMode": "Device_Only_FS"},
+                    },
+                }
+            )
+        )
+        self.assertIn(
+            "{STM32USBOtgDevice::Phy::ULPI, true, false, true, usb_otg_hs_ep0_dma_buf}",
+            code_hs,
+        )
+
+        self.setUp()
+        code_ip = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "IPParameters": ["VirtualMode-Device_Only_FS"],
+                    "profiles": {
+                        "Device_HS": {"VirtualMode": "Device_HS", "dma_enable": "ENABLE"},
+                        "Device_Only_FS": {"VirtualMode": "Device_Only_FS"},
+                    },
+                }
+            )
+        )
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}", code_ip)
+
+        self.setUp()
+        code_orphan = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "ActiveMode": "Device_Only_FS",
+                    "profiles": {
+                        "Device_HS": {"VirtualMode": "Device_HS", "dma_enable": "ENABLE"},
+                    },
+                }
+            )
+        )
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}", code_orphan)
+
+        # 内置 HS PHY（ActiveMode=Internal_Phy_Device）下：
+        # 1) profile 按 RefMode 命名为 Device_HS 且 IPParameters 引用它时保留 dma_enable 并选 EMBEDDED_HS；
+        self.setUp()
+        code_internal_ref = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "ActiveMode": "Internal_Phy_Device",
+                    "IPParameters": ["VirtualMode-Device_HS", "dma_enable-Device_HS"],
+                    "profiles": {
+                        "Device_HS": {"VirtualMode": "Device_HS", "dma_enable": "ENABLE"},
+                    },
+                }
+            )
+        )
+        self.assertIn(
+            "{STM32USBOtgDevice::Phy::EMBEDDED_HS, true, false, true, usb_otg_hs_ep0_dma_buf}",
+            code_internal_ref,
+        )
+
+        # 2) profile 名为 Internal_Phy_Device 但内部存有 VirtualMode=Device_HS 时不被覆盖为 ULPI。
+        self.setUp()
+        code_internal_vm = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "ActiveMode": "Internal_Phy_Device",
+                    "profiles": {
+                        "Internal_Phy_Device": {
+                            "VirtualMode": "Device_HS",
+                            "dma_enable": "ENABLE",
+                        },
+                    },
+                }
+            )
+        )
+        self.assertIn(
+            "{STM32USBOtgDevice::Phy::EMBEDDED_HS, true, false, true, usb_otg_hs_ep0_dma_buf}",
+            code_internal_vm,
+        )
+
+        # 3) 跨 profile 逐参数引用时两个 profile 各自的参数均被保留。
+        self.setUp()
+        code_cross = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "IPParameters": ["VirtualMode-Device", "dma_enable-Device_HS"],
+                    "profiles": {
+                        "Device": {"VirtualMode": "Device"},
+                        "Device_HS": {"VirtualMode": "Device_HS", "dma_enable": "ENABLE"},
+                    },
+                }
+            )
+        )
+        self.assertIn(
+            "{STM32USBOtgDevice::Phy::EMBEDDED_FS, true, false, false, usb_otg_hs_ep0_dma_buf}",
+            code_cross,
+        )
+
+        # 4) IPParameters 存在但未包含顶层残留 dma_enable / vbus_sensing_enable / speed / phy_itface 时，顶层残留被忽略。
+        self.setUp()
+        code_stale_top = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "IPParameters": ["VirtualMode-Device_Only_FS"],
+                    "dma_enable": "ENABLE",
+                    "vbus_sensing_enable": "ENABLE",
+                    "speed": "PCD_SPEED_HIGH_IN_FULL",
+                    "phy_itface": "PCD_PHY_ULPI",
+                    "profiles": {
+                        "Device_Only_FS": {"VirtualMode": "Device_Only_FS"},
+                    },
+                }
+            )
+        )
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}", code_stale_top)
+
+        # 5) 无 IPParameters 时，精确同名 profile 优先于早先出现但 VirtualMode 撞名的旧 profile。
+        self.setUp()
+        code_exact = self.generate(
+            self.usb_otg_hs(
+                {
+                    "Role": "Device",
+                    "ActiveMode": "Device_Only_FS",
+                    "profiles": {
+                        "Legacy": {"VirtualMode": "Device_Only_FS", "dma_enable": "ENABLE"},
+                        "Device_Only_FS": {"VirtualMode": "Device_Only_FS"},
+                    },
+                }
+            )
+        )
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_FS, false, false, false}", code_exact)
+
+    def test_dual_hs_otg_controllers_generate_hs1_and_hs2(self):
+        project = self.project(
+            peripherals={
+                "USB": {
+                    "USB1_OTG_HS": {
+                        "enable": True,
+                        "Role": "Device",
+                        "ActiveMode": "Internal_Phy_Device",
+                        "VirtualMode": "Device_HS",
+                        "Vectors": {"USB1_OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
+                    },
+                    "USB2_OTG_HS": {
+                        "enable": True,
+                        "Role": "Device",
+                        "ActiveMode": "Internal_Phy_Device",
+                        "VirtualMode": "Device_HS",
+                        "Vectors": {"USB2_OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
+                    },
+                }
+            }
+        )
+        base = self.generate(project)
+        existing = base.replace(
+            "/* User Code Begin 2 */",
+            "/* User Code Begin 2 */\n  hpcd_USB_OTG_HS1.Instance = nullptr;",
+        )
+        self.setUp()
+        code = self.generate(project, existing=existing)
+        self.assertIn('#include "stm32_usb_otg.hpp"\n', code)
+        self.assertIn("extern PCD_HandleTypeDef hpcd_USB_OTG_HS1;\n", code)
+        self.assertEqual(
+            generator._pcd_handle("USB1_OTG_HS", {"Role": "Device"}), "hpcd_USB_OTG_HS1"
+        )
+        self.assertEqual(
+            generator._pcd_handle("USB2_OTG_HS", {"Role": "Device"}), "hpcd_USB_OTG_HS2"
+        )
+        self.assertIn("static STM32USBDeviceOtgHS1 usb1_otg_hs(\n", code)
+        self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_HS, false, false, true}", code)
+        self.assertIn("static STM32USBDeviceOtgHS2 usb2_otg_hs(\n", code)
+
     def test_an_otg_device_works_with_the_cubemx_defaults(self):
         # CubeMX 默认调用初始化函数并生成中断函数：LibXR 在链接时包装 HAL_PCD_Init() 和
         # HAL_PCD_IRQHandler()，生成器保持零侵入不生成向量函数；开启 EP1_OUT 且生成 Handler 时
@@ -1395,9 +1593,68 @@ class PeripheralObjects(GeneratorTestCase):
             logs.output,
             [
                 "WARNING:root:USB instance 'USB_XYZ' is not one the generator knows (USB, USB_FS, "
-                "USB_DRD_FS, USB_OTG_FS, USB_OTG_HS); no USB device is generated for it"
+                "USB_DRD_FS, USB_OTG_FS, USB_OTG_HS, USB1_OTG_HS, USB2_OTG_HS); no USB device is "
+                "generated for it"
             ],
         )
+
+    def test_usb_host_does_not_disable_another_device_and_explicit_enable_rejects_device_mw(
+        self,
+    ):
+        dual = {
+            "USB_OTG_FS": {"Role": "Host"},
+            "USB_OTG_HS": {"Role": "Device"},
+            "USB_HOST": {},
+        }
+        code = self.generate(self.project(peripherals={"USB": dual}), use_xrobot=False)
+        self.assertFalse(generator.libxr_settings["USB"]["usb_otg_fs"]["enable"])
+        self.assertTrue(generator.libxr_settings["USB"]["usb_otg_hs"]["enable"])
+        self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code)
+
+        # 当工程同时存在 Host 控制器、Device 控制器和 USB_DEVICE 中间件时，只对 Device 控制器记录默认禁用日志。
+        self.setUp()
+        dual_dev_mw = {
+            "USB_OTG_FS": {"Role": "Host"},
+            "USB_OTG_HS": {"Role": "Device"},
+            "USB_DEVICE": {},
+        }
+        with self.assertLogs(level="INFO") as info_logs:
+            self.generate(self.project(peripherals={"USB": dual_dev_mw}), use_xrobot=False)
+        self.assertFalse(
+            any("USB.usb_otg_fs.enable defaults to false" in line for line in info_logs.output)
+        )
+        self.assertTrue(
+            any("USB.usb_otg_hs.enable defaults to false" in line for line in info_logs.output)
+        )
+
+        # 原生 Host-only USBX 与另一路 Device 控制器共存时，不应压低 Device 控制器的 enable。
+        self.setUp()
+        dual_usbx_host = {
+            "USB_OTG_FS": {"Role": "Host"},
+            "USB_OTG_HS": {"Role": "Device"},
+            "USBX": {"Role": "Host"},
+        }
+        code_usbx_host = self.generate(
+            self.project(peripherals={"USB": dual_usbx_host}), use_xrobot=False
+        )
+        self.assertTrue(generator.libxr_settings["USB"]["usb_otg_hs"]["enable"])
+        self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code_usbx_host)
+
+        for mw in ("USB_DEVICE", "USBX"):
+            with self.subTest(mw=mw):
+                self.setUp()
+                generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {"enable": True}
+                project = self.project(
+                    peripherals={
+                        "USB": {
+                            "USB_OTG_FS": {"Role": "Device"},
+                            mw: {"Role": "Device"},
+                        }
+                    }
+                )
+                with self.assertRaises(LibXRConfigError) as err:
+                    self.generate(project, use_xrobot=False)
+                self.assertIn(mw, str(err.exception))
 
     def test_a_terminal_on_a_port_that_is_not_generated_is_not_initialized(self):
         # 终端串口是未生成的 USB 实例的 CDC 串口时，警告写出要修改的键。

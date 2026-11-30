@@ -710,7 +710,7 @@ _CMSIS_INSTANCE_MACRO = re.compile(
     r"CAN|FDCAN|DMA|BDMA|GPDMA|HPDMA|LPDMA|MDMA|DMAMUX|DMA2D|SAI|SDMMC|SDIO|"
     r"QUADSPI|OCTOSPI|OCTOSPIM|XSPI|FMC|FSMC|COMP|OPAMP|DFSDM|MDF|ADF|IWDG|"
     r"WWDG|RTC|TAMP|CRC|RNG|HASH|CRYP|AES|SAES|PKA|ETH|LTDC|DCMI|DCMIPP|PSSI|"
-    r"USB_OTG_FS|USB_OTG_HS|USB|UCPD|TSC|LCD|CEC|SPDIFRX|SWPMI|MDIOS|RCC|PWR|"
+    r"USB_OTG_FS|USB_OTG_HS|USB1_OTG_HS|USB2_OTG_HS|USB|UCPD|TSC|LCD|CEC|SPDIFRX|SWPMI|MDIOS|RCC|PWR|"
     r"FLASH|EXTI|SYSCFG|DBGMCU|SCB|NVIC|SysTick|MPU|FPU|ITM|DWT|CoreDebug|TPI|"
     r"ICACHE|DCACHE|GTZC|VREFBUF|CORDIC|FMAC|JPEG|RAMCFG|OTFDEC|IPCC|HSEM)\d*"
 )
@@ -924,20 +924,44 @@ _USB_INSTANCES = {
     "USB_DRD_FS": "USB_FS",
     "USB_OTG_FS": "USB_OTG_FS",
     "USB_OTG_HS": "USB_OTG_HS",
+    "USB1_OTG_HS": "USB1_OTG_HS",
+    "USB2_OTG_HS": "USB2_OTG_HS",
+}
+
+_OTG_DEVICE_CLASSES = {
+    "USB_OTG_FS": "STM32USBDeviceOtgFS",
+    "USB_OTG_HS": "STM32USBDeviceOtgHS",
+    "USB1_OTG_HS": "STM32USBDeviceOtgHS1",
+    "USB2_OTG_HS": "STM32USBDeviceOtgHS2",
+}
+
+
+def _is_otg_instance(name: str) -> bool:
+    """规范名 name 是否属于 DWC2 OTG 控制器实例（含双 HS 控制器）。
+    Whether normalized USB name belongs to a DWC2 OTG controller (including dual-HS instances).
+    """
+    return name in _OTG_DEVICE_CLASSES
+
+
+_DEFAULT_PCD_HANDLES = {
+    "USB1_OTG_HS": "hpcd_USB_OTG_HS1",
+    "USB2_OTG_HS": "hpcd_USB_OTG_HS2",
 }
 
 
 def _pcd_handle(instance: str, config: dict) -> str | None:
-    """USB 实例的 PCD 句柄名，例如 hpcd_USB_FS、hpcd_USB_OTG_HS；USB_DRD_FS 系列取 parse 记下的
-    PCDHandle（hpcd_USB_DRD_FS）。中间件等其他实例名和主机模式（Role 为 Host）的实例为 None。
-    The PCD handle name of a USB instance, such as hpcd_USB_FS or hpcd_USB_OTG_HS; families with
-    USB_DRD_FS take the PCDHandle parse recorded (hpcd_USB_DRD_FS). Other instance names, such
-    as middleware, and instances in host mode (Role Host) give None.
+    """USB 实例的 PCD 句柄名，例如 hpcd_USB_FS、hpcd_USB_OTG_HS；USB1_OTG_HS / USB2_OTG_HS 为
+    hpcd_USB_OTG_HS1 / hpcd_USB_OTG_HS2；USB_DRD_FS 系列取 parse 记下的 PCDHandle
+    （hpcd_USB_DRD_FS）。中间件等其他实例名和主机模式（Role 为 Host）的实例为 None。
+    The PCD handle name of a USB instance, such as hpcd_USB_FS, hpcd_USB_OTG_HS,
+    hpcd_USB_OTG_HS1 or hpcd_USB_OTG_HS2; families with USB_DRD_FS take the PCDHandle parse
+    recorded (hpcd_USB_DRD_FS). Other instance names, such as middleware, and instances in host
+    mode (Role Host) give None.
     """
     name = _USB_INSTANCES.get((instance or "").upper())
     if name is None or config.get("Role") == "Host":
         return None
-    return config.get("PCDHandle") or f"hpcd_{name}"
+    return config.get("PCDHandle") or _DEFAULT_PCD_HANDLES.get(name) or f"hpcd_{name}"
 
 
 # CubeMX 中 OTG_HS 使用外部 ULPI PHY 和内置高速 PHY 的设备模式，取自 CubeMX 数据库中这些模式
@@ -983,17 +1007,48 @@ def _otg_hardware(name: str, config: dict) -> dict:
     enumerates at high speed by default and at full speed when speed is *_HIGH_IN_FULL or
     *_FULL.
     """
-    params = {key: value for key, value in config.items() if key != "profiles"}
-    for profile in (config.get("profiles") or {}).values():
-        if "Device" in str(profile.get("VirtualMode", "")):
-            params.update(profile)
-    mode = str(params.get("VirtualMode", ""))
+    profiles = config.get("profiles") or {}
+    active_mode = str(config.get("ActiveMode") or "").strip()
+    ip_params = [str(item) for item in (config.get("IPParameters") or []) if item]
+    params: dict = {}
+    if ip_params:
+        for item in ip_params:
+            if "-" in item:
+                param, prof_name = item.split("-", 1)
+                prof = profiles.get(prof_name)
+                if isinstance(prof, dict) and param in prof:
+                    params[param] = prof[param]
+            elif item in config and item != "profiles":
+                params[item] = config[item]
+    else:
+        params = {key: value for key, value in config.items() if key != "profiles"}
+        matched_profile = None
+        if active_mode:
+            if isinstance(profiles.get(active_mode), dict):
+                matched_profile = profiles[active_mode]
+            else:
+                matched_profile = next(
+                    (
+                        profile
+                        for profile in profiles.values()
+                        if str(profile.get("VirtualMode", "")) == active_mode
+                    ),
+                    None,
+                )
+        else:
+            for profile in profiles.values():
+                if "Device" in str(profile.get("VirtualMode", "")):
+                    matched_profile = profile
+                    break
+        if matched_profile is not None:
+            params.update(matched_profile)
+    mode = active_mode or str(params.get("VirtualMode", ""))
     phy = _OTG_PHY_PARAMETERS.get(str(params.get("phy_itface", "")))
     if phy is None:
         phy = "EMBEDDED_FS"
-        if name == "USB_OTG_HS" and mode in _OTG_ULPI_MODES:
+        if name.endswith("_HS") and mode in _OTG_ULPI_MODES:
             phy = "ULPI"
-        elif name == "USB_OTG_HS" and mode in _OTG_EMBEDDED_HS_MODES:
+        elif name.endswith("_HS") and mode in _OTG_EMBEDDED_HS_MODES:
             phy = "EMBEDDED_HS"
     speed = str(params.get("speed", ""))
     return {
@@ -1048,11 +1103,14 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
     vectors = config.get("Vectors")
     if not vectors and not config.get("CodeGenRecorded"):
         return
-    stem = name[len("USB_") :]
-    if family.upper() == "STM32WBA" or (vectors and f"USB_{stem}_IRQn" in vectors):
-        main_irq = f"USB_{stem}_IRQn"
+    if name.startswith("USB_OTG_"):
+        stem = name[len("USB_") :]
+        if family.upper() == "STM32WBA" or (vectors and f"USB_{stem}_IRQn" in vectors):
+            main_irq = f"USB_{stem}_IRQn"
+        else:
+            main_irq = f"{stem}_IRQn"
     else:
-        main_irq = f"{stem}_IRQn"
+        main_irq = f"{name}_IRQn"
     main = dict(vectors[main_irq]) if (vectors and main_irq in vectors) else None
     if not main or not main.get("Enabled"):
         raise LibXRConfigError(
@@ -1209,10 +1267,12 @@ def _number(key: str, value) -> float | int:
     raise _invalid_setting(key, value, "a number", "数字")
 
 
-# CubeMX 的这些中间件自己使用 USB 外设的句柄，与 LibXR 的 USB 设备不能同时使用。
-# These CubeMX middlewares use the handle of the USB peripheral themselves and cannot be used
-# together with the LibXR USB device.
-_USB_MIDDLEWARE = ("USB_DEVICE", "USB_HOST", "USBX")
+# CubeMX 的这些设备中间件自己使用 USB 外设的句柄，与 LibXR 的 USB 设备不能同时使用；
+# USB_HOST 不再阻断另一路 USB 设备控制器的默认启用。
+# These CubeMX device middlewares use the handle of the USB peripheral themselves and cannot be
+# used together with the LibXR USB device; USB_HOST does not block another controller's device.
+_USB_DEVICE_MIDDLEWARE = ("USB_DEVICE", "USBX")
+_USB_MIDDLEWARE = (*_USB_DEVICE_MIDDLEWARE, "USB_HOST")
 # USB 段中不是 USB 外设实例的名字：CubeMX 的中间件和 USB PD（USBPD），不生成 USB 设备也不警告。
 # The names in the USB section that are not USB peripheral instances: the CubeMX middleware and
 # USB PD (USBPD); they get no USB device and no warning.
@@ -1220,19 +1280,25 @@ _NOT_USB_DEVICES = (*_USB_MIDDLEWARE, "USBPD")
 
 
 def _default_usb_enables(peripherals: dict) -> None:
-    """为 libxr_config 中还没有 enable 的 USB 实例写入默认值。
-    Write the default enable of the USB instances that have none in libxr_config.
+    """为 libxr_config 中还没有 enable 的 USB 实例写入默认值，并检查中间件冲突。
+    Write the default enable of the USB instances that have none in libxr_config and check
+    middleware conflicts.
 
-    CubeMX 中不是主机模式的 USB 实例默认启用；工程启用了 CubeMX 的 USB 中间件时都不启用，并记录
-    一条说明。既不是 _USB_INSTANCES 中的实例、也不是中间件（_NOT_USB_DEVICES）的名字记录一条警告，
-    这样的实例不生成对象。
+    CubeMX 中不是主机模式的 USB 实例默认启用；工程启用了 CubeMX 的 USB 设备中间件时都不启用，
+    并记录一条说明；若用户在启用设备中间件的同时显式设 enable: true 则报错。既不是 _USB_INSTANCES
+    中的实例、也不是中间件（_NOT_USB_DEVICES）的名字记录一条警告，这样的实例不生成对象。
     A USB instance that is not in host mode in CubeMX is enabled by default; when the project
-    enables a CubeMX USB middleware, none is, and a notice says why. A name that is neither an
-    instance of _USB_INSTANCES nor a middleware (_NOT_USB_DEVICES) is warned about; no object is
-    generated for it.
+    enables a CubeMX USB device middleware, none is, and a notice says why (or setting
+    enable: true explicitly raises LibXRConfigError). A name that is neither an instance of
+    _USB_INSTANCES nor a middleware (_NOT_USB_DEVICES) is warned about; no object is generated
+    for it.
     """
     usb = peripherals.get("USB", {})
-    middleware = sorted(name for name in usb if name.upper() in _USB_MIDDLEWARE)
+    device_middleware = sorted(
+        name
+        for name, cfg in usb.items()
+        if name.upper() in _USB_DEVICE_MIDDLEWARE and cfg.get("Role") != "Host"
+    )
     for instance, config in usb.items():
         name = _USB_INSTANCES.get(instance.upper())
         if name is None:
@@ -1249,15 +1315,32 @@ def _default_usb_enables(peripherals: dict) -> None:
             continue
         settings = _settings("USB", name.lower())
         if "enable" in settings:
+            if (
+                _flag(f"USB.{name.lower()}.enable", settings["enable"])
+                and device_middleware
+                and config.get("Role") != "Host"
+            ):
+                raise LibXRConfigError(
+                    tr(
+                        f"{libxr_config_origin}: USB.{name.lower()}.enable is true, but CubeMX "
+                        f"USB middleware {', '.join(device_middleware)} is enabled and conflicts "
+                        "with LibXR's --wrap=HAL_PCD_Init USB device runtime; disable the CubeMX "
+                        f"USB middleware or set USB.{name.lower()}.enable: false",
+                        f"{libxr_config_origin}：USB.{name.lower()}.enable 为 true，但工程同时"
+                        f"启用了 CubeMX 的 USB 中间件 {'、'.join(device_middleware)}，与 LibXR "
+                        "通过 --wrap=HAL_PCD_Init 接管 USB 设备冲突；请在 CubeMX 关闭该 USB "
+                        f"中间件，或将 USB.{name.lower()}.enable 设为 false",
+                    )
+                )
             continue
-        settings["enable"] = not middleware and config.get("Role") != "Host"
-        if middleware:
+        settings["enable"] = not device_middleware and config.get("Role") != "Host"
+        if device_middleware and config.get("Role") != "Host":
             logging.info(
                 tr(
                     f"USB.{name.lower()}.enable defaults to false: the CubeMX middleware "
-                    f"{', '.join(middleware)} uses the USB peripheral",
+                    f"{', '.join(device_middleware)} uses the USB peripheral",
                     f"USB.{name.lower()}.enable 默认为 false：CubeMX 的中间件 "
-                    f"{'、'.join(middleware)} 使用了这个 USB 外设",
+                    f"{'、'.join(device_middleware)} 使用了这个 USB 外设",
                 )
             )
 
@@ -1446,7 +1529,7 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
             )
         )
         cfg["ep0_packet_size"] = 8
-    is_otg = name.startswith("USB_OTG_")
+    is_otg = _is_otg_instance(name)
     rx_fifo_defaulted = "rx_fifo_size" not in cfg
     defaults = {
         "tx_buffer_size": 128,
@@ -2290,7 +2373,7 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 ep0 = _integer("ep0_packet_size", usb_cfg["ep0_packet_size"])
                 tx_sz = _integer("tx_buffer_size", usb_cfg["tx_buffer_size"])
                 rx_sz = _integer("rx_buffer_size", usb_cfg["rx_buffer_size"])
-                is_otg = name.startswith("USB_OTG_")
+                is_otg = _is_otg_instance(name)
                 hardware = _otg_hardware(name, instances[instance]) if is_otg else {}
                 cdcs = _cdc_items(usb_cfg)
                 mcu_info = project_data.get("Mcu", {})
@@ -2794,8 +2877,7 @@ class PeripheralFactory:
             )
             return "", []
 
-        is_otg = name.startswith("USB_OTG_")
-        speed = "HS" if name.endswith("_HS") else "FS"
+        is_otg = _is_otg_instance(name)
 
         ep0_sz = _integer("ep0_packet_size", inst_cfg["ep0_packet_size"])
         # _usb_settings() 已检查这些数值，这里只取出整数。
@@ -2827,13 +2909,7 @@ class PeripheralFactory:
         # Size enum for EP0
         size_enum = {8: "SIZE_8", 16: "SIZE_16", 32: "SIZE_32", 64: "SIZE_64"}[ep0_sz]
         strings = f"{inst_lower}_strings"
-        instance_type = (
-            "STM32USBDeviceOtgFS"
-            if (is_otg and speed == "FS")
-            else "STM32USBDeviceOtgHS"
-            if (is_otg and speed == "HS")
-            else "STM32USBDeviceDevFs"
-        )
+        instance_type = _OTG_DEVICE_CLASSES[name] if is_otg else "STM32USBDeviceDevFs"
 
         def endpoint(number: int) -> str:
             """端点号 number 对应的 USB::Endpoint::EPNumber 枚举值。

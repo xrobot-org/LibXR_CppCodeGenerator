@@ -251,6 +251,8 @@ class Recognition(TestCase):
             ("TIM2_CH1", ("TIM2", "TIM", "CH1")),
             ("ADC1_INP19", ("ADC1", "ADC", "INP19")),
             ("USB_OTG_HS_DM", ("USB_OTG_HS", "USB_OTG", "DM")),
+            ("USB1_OTG_HS_DM", ("USB1_OTG_HS", "USB_OTG", "DM")),
+            ("USB2_OTG_HS_ID", ("USB2_OTG_HS", "USB_OTG", "ID")),
             ("USB_DRD_FS_DP", ("USB_DRD_FS", "USB_DRD", "DP")),
             ("OCTOSPIM_P1_IO2", ("OCTOSPIM_P1", "OCTOSPIM", "IO2")),
             ("CEC", ("CEC", "CEC", "CEC")),

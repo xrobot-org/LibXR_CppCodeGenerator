@@ -15,6 +15,7 @@ import os
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterable
 from re import Pattern
 from typing import Any, TextIO
 
@@ -1167,27 +1168,31 @@ class USBParser(PeripheralParser):
     # hpcd_USB_DRD_FS. The IP name in the .ioc file is USB or USB_DRD_FS itself (as on the
     # STM32G0B1), and the latter records hpcd_USB_DRD_FS as well.
     _DRD_FAMILIES = {"STM32C0", "STM32G0", "STM32H5", "STM32U0", "STM32U3", "STM32U5"}
+    _OTG_INSTANCES = frozenset({"USB_OTG_FS", "USB_OTG_HS", "USB1_OTG_HS", "USB2_OTG_HS"})
+    _MIDDLEWARE_IPS = frozenset({"USB_DEVICE", "USB_HOST", "USBX", "USBPD"})
 
     def parse(self, p_type: str) -> None:
         """找出 USB 相关实例，并收集每个实例的全部属性。
         Find the USB-related instances and collect all properties of each.
 
-        实例来自 Mcu.IP* 中含 USB 的 IP 名，以及以 USB.、USB_OTG_FS.、USB_OTG_HS. 开头的
-        key，按 .ioc 中的出现顺序。
-        The instances come from Mcu.IP* entries that contain USB and from keys starting with
-        USB., USB_OTG_FS. or USB_OTG_HS., in .ioc order.
+        实例来自 Mcu.IP* 中含 USB 的 IP 名、以 USB/USB_DRD_FS/USB*_OTG_* 开头的 key，以及
+        启用了 USBX 的 X-CUBE-AZRTOS 扩展包，按 .ioc 中的出现顺序。
+        The instances come from Mcu.IP* entries that contain USB, keys starting with
+        USB/USB_DRD_FS/USB*_OTG_*, and active X-CUBE-AZRTOS USBX packs, in .ioc order.
 
         "<param>-<profile>" 形式的参数存入 profiles[profile][param]，其余存在实例下；
-        IPParameters 拆成列表。VirtualMode（含各 profile 中的）含 Device 时 Role 为 Device，
-        含 Host 时为 Host，主机模式下 CubeMX 生成的是 HCD 句柄。_DRD_FAMILIES 系列的 USB 实例和
-        IP 名为 USB_DRD_FS 的实例记下 PCDHandle hpcd_USB_DRD_FS。OTG 实例另记下代码生成设置，
-        见 _record_otg_code_generation()。
+        IPParameters 拆成列表。硬件 USB 实例的 Role 依次由 functionlistsort 中的
+        _PCD_Init/_HCD_Init、引脚 Mode 与活跃的 VirtualMode 决定（避免历史切换残留的旧
+        profile 干扰）。_DRD_FAMILIES 系列的 USB 实例和 IP 名为 USB_DRD_FS 的实例记下
+        PCDHandle hpcd_USB_DRD_FS。OTG 实例另记下代码生成设置，见
+        _record_otg_code_generation()。
         A "<param>-<profile>" parameter is stored in profiles[profile][param] and any other
-        under the instance; IPParameters is split into a list. Role is Device when a
-        VirtualMode, profiles included, contains Device and Host when one contains Host; in
-        host mode CubeMX generates an HCD handle. The USB instance of the _DRD_FAMILIES and an
-        instance with the IP name USB_DRD_FS get PCDHandle hpcd_USB_DRD_FS. OTG instances also
-        get their code generation settings, see _record_otg_code_generation().
+        under the instance; IPParameters is split into a list. Role of a hardware USB instance
+        comes from _PCD_Init/_HCD_Init in functionlistsort, pin modes, and finally active
+        VirtualMode entries (ignoring stale profiles left by CubeMX mode switches). The USB
+        instance of the _DRD_FAMILIES and an instance with the IP name USB_DRD_FS get
+        PCDHandle hpcd_USB_DRD_FS. OTG instances also get their code generation settings, see
+        _record_otg_code_generation().
         """
         # 1. 按 .ioc 中的顺序找出 raw_map 里的全部 USB 外设名。
         # 1. Find all USB peripheral names in the raw_map, in .ioc order
@@ -1195,7 +1200,7 @@ class USBParser(PeripheralParser):
         for key, value in self.raw_map.items():
             if self._ioc_key_startswith(key, "Mcu.IP") and "USB" in value:
                 usb_names.setdefault(value)
-            elif re.match(r"^USB(_OTG(_FS|_HS))?\.", key):
+            elif re.match(r"^USB(_DRD_FS|[12]?_OTG_(?:FS|HS))?\.", key):
                 usb_names.setdefault(self._ioc_key_root(key))
 
         logging.debug(f"[USBParser] Detected USB peripherals: {list(usb_names)}")
@@ -1243,21 +1248,193 @@ class USBParser(PeripheralParser):
                     else:
                         self.config.peripherals["USB"][usb_name][rest_key] = value
 
+        azrtos = self._detect_azrtos_usbx()
+        if azrtos is not None:
+            pack, az_role = azrtos
+            if az_role == "Device" and "USBX" not in self.config.peripherals["USB"]:
+                self._ensure_usb_instance("USBX")
+                self.config.peripherals["USB"]["USBX"]["Role"] = "Device"
+                self.config.peripherals["USB"]["USBX"]["Pack"] = pack
+            elif az_role == "Host" and "USBX" in self.config.peripherals["USB"]:
+                self.config.peripherals["USB"]["USBX"].setdefault("Role", "Host")
+
+        if (
+            "USBX" in self.config.peripherals["USB"]
+            and "Role" not in self.config.peripherals["USB"]["USBX"]
+        ):
+            usbx_cfg = self.config.peripherals["USB"]["USBX"]
+            falsy = ("", "0", "false", "disable", "disabled", "none")
+            has_ux_device = any(
+                ("UX_DEVICE" in k.upper() or "DEVICE_CORESTACK" in k.upper())
+                and not isinstance(v, (dict, list))
+                and str(v).strip().lower() not in falsy
+                for k, v in usbx_cfg.items()
+            ) or any(k.startswith("VP_USBX_") and "device" in k.lower() for k in self.raw_map)
+            has_ux_host = any(
+                ("UX_HOST" in k.upper() or "HOST_CORESTACK" in k.upper())
+                and not isinstance(v, (dict, list))
+                and str(v).strip().lower() not in falsy
+                for k, v in usbx_cfg.items()
+            ) or any(k.startswith("VP_USBX_") and "host" in k.lower() for k in self.raw_map)
+            if has_ux_host and not has_ux_device:
+                usbx_cfg["Role"] = "Host"
+            elif has_ux_device:
+                usbx_cfg["Role"] = "Device"
+
         family = self.config.mcu_config.get("Family") or ""
+        init_funcs = _init_functions(self.raw_map)
+        usb_pin_modes = self._usb_pin_modes(usb_names)
         for usb_name, cfg in self.config.peripherals["USB"].items():
-            modes = [cfg.get("VirtualMode")]
-            modes += [profile.get("VirtualMode") for profile in cfg.get("profiles", {}).values()]
-            modes = [str(mode) for mode in modes if mode]
-            if any("Device" in mode for mode in modes):
-                cfg["Role"] = "Device"
-            elif any("Host" in mode for mode in modes):
-                cfg["Role"] = "Host"
+            if usb_name in self._MIDDLEWARE_IPS:
+                continue
+            pmodes = usb_pin_modes.get(usb_name, [])
+            role = self._resolve_usb_role(usb_name, cfg, init_funcs, pmodes)
+            if role is not None:
+                cfg["Role"] = role
+            if pmodes:
+                if role == "Device":
+                    active_mode = next(
+                        (
+                            m
+                            for m in pmodes
+                            if any(tok in m for tok in ("Device", "OTG", "Dual_Role", "Dual-Role"))
+                        ),
+                        pmodes[0],
+                    )
+                elif role == "Host":
+                    active_mode = next((m for m in pmodes if "Host" in m), pmodes[0])
+                else:
+                    active_mode = pmodes[0]
+                cfg["ActiveMode"] = active_mode
             if usb_name == "USB_DRD_FS" or (usb_name == "USB" and family in self._DRD_FAMILIES):
                 cfg["PCDHandle"] = "hpcd_USB_DRD_FS"
-            if usb_name.startswith("USB_OTG_"):
+            if usb_name in self._OTG_INSTANCES:
                 self._record_otg_code_generation(usb_name, cfg)
             elif usb_name in ("USB", "USB_DRD_FS"):
                 self._record_fsdev_vectors(usb_name, cfg)
+
+    def _detect_azrtos_usbx(self) -> tuple[str, str] | None:
+        """检测通过 X-CUBE-AZRTOS-* 扩展包启用的 USBX 中间件；返回 (pack, role) 或 None。
+        Detect active USBX middleware from an X-CUBE-AZRTOS-* pack; returns (pack, role) or None.
+
+        CubeMX 取消勾选 USBX 后仍会在 *_SwParameter 残留 UXOoDeviceOoCoreStack:true，
+        因此必须以 <pack>.USBJjUSBX_Checked=true（或存在未禁用的 VP_*_VS_USBJjUSBX*）为前提。
+        CubeMX leaves stale UXOoDeviceOoCoreStack:true entries in *_SwParameter even after USBX is
+        unchecked, so activation requires <pack>.USBJjUSBX_Checked=true (or a VP_*_VS_USBJjUSBX*
+        virtual pin without USBJjUSBX_Checked=false).
+        """
+        packs: dict[str, None] = {}
+        for key, value in self.raw_map.items():
+            match = re.match(
+                r"^(STMicroelectronics\.X-CUBE-AZRTOS-[^.]+(?:\.[^.]+)*)\.USBJjUSBX_Checked$",
+                key,
+            ) or re.match(
+                r"^(STMicroelectronics\.X-CUBE-AZRTOS-[^.]+(?:\.[^.]+)*)_SwParameter$",
+                key,
+            )
+            if match:
+                packs.setdefault(match.group(1), None)
+            elif self._ioc_key_startswith(key, "Mcu.ThirdParty") and "X-CUBE-AZRTOS" in str(value):
+                packs.setdefault(str(value).strip(), None)
+
+        for pack in packs:
+            pack_base = re.sub(r"\.\d+(?:\.\d+)*$", "", pack)
+            has_vp = any(
+                k.startswith(f"VP_{pack_base}_VS_USBJjUSBX") and k.endswith((".Mode", ".Signal"))
+                for k in self.raw_map
+            )
+            checked = str(self.raw_map.get(f"{pack}.USBJjUSBX_Checked", "")).strip().lower()
+            if checked != "true" and not (has_vp and checked != "false"):
+                continue
+            sw_param = str(self.raw_map.get(f"{pack}_SwParameter", "")).replace("\\:", ":")
+            enabled_keys: list[str] = []
+            for entry in sw_param.split(";"):
+                entry = entry.strip()
+                if ":" not in entry:
+                    continue
+                k, v = entry.split(":", 1)
+                if v.strip().lower() == "true":
+                    enabled_keys.append(k)
+            if any("UXOoDevice" in k for k in enabled_keys):
+                return pack, "Device"
+            if any("UXOoHost" in k for k in enabled_keys):
+                return pack, "Host"
+        return None
+
+    def _usb_pin_modes(self, usb_names: Iterable[str]) -> dict[str, list[str]]:
+        """收集物理引脚、专用 USB 引脚和虚拟引脚上每个硬件 USB 实例当前的 Mode，按 .ioc 顺序去重。
+        Collect current pin, dedicated USB pin, and virtual-pin Mode values for each hardware USB
+        instance.
+        """
+        hw_names = sorted(
+            (name for name in usb_names if name not in self._MIDDLEWARE_IPS),
+            key=len,
+            reverse=True,
+        )
+        if not hw_names:
+            return {}
+        excluded_pins = set(usb_names) | self._MIDDLEWARE_IPS
+        pin_modes: dict[str, list[str]] = defaultdict(list)
+        for key, value in self.raw_map.items():
+            pin, _, prop = key.rpartition(".")
+            if prop != "Mode" or pin in excluded_pins:
+                continue
+            signal = str(self.raw_map.get(f"{pin}.Signal") or "").strip()
+            if not signal:
+                continue
+            for name in hw_names:
+                if signal == name or signal.startswith(f"{name}_"):
+                    mode = str(value).strip()
+                    if mode and mode not in pin_modes[name]:
+                        pin_modes[name].append(mode)
+                    break
+        return pin_modes
+
+    @staticmethod
+    def _resolve_usb_role(
+        usb_name: str,
+        cfg: dict[str, Any],
+        init_funcs: dict[str, list[dict[str, Any]]],
+        pin_modes: list[str],
+    ) -> str | None:
+        """按 functionlistsort > 引脚 Mode > IPParameters 对应 profile 的顺序确定 USB 角色。
+        Determine USB role using functionlistsort, then active pin modes, then VirtualMode.
+        """
+        funcs = [e["function"] for e in init_funcs.get(usb_name, []) if e["generate"]]
+        if any(fn.endswith("_PCD_Init") for fn in funcs):
+            return "Device"
+        if any(fn.endswith("_HCD_Init") for fn in funcs):
+            return "Host"
+        if pin_modes:
+            if any(
+                any(tok in m for tok in ("Device", "OTG", "Dual_Role", "Dual-Role"))
+                for m in pin_modes
+            ):
+                return "Device"
+            if any("Host" in m for m in pin_modes):
+                return "Host"
+        profiles = cfg.get("profiles", {})
+        ip_params = [str(item) for item in (cfg.get("IPParameters") or []) if item]
+        if ip_params:
+            modes = []
+            for item in ip_params:
+                if item == "VirtualMode":
+                    modes.append(cfg.get("VirtualMode"))
+                elif item.startswith("VirtualMode-"):
+                    prof_name = item.split("-", 1)[1]
+                    if prof_name in profiles:
+                        modes.append(profiles[prof_name].get("VirtualMode"))
+        else:
+            modes = [
+                cfg.get("VirtualMode"),
+                *(profile.get("VirtualMode") for profile in profiles.values()),
+            ]
+        modes = [str(mode) for mode in modes if mode]
+        if any("Device" in mode for mode in modes):
+            return "Device"
+        if any("Host" in mode for mode in modes):
+            return "Host"
+        return None
 
     _FSDEV_IRQS = frozenset(
         {
@@ -1307,11 +1484,15 @@ class USBParser(PeripheralParser):
         file.
         """
         self._record_usb_init_function(usb_name, cfg)
-        stem = usb_name[len("USB_") :]  # OTG_FS / OTG_HS
+        if usb_name.startswith("USB_OTG_"):
+            stem = usb_name[len("USB_") :]  # OTG_FS / OTG_HS
+            irq_pattern = re.compile(rf"(?:USB_)?{stem}(_\w+)?_IRQn")
+        else:
+            irq_pattern = re.compile(rf"{re.escape(usb_name)}(_\w+)?_IRQn")
         vectors = {}
         for key, value in self.raw_map.items():
             root, _, irq = key.partition(".")
-            if root != "NVIC" or not re.fullmatch(rf"(?:USB_)?{stem}(_\w+)?_IRQn", irq):
+            if root != "NVIC" or not irq_pattern.fullmatch(irq):
                 continue
             fields = str(value).replace("\\:", ":").split(":")
             vectors[irq] = {
@@ -1882,6 +2063,8 @@ def _drop_ungenerated_instances(config: ConfigurationManager, raw_map: dict[str,
     functions = _init_functions(raw_map)
     for p_type, group in config.peripherals.items():
         for name in list(group):
+            if p_type == "USB" and name == "USBX" and group[name].get("Pack"):
+                continue
             entries = [e for e in functions.get(name, []) if e["generate"]]
             if enabled and name not in enabled:
                 reason = tr(
