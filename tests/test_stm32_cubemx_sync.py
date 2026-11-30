@@ -8,6 +8,7 @@ and the log of a failed sync.
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,7 +126,7 @@ class HookScripts(TestCase):
             os.makedirs(os.path.join(directory, "cmake"))
             bin_dir = os.path.join(directory, "bin")
             os.makedirs(bin_dir)
-            for cmd in ("sh", "dirname", "mkdir", "cat"):
+            for cmd in ("sh", "dirname", "mkdir", "cat", "tr"):
                 found = shutil.which(cmd)
                 if found:
                     os.symlink(found, os.path.join(bin_dir, cmd))
@@ -148,17 +149,120 @@ class HookScripts(TestCase):
             self.assertIn("pip install -U libxr", log)
             self.assertIn(log.strip(), result.stdout)
 
+    @unittest.skipUnless(shutil.which("sh"), "sh is not available")
+    def test_sh_tolerates_crlf_hook_sh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            os.makedirs(os.path.join(directory, "cmake"))
+            bin_dir = os.path.join(directory, "bin")
+            os.makedirs(bin_dir)
+            for cmd in ("sh", "dirname", "mkdir", "cat", "tr"):
+                found = shutil.which(cmd)
+                if found:
+                    os.symlink(found, os.path.join(bin_dir, cmd))
+            for relative, text in (
+                (cubemx_sync.HOOK_CMD, cubemx_sync.HOOK_CMD_TEXT),
+                (cubemx_sync.HOOK_SH, cubemx_sync.HOOK_SH_TEXT),
+            ):
+                Path(directory, relative).write_text(text, encoding="utf-8", newline="\r\n")
+            result = subprocess.run(
+                ["sh", cubemx_sync.HOOK_CMD],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                env={"PATH": bin_dir, "LIBXR_PYTHON": ""},
+            )
+            self.assertEqual(result.returncode, 1)
+            log = Path(directory, cubemx_sync.SYNC_LOG).read_text(encoding="utf-8")
+            self.assertIn("[LibXR] FAILED: no Python with a libxr that has", log)
+
     def test_hook_scripts_try_libxr_cli_and_quote_cd(self):
-        self.assertIn(
-            "where libxr >nul 2>&1 && libxr stm32 sync --help >nul 2>&1", cubemx_sync.HOOK_CMD_TEXT
-        )
-        self.assertIn("libxr stm32 sync --after-cubemx -d .", cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn("tr -d '\\r'", cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn("LIBXR_HOOK_DIR=", cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn("LIBXR_CACHED_PYTHON", cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn("call libxr stm32 sync --help >nul 2>&1", cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn("call libxr stm32 sync --after-cubemx -d .", cubemx_sync.HOOK_CMD_TEXT)
         self.assertIn('in "%CD%".', cubemx_sync.HOOK_CMD_TEXT)
+        self.assertIn("${LIBXR_HOOK_DIR:-", cubemx_sync.HOOK_SH_TEXT)
+        self.assertIn(".libxr/python", cubemx_sync.HOOK_SH_TEXT)
         self.assertIn(
             "if command -v libxr >/dev/null 2>&1 && libxr stm32 sync --help >/dev/null 2>&1; then",
             cubemx_sync.HOOK_SH_TEXT,
         )
         self.assertIn("exec libxr stm32 sync --after-cubemx -d .", cubemx_sync.HOOK_SH_TEXT)
+
+    @unittest.skipUnless(os.name == "nt", "Windows cmd.exe only")
+    def test_cmd_calls_bat_libxr_shim_and_continues(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "project"
+            shim_dir = Path(directory) / "shim"
+            (project / "cmake").mkdir(parents=True)
+            shim_dir.mkdir(parents=True)
+            (project / cubemx_sync.HOOK_CMD).write_text(
+                cubemx_sync.HOOK_CMD_TEXT, encoding="utf-8", newline="\r\n"
+            )
+            calls_log = project / "shim_calls.log"
+            (shim_dir / "libxr.bat").write_text(
+                f'@echo off\n>> "{calls_log}" echo %*\nexit /b 0\n',
+                encoding="utf-8",
+                newline="\r\n",
+            )
+            system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+            system32 = os.path.join(system_root, "System32")
+            result = subprocess.run(
+                ["cmd.exe", "/c", str(Path(cubemx_sync.HOOK_CMD))],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                env={"PATH": f"{shim_dir};{system32}", "SYSTEMROOT": system_root},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                [line.strip() for line in calls],
+                ["stm32 sync --help", "stm32 sync --after-cubemx -d ."],
+            )
+
+    @unittest.skipUnless(os.name == "nt", "Windows cmd.exe only")
+    def test_cmd_uses_cached_python_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / "cmake").mkdir(parents=True)
+            (project / ".libxr").mkdir(parents=True)
+            (project / cubemx_sync.HOOK_CMD).write_text(
+                cubemx_sync.HOOK_CMD_TEXT, encoding="utf-8", newline="\r\n"
+            )
+            (project / cubemx_sync.CACHED_PYTHON).write_text(
+                sys.executable + "\n", encoding="utf-8", newline="\n"
+            )
+            src_dir = str(Path(__file__).resolve().parents[1] / "src")
+            system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+            system32 = os.path.join(system_root, "System32")
+            result = subprocess.run(
+                ["cmd.exe", "/c", str(Path(cubemx_sync.HOOK_CMD))],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": system32,
+                    "SYSTEMROOT": system_root,
+                    "PYTHONPATH": src_dir,
+                    "XR_LANG": "en",
+                },
+            )
+            self.assertEqual(result.returncode, 1)
+            log = (project / cubemx_sync.SYNC_LOG).read_text(encoding="utf-8")
+            self.assertIn("missing Core/ directory", log)
+            self.assertNotIn("no Python with a libxr that has", log)
+
+    def test_install_hook_records_cached_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ioc_path = root / "Board.ioc"
+            ioc_path.write_text(IOC, encoding="utf-8")
+            with self.assertLogs(level="INFO"):
+                cubemx_sync.install_hook(str(root), str(ioc_path))
+            cached = (root / cubemx_sync.CACHED_PYTHON).read_text(encoding="utf-8")
+            self.assertEqual(cached, sys.executable + "\n")
 
     @unittest.skipUnless(os.name == "nt", "Windows cmd.exe only")
     def test_cmd_reports_missing_libxr_in_path_with_special_chars(self):

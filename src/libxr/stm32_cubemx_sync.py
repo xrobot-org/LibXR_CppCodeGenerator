@@ -44,17 +44,20 @@ from libxr.output import _Formatter
 # hands over to HOOK_SH.
 HOOK_CMD = "cmake/libxr_after_cubemx.cmd"
 HOOK_SH = "cmake/libxr_after_cubemx.sh"
-# sync 的输出，LibXR.CMake 报错时附上它。
-# The output of sync, which LibXR.CMake shows when it fails the build.
+# sync 的输出和缓存的 Python 解释器路径（位于 .libxr/，已在 .gitignore 中忽略）。
+# The output of sync, which LibXR.CMake shows when it fails the build, and the cached Python
+# executable used when GUI tools lack the shell environment.
 SYNC_LOG = ".libxr/after_cubemx.log"
+CACHED_PYTHON = ".libxr/python"
 # .ioc 中生成后脚本的键。
 # The key of the post-generation script in the .ioc file.
 AFTER_SCRIPT_KEY = "ProjectManager.UAScriptAfterPath"
 
 # 第一行：sh 执行到这里为止（# 之后是注释，吞掉 Windows 签出时行尾的 \r）；cmd 把它当标号。
+# 用 tr 去掉 HOOK_SH 可能带的 \r 后喂给 sh，避免默认 autocrlf=true 检出后报语法错误。
 # The first line: sh stops here (what follows # is a comment and absorbs the \r of a Windows
-# checkout); cmd takes it for a label.
-HOOK_CMD_TEXT = """:; exec sh "$(dirname "$0")/libxr_after_cubemx.sh" "$@"; exit 1 #
+# checkout); cmd takes it for a label. Strip any \r from HOOK_SH via tr before feeding it to sh.
+HOOK_CMD_TEXT = """:; d="$(dirname "$0")"; if command -v tr >/dev/null 2>&1; then tr -d '\\r' < "$d/libxr_after_cubemx.sh" | LIBXR_HOOK_DIR="$d" exec sh -s "$@"; else exec sh "$d/libxr_after_cubemx.sh" "$@"; fi; exit 1 #
 @echo off
 rem STM32CubeMX runs this after it generates the code (Project Manager > Code Generator >
 rem User Actions > After Code Generation). It runs `libxr stm32 sync` for this project;
@@ -63,26 +66,41 @@ setlocal
 cd /d "%~dp0.."
 if not exist .libxr mkdir .libxr
 if defined LIBXR_PYTHON (
-  "%LIBXR_PYTHON%" -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && (
-    "%LIBXR_PYTHON%" -m libxr stm32 sync --after-cubemx -d .
-    exit /b
-  )
+  "%LIBXR_PYTHON%" -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && goto :run_env
 )
-where libxr >nul 2>&1 && libxr stm32 sync --help >nul 2>&1 && (
-  libxr stm32 sync --after-cubemx -d .
-  exit /b
+if exist .libxr\\python (
+  set "LIBXR_CACHED_PYTHON="
+  set /p LIBXR_CACHED_PYTHON=<.libxr\\python
 )
-python -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && (
-  python -m libxr stm32 sync --after-cubemx -d .
-  exit /b
+if defined LIBXR_CACHED_PYTHON (
+  "%LIBXR_CACHED_PYTHON%" -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && goto :run_cached
 )
-py -3 -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && (
-  py -3 -m libxr stm32 sync --after-cubemx -d .
-  exit /b
-)
-> .libxr\\after_cubemx.log echo [LibXR] FAILED: no Python with a libxr that has `libxr stm32 sync` was found (tried LIBXR_PYTHON, libxr, python, py -3). Install or update it with `pip install -U libxr`, or set LIBXR_PYTHON to the python.exe that has it, then run `python -m libxr stm32 sync` in "%CD%".
+where libxr >nul 2>&1 && call libxr stm32 sync --help >nul 2>&1 && goto :run_cli
+python -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && goto :run_python
+py -3 -c "import libxr.stm32_cubemx_sync" >nul 2>&1 && goto :run_py
+> .libxr\\after_cubemx.log echo [LibXR] FAILED: no Python with a libxr that has `libxr stm32 sync` was found (tried LIBXR_PYTHON, .libxr/python, libxr, python, py -3). Install or update it with `pip install -U libxr`, or set LIBXR_PYTHON to the python.exe that has it, then run `python -m libxr stm32 sync` in "%CD%".
 type .libxr\\after_cubemx.log
 exit /b 1
+
+:run_env
+"%LIBXR_PYTHON%" -m libxr stm32 sync --after-cubemx -d .
+exit /b %errorlevel%
+
+:run_cached
+"%LIBXR_CACHED_PYTHON%" -m libxr stm32 sync --after-cubemx -d .
+exit /b %errorlevel%
+
+:run_cli
+call libxr stm32 sync --after-cubemx -d .
+exit /b %errorlevel%
+
+:run_python
+python -m libxr stm32 sync --after-cubemx -d .
+exit /b %errorlevel%
+
+:run_py
+py -3 -m libxr stm32 sync --after-cubemx -d .
+exit /b %errorlevel%
 """
 
 HOOK_SH_TEXT = """#!/bin/sh
@@ -90,10 +108,17 @@ HOOK_SH_TEXT = """#!/bin/sh
 # Manager > Code Generator > User Actions > After Code Generation). It runs
 # `libxr stm32 sync` for this project; the output also goes to .libxr/after_cubemx.log.
 # Written by `libxr stm32 setup`.
-cd "$(dirname "$0")/.." || exit 1
+cd "${LIBXR_HOOK_DIR:-$(dirname "$0")}/.." || exit 1
 mkdir -p .libxr
 if [ -n "${LIBXR_PYTHON:-}" ] && command -v "$LIBXR_PYTHON" >/dev/null 2>&1 && "$LIBXR_PYTHON" -c "import libxr.stm32_cubemx_sync" >/dev/null 2>&1; then
   exec "$LIBXR_PYTHON" -m libxr stm32 sync --after-cubemx -d .
+fi
+if [ -r .libxr/python ]; then
+  IFS= read -r LIBXR_CACHED_PYTHON < .libxr/python || true
+  LIBXR_CACHED_PYTHON=${LIBXR_CACHED_PYTHON%"$(printf '\\r')"}
+  if [ -n "$LIBXR_CACHED_PYTHON" ] && [ -x "$LIBXR_CACHED_PYTHON" ] && "$LIBXR_CACHED_PYTHON" -c "import libxr.stm32_cubemx_sync" >/dev/null 2>&1; then
+    exec "$LIBXR_CACHED_PYTHON" -m libxr stm32 sync --after-cubemx -d .
+  fi
 fi
 if command -v libxr >/dev/null 2>&1 && libxr stm32 sync --help >/dev/null 2>&1; then
   exec libxr stm32 sync --after-cubemx -d .
@@ -103,7 +128,7 @@ for py in python3 python; do
     exec "$py" -m libxr stm32 sync --after-cubemx -d .
   fi
 done
-echo "[LibXR] FAILED: no Python with a libxr that has \\`libxr stm32 sync\\` was found (tried ${LIBXR_PYTHON:+$LIBXR_PYTHON, }libxr, python3, python). Install or update it with \\`pip install -U libxr\\`, or set LIBXR_PYTHON to the python that has it, then run \\`python3 -m libxr stm32 sync\\` in $(pwd)." > .libxr/after_cubemx.log
+echo "[LibXR] FAILED: no Python with a libxr that has \\`libxr stm32 sync\\` was found (tried ${LIBXR_PYTHON:+$LIBXR_PYTHON, }.libxr/python, libxr, python3, python). Install or update it with \\`pip install -U libxr\\`, or set LIBXR_PYTHON to the python that has it, then run \\`python3 -m libxr stm32 sync\\` in $(pwd)." > .libxr/after_cubemx.log
 cat .libxr/after_cubemx.log
 exit 1
 """
@@ -309,6 +334,16 @@ def _ignore_log(project_dir: str) -> None:
         f.write(content + ".libxr/" + newline)
 
 
+def _record_python(project_dir: str) -> None:
+    """把当前运行 setup / sync 的 Python 解释器路径写入 .libxr/python，供无终端环境变量的 GUI 启动
+    CubeMX 时回退使用。
+    Record the current Python executable path in .libxr/python so GUI-launched CubeMX without
+    shell environment variables can still find it.
+    """
+    if sys.executable:
+        _write_if_changed(os.path.join(project_dir, CACHED_PYTHON), sys.executable + "\n")
+
+
 def install_hook(project_dir: str, ioc_path: str) -> None:
     """写出生成后脚本并在 .ioc 中登记它；.ioc 已登记别的脚本时保留它，记录警告说明怎样从那个脚本
     调用 HOOK_CMD。
@@ -322,6 +357,7 @@ def install_hook(project_dir: str, ioc_path: str) -> None:
     _make_executable(project_dir, HOOK_CMD)
     _make_executable(project_dir, HOOK_SH)
     _ignore_log(project_dir)
+    _record_python(project_dir)
     text = _read_ioc(ioc_path)
     new_text, other = set_after_script(text, HOOK_CMD)
     name = os.path.basename(ioc_path)
@@ -430,6 +466,7 @@ def sync(project_dir: str, after_cubemx: bool = False) -> int:
                 _write_if_changed(os.path.join(project_dir, relative), text)
             _make_executable(project_dir, HOOK_CMD)
             _make_executable(project_dir, HOOK_SH)
+        _record_python(project_dir)
         ok = True
     except SystemExit as error:
         # The steps log their own error before they exit.
