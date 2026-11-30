@@ -43,18 +43,6 @@ used_handles = set()
 # 本次生成的 DMA 缓冲区，键为缓冲区名。
 # The DMA buffers of this generation, keyed by buffer name.
 dma_buffers = {}
-# 本次生成的中断向量函数（CubeMX 不生成时由生成器补上），每个是若干行。
-# The interrupt vector functions of this generation (written when CubeMX generates none), each
-# a list of lines.
-interrupt_vectors = []
-# 本次生成了 LibXR 设备对象的 OTG 实例（如 USB_OTG_FS）；libxr stm32 sync 据此修改 .ioc。
-# The OTG instances that got a LibXR device object in this generation (such as USB_OTG_FS);
-# libxr stm32 sync changes the .ioc file for them.
-otg_devices = []
-# 工程 Core/Src 中 CubeMX 生成的中断函数名；没有 Core/Src 时为 None，这时按 .ioc 的设置判断。
-# The interrupt handler names CubeMX generated in Core/Src of the project; None without
-# Core/Src, and the .ioc settings decide then.
-cubemx_irq_handlers: set[str] | None = None
 # 本次生成是否带 --xrobot：不带时不被引用的通道引用用 UNUSED 标记。
 # Whether this generation has --xrobot: without it, channel references nothing uses are
 # marked with UNUSED.
@@ -113,14 +101,12 @@ def reset_settings() -> None:
     carries nothing over.
     """
     global libxr_config_document, libxr_config_origin, libxr_config_label, rtos_priorities
-    global cubemx_irq_handlers
     libxr_settings.clear()
     libxr_settings.update(copy.deepcopy(DEFAULT_SETTINGS))
     libxr_config_document = None
     libxr_config_origin = "libxr_config.yaml"
     libxr_config_label = "libxr_config.yaml"
     rtos_priorities = None
-    cubemx_irq_handlers = None
 
 
 def initialize_registry(use_xrobot: bool) -> None:
@@ -136,8 +122,6 @@ def initialize_registry(use_xrobot: bool) -> None:
     used_headers.clear()
     used_handles.clear()
     dma_buffers.clear()
-    interrupt_vectors.clear()
-    otg_devices.clear()
     if use_xrobot:
         _register_device("power_manager", "PowerManager", tr("power manager", "电源管理器"))
 
@@ -1020,77 +1004,10 @@ def _otg_hardware(name: str, config: dict) -> dict:
     }
 
 
-def _irq_vector_lines(handler: str, body: str) -> list[str]:
-    """生成单个无参中断服务函数的 C++ 定义，不超过 COLUMN_LIMIT 时与 clang-format 一致写成单行。
-    Emit one C++ ISR wrapper matching clang-format: single line when within COLUMN_LIMIT.
+def _warn_static_uncalled_init(name: str, config: dict) -> None:
+    """初始化函数被取消调用但仍声明为 static 时发出警告。
+    Warn when MX_<name>_PCD_Init is not called while still marked static.
     """
-    single = f'extern "C" void {handler}(void) {{ {body} }}'
-    if len(single) <= COLUMN_LIMIT:
-        return [single]
-    return [f'extern "C" void {handler}(void)', "{", f"{INDENT}{body}", "}"]
-
-
-def _otg_vector(name: str, config: dict, family: str = "") -> list[str]:
-    """OTG 实例的中断向量函数：CubeMX 生成了中断函数时为空列表，否则是调用驱动 Dispatch() 的
-    向量函数定义。
-    The interrupt vector function of an OTG instance: an empty list when CubeMX generates the
-    interrupt handler, otherwise the definition of a vector function that calls the driver's
-    Dispatch().
-
-    CubeMX 保持默认设置即可：LibXR 在链接时包装 HAL_PCD_Init() 和 HAL_PCD_IRQHandler()，main()
-    调用的 MX_<实例>_PCD_Init() 不再初始化控制器，CubeMX 生成的 <实例>_IRQHandler() 进入驱动。
-    取消了 Generate IRQ handler 时向量函数由这里生成。设置取自解析器记下的 InitCalled、
-    InitStatic、Vectors 和 CodeGenRecorded（见 USBParser）；缺少这些键的旧解析结果按 CubeMX
-    默认处理。如果初始化函数没有调用且为 static 时记录警告：没有调用的 static 函数会产生编译
-    警告。在 STM32WBA 上主中断为 USB_OTG_HS_IRQn。
-    CubeMX can keep its default settings: LibXR wraps HAL_PCD_Init() and HAL_PCD_IRQHandler()
-    at link time, so MX_<instance>_PCD_Init() called from main() no longer initializes the
-    controller and the <instance>_IRQHandler() CubeMX generates enters the driver. With
-    Generate IRQ handler unticked, the vector function is generated here. The settings come
-    from InitCalled, InitStatic, Vectors and CodeGenRecorded that the parser records (see
-    USBParser); an older parse result without these keys is treated as the CubeMX default. An
-    initialization function that is not called and static gets a warning: an uncalled static
-    function draws a compiler warning. On STM32WBA the main interrupt is USB_OTG_HS_IRQn.
-
-    Raises:
-        LibXRConfigError: NVIC 中显式禁用了主中断；没有它 USB 不会有任何中断。
-            The main interrupt is explicitly disabled in NVIC; without it USB gets no
-            interrupt at all.
-    """
-    stem = name[len("USB_") :]
-    vectors = config.get("Vectors")
-    if family.upper() == "STM32WBA" or (vectors and f"USB_{stem}_IRQn" in vectors):
-        main_irq = f"USB_{stem}_IRQn"
-    else:
-        main_irq = f"{stem}_IRQn"
-    handler = main_irq[: -len("_IRQn")] + "_IRQHandler"
-    if vectors and main_irq in vectors:
-        main = dict(vectors[main_irq])
-    else:
-        recorded = bool(config.get("CodeGenRecorded"))
-        if recorded:
-            logging.warning(
-                tr(
-                    f"{name}: {main_irq} is not enabled in STM32CubeMX NVIC; enable it there so "
-                    "CubeMX configures priority and HAL_NVIC_EnableIRQ (emitting fallback "
-                    "Dispatch handler; reset priority 0 can assert under FreeRTOS)",
-                    f"{name}：STM32CubeMX 的 NVIC 中未开启 {main_irq}；请在该处开启以便 CubeMX 配置"
-                    "优先级与 HAL_NVIC_EnableIRQ（已生成兜底 Dispatch 中断函数，但默认优先级 0 在 "
-                    "FreeRTOS 下可能触发断言）",
-                )
-            )
-        main = {"Enabled": True, "Handler": not recorded}
-    if cubemx_irq_handlers is not None:
-        # The generated sources decide: the .ioc file may already be changed while the code
-        # in Core/Src still comes from the earlier settings.
-        main["Handler"] = handler in cubemx_irq_handlers
-    if not main.get("Enabled"):
-        raise LibXRConfigError(
-            tr(
-                f"{name}: {main_irq} is not enabled; enable it in STM32CubeMX NVIC",
-                f"{name}：没有开启 {main_irq}；请在 STM32CubeMX 的 NVIC 中开启",
-            )
-        )
     function = f"MX_{name}_PCD_Init"
     if config.get("InitStatic") and not config.get("InitCalled", True):
         logging.warning(
@@ -1101,35 +1018,75 @@ def _otg_vector(name: str, config: dict, family: str = "") -> list[str]:
                 "Settings 中取消它的 Visibility (Static)，以免产生未使用函数的警告",
             )
         )
-    generated: list[str] = []
+
+
+def _warn_missing_cubemx_handler(name: str, irq: str, dispatch: str) -> None:
+    """用户在 CubeMX 取消 Generate IRQ handler 时提示用户自行提供强符号转发函数。
+    Warn the user to define a strong IRQHandler forwarding to Dispatch when Generate IRQ
+    handler is unticked in CubeMX.
+    """
+    handler = irq[: -len("_IRQn")] + "_IRQHandler"
+    logging.warning(
+        tr(
+            f"{name}: {irq} has Generate IRQ handler unticked in STM32CubeMX; provide "
+            f'`extern "C" void {handler}(void) {{ {dispatch} }}` in user code',
+            f"{name}：STM32CubeMX 中取消了 {irq} 的 Generate IRQ handler；请在用户代码中自行"
+            f'提供 `extern "C" void {handler}(void) {{ {dispatch} }}`',
+        )
+    )
+
+
+def _check_otg_vectors(name: str, config: dict, family: str = "") -> None:
+    """校验 OTG 实例在 STM32CubeMX NVIC 中的主中断与副中断配置。
+    Validate the STM32CubeMX NVIC configuration of an OTG instance's main and secondary IRQs.
+
+    默认保持 CubeMX 生成 <实例>_IRQHandler() 即可：LibXR 在链接时通过 --wrap=HAL_PCD_Init 与
+    --wrap=HAL_PCD_IRQHandler 接管初始化和中断。主中断缺失或未开启、启用了 *_WKUP_IRQn、或开启
+    了专用 EP1_IN/EP1_OUT 且取消 Generate IRQ handler 时报错；主中断取消生成中断函数或开启了
+    带 Handler 的 EP1_IN/EP1_OUT 时发出提示警告。
+    """
+    vectors = config.get("Vectors")
+    if not vectors and not config.get("CodeGenRecorded"):
+        return
+    stem = name[len("USB_") :]
+    if family.upper() == "STM32WBA" or (vectors and f"USB_{stem}_IRQn" in vectors):
+        main_irq = f"USB_{stem}_IRQn"
+    else:
+        main_irq = f"{stem}_IRQn"
+    main = dict(vectors[main_irq]) if (vectors and main_irq in vectors) else None
+    if not main or not main.get("Enabled"):
+        raise LibXRConfigError(
+            tr(
+                f"{name}: {main_irq} is not enabled; enable it in STM32CubeMX NVIC",
+                f"{name}：没有开启 {main_irq}；请在 STM32CubeMX 的 NVIC 中开启",
+            )
+        )
     if not main.get("Handler"):
-        generated += _irq_vector_lines(handler, f"STM32USBOtgDevice::Dispatch({name});")
-    # 若 CubeMX 仍开启了 EP1_IN/EP1_OUT 等副中断却未生成 Handler，为其补上 Dispatch 转发；
-    # 若开启了无 Handler 的 WKUP 副中断则拒绝生成，避免未清 EXTI 挂起位导致重入。
-    # Emit Dispatch wrappers for enabled secondary OTG IRQs (such as EP1_IN/EP1_OUT) that lack
-    # CubeMX handlers; refuse enabled WKUP IRQs without handlers since EXTI is not cleared.
-    if vectors:
-        for irq in sorted(vectors):
-            if irq == main_irq:
-                continue
-            sub = dict(vectors[irq])
-            if not sub.get("Enabled"):
-                continue
-            sub_handler = irq[: -len("_IRQn")] + "_IRQHandler"
-            if cubemx_irq_handlers is not None:
-                sub["Handler"] = sub_handler in cubemx_irq_handlers
-            if not sub.get("Handler"):
-                if irq.endswith("_WKUP_IRQn"):
-                    raise LibXRConfigError(
-                        tr(
-                            f"{name}: {irq} is enabled in CubeMX NVIC without an IRQ handler; "
-                            f"disable {irq} in CubeMX NVIC or run `libxr stm32 sync`",
-                            f"{name}：CubeMX 的 NVIC 开启了 {irq} 但未生成中断函数；请在 NVIC 中"
-                            f"关闭 {irq} 或运行 `libxr stm32 sync`",
-                        )
-                    )
-                generated += _irq_vector_lines(sub_handler, f"STM32USBOtgDevice::Dispatch({name});")
-    return generated
+        _warn_missing_cubemx_handler(name, main_irq, f"LibXR::STM32USBOtgDevice::Dispatch({name});")
+    _warn_static_uncalled_init(name, config)
+    if not vectors:
+        return
+    for irq in sorted(vectors):
+        if irq == main_irq:
+            continue
+        sub = dict(vectors[irq])
+        if not sub.get("Enabled"):
+            continue
+        if irq.endswith("_WKUP_IRQn") or not sub.get("Handler"):
+            raise LibXRConfigError(
+                tr(
+                    f"{name}: {irq} must be disabled in STM32CubeMX NVIC",
+                    f"{name}：请在 STM32CubeMX 的 NVIC 中关闭 {irq}",
+                )
+            )
+        logging.warning(
+            tr(
+                f"{name}: {irq} is enabled in STM32CubeMX NVIC but unused by LibXR; disable it "
+                "in CubeMX NVIC to save vector code",
+                f"{name}：STM32CubeMX 的 NVIC 中开启了无用的副中断 {irq}；建议在 CubeMX NVIC 中"
+                "关闭它以节省中断向量代码",
+            )
+        )
 
 
 def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfigError:
@@ -1360,65 +1317,58 @@ def _fsdev_irq_lines(
     return ()
 
 
-def _fsdev_vector(name: str, config: dict, family: str = "", mcu: str = "") -> list[str]:
-    """FSDEV/DRD 实例的中断向量函数：CubeMX 生成了中断函数时为空列表，否则是调用驱动
-    Dispatch() 的向量函数定义。
-    The interrupt vector function of an FSDEV or DRD instance: an empty list when CubeMX
-    generates the interrupt handler, otherwise the definition of a vector function that
-    calls the driver's Dispatch().
+_FSDEV_WAKEUP_IRQS = (
+    "USBWakeUp_IRQn",
+    "USBWakeUp_RMP_IRQn",
+    "USB_FS_WKUP_IRQn",
+    "USB_WKUP_IRQn",
+)
 
-    CubeMX 默认生成各对应的 <IRQ>_IRQHandler()，在链接时被包装进 LibXR::STM32USBDeviceDevFs::
-    Dispatch()。对 NVIC 中开启但取消 Generate IRQ handler 的中断线补出向量函数（包括
-    F1/F3/G4/WB/L1 的 LP + HP 双线）。主中断线被显式禁用时报错；新解析器记下 CodeGenRecorded
-    但缺少主中断线时发出警告。
-    By default CubeMX generates each <IRQ>_IRQHandler(), which is wrapped into
-    LibXR::STM32USBDeviceDevFs::Dispatch() at link time. Enabled lines whose handler generation
-    is unticked get vector functions here (covering LP + HP dual-line parts). An explicitly
-    disabled primary line raises an error; a CodeGenRecorded config missing the primary line logs
-    a warning.
+
+def _check_fsdev_vectors(name: str, config: dict, family: str = "", mcu: str = "") -> None:
+    """校验 FSDEV/DRD 实例在 STM32CubeMX NVIC 中的中断线、唤醒中断与初始化调用设置。
+    Validate NVIC IRQ lines (both LP and HP on dual-line MCUs), wakeup IRQs, and init-call
+    settings for an FSDEV or DRD instance.
     """
     vectors = config.get("Vectors")
     if not vectors and not config.get("CodeGenRecorded"):
-        return []
+        return
+    if vectors:
+        for irq in _FSDEV_WAKEUP_IRQS:
+            if vectors.get(irq, {}).get("Enabled"):
+                raise LibXRConfigError(
+                    tr(
+                        f"{name}: {irq} must be disabled in STM32CubeMX NVIC",
+                        f"{name}：请在 STM32CubeMX 的 NVIC 中关闭 {irq}",
+                    )
+                )
     irq_lines = _fsdev_irq_lines(name, config, vectors, family, mcu)
-    if not irq_lines:
-        return []
-    primary = irq_lines[0]
-    recorded = bool(config.get("CodeGenRecorded"))
-    if (not vectors or primary not in vectors) and recorded:
-        logging.warning(
-            tr(
-                f"{name}: {primary} is not enabled in STM32CubeMX NVIC; enable it there so "
-                "CubeMX configures priority and HAL_NVIC_EnableIRQ (emitting fallback Dispatch "
-                "handler; reset priority 0 can assert under FreeRTOS)",
-                f"{name}：STM32CubeMX 的 NVIC 中未开启 {primary}；请在该处开启以便 CubeMX 配置优先"
-                "级与 HAL_NVIC_EnableIRQ（已生成兜底 Dispatch 中断函数，但默认优先级 0 在 FreeRTOS "
-                "下可能触发断言）",
-            )
-        )
-    generated: list[str] = []
     for irq in irq_lines:
-        if vectors and irq in vectors:
-            entry = dict(vectors[irq])
-        elif irq == primary:
-            entry = {"Enabled": True, "Handler": not recorded}
-        else:
-            continue
-        if irq == primary and not entry.get("Enabled"):
+        entry = dict(vectors[irq]) if (vectors and irq in vectors) else None
+        if not entry or not entry.get("Enabled"):
             raise LibXRConfigError(
                 tr(
                     f"{name}: {irq} is not enabled; enable it in STM32CubeMX NVIC",
                     f"{name}：没有开启 {irq}；请在 STM32CubeMX 的 NVIC 中开启",
                 )
             )
-        if not entry.get("Enabled"):
-            continue
-        handler = irq[: -len("_IRQn")] + "_IRQHandler"
-        if cubemx_irq_handlers is not None:
-            entry["Handler"] = handler in cubemx_irq_handlers
         if not entry.get("Handler"):
-            generated += _irq_vector_lines(handler, "LibXR::STM32USBDeviceDevFs::Dispatch();")
-    return generated
+            _warn_missing_cubemx_handler(name, irq, "LibXR::STM32USBDeviceDevFs::Dispatch();")
+    if (
+        family.upper() in ("STM32F1", "STM32F3")
+        and config.get("CodeGenRecorded")
+        and not config.get("InitCalled", True)
+    ):
+        function = f"MX_{name}_PCD_Init"
+        logging.warning(
+            tr(
+                f"{name}: {family.upper()} FSDEV relies on {function}() to record the handle "
+                "for soft-disconnect callbacks; keep Do Not Generate Function Call unticked",
+                f"{name}：{family.upper()} FSDEV 依赖 {function}() 记录硬件句柄以支持软断开回"
+                "调，请勿勾选 Do Not Generate Function Call",
+            )
+        )
+    _warn_static_uncalled_init(name, config)
 
 
 def _usb_settings(instance: str) -> tuple[str, dict] | None:
@@ -2794,27 +2744,26 @@ class PeripheralFactory:
         实例名和设置来自 _usb_settings()；其他实例名（如 USB_DEVICE 中间件）和未启用的实例不生成
         代码，启用了但在 CubeMX 中是主机模式的实例记录警告后不生成。设备对象以实例名命名（如
         usb_otg_fs），引用 generate_dma_resources() 定义的端点缓冲区，本方法不定义缓冲区。OTG
-        设备的第一个参数是 _otg_hardware() 给出的硬件配置，CubeMX 不生成中断函数时由
-        _otg_vector() 补上向量函数；FSDEV/DRD 设备的 RX/TX 列表按端点号从 EP0 起，CubeMX 不生成
-        中断函数时由 _fsdev_vector() 补上向量函数。CDC 串口 <实例>_cdc、<实例>_cdc2
-        …… 按顺序分配端点，规则见 _usb_buffer_plan()，各登记为 UART。
+        设备的第一个参数是 _otg_hardware() 给出的硬件配置，FSDEV/DRD 设备的 RX/TX 列表按端点号
+        从 EP0 起，并通过 _check_otg_vectors() / _check_fsdev_vectors() 校验 NVIC 配置。CDC 串口
+        <实例>_cdc、<实例>_cdc2 …… 按顺序分配端点，规则见 _usb_buffer_plan()，各登记为 UART。
         The instance name and settings come from _usb_settings(); other instance names, such as
         the USB_DEVICE middleware, and disabled instances produce no code, and an enabled
         instance in host mode in CubeMX is skipped with a warning. The device object is named
         after the instance, for example usb_otg_fs, and references the endpoint buffers that
         generate_dma_resources() defines; this method defines no buffer. The first argument of
-        an OTG device is the hardware configuration _otg_hardware() gives, and _otg_vector()
-        writes the vector function when CubeMX generates no interrupt handler; an FSDEV or DRD
-        device takes the RX and TX lists running from EP0, and _fsdev_vector() writes the vector
-        function when CubeMX generates no interrupt handler. The CDC serial ports <instance>_cdc,
+        an OTG device is the hardware configuration _otg_hardware() gives, an FSDEV or DRD
+        device takes the RX and TX lists running from EP0, and _check_otg_vectors() /
+        _check_fsdev_vectors() validate the NVIC configuration. The CDC serial ports <instance>_cdc,
         <instance>_cdc2 ... take endpoints in order, see _usb_buffer_plan(), and are each
         registered as UART.
 
         Raises:
-            LibXRConfigError: 设置了 cdc_count，某个设置无效（见 _usb_settings()），或 OTG 的
-                中断没有在 NVIC 中开启（见 _otg_vector()）。
-                cdc_count is set, a setting is invalid (see _usb_settings()), or the interrupt
-                of an OTG instance is not enabled in NVIC (see _otg_vector()).
+            LibXRConfigError: 设置了 cdc_count，某个设置无效（见 _usb_settings()），或 USB 的
+                中断配置不符合要求（见 _check_otg_vectors() / _check_fsdev_vectors()）。
+                cdc_count is set, a setting is invalid (see _usb_settings()), or the NVIC
+                configuration of a USB instance is invalid (see _check_otg_vectors() /
+                _check_fsdev_vectors()).
         """
         usb = _usb_settings(instance)
         if usb is None:
@@ -2866,16 +2815,11 @@ class PeripheralFactory:
         _use_header("stm32_usb_otg.hpp" if is_otg else "stm32_usb_fsdev.hpp")
         _use_header("cdc_uart.hpp")
         if is_otg:
-            vector = _otg_vector(name, config, family)
-            if vector:
-                interrupt_vectors.append(vector)
-            otg_devices.append(name)
+            _check_otg_vectors(name, config, family)
             hardware = _otg_hardware(name, config)
             ep0_sz = _settle_otg_ep0(name, inst_cfg, hardware)
         else:
-            vector = _fsdev_vector(name, config, family, mcu)
-            if vector:
-                interrupt_vectors.append(vector)
+            _check_fsdev_vectors(name, config, family, mcu)
 
         # EP0 包大小的枚举值
         # Size enum for EP0
@@ -4121,8 +4065,6 @@ def generate_full_code(
         lines += [""] + externs
     if dma:
         lines += [""] + dma
-    for vector in interrupt_vectors:
-        lines += [""] + vector
     lines += ["", 'extern "C" void app_main(void)', "{"]
     lines += [f"{INDENT}/* User Code Begin 2 */", f"{INDENT}/* User Code End 2 */", ""]
     lines += join_blocks([section for section in sections if section])
@@ -4358,35 +4300,6 @@ def _name_libxr_config(output_dir: str, config_source: str) -> None:
         libxr_config_label = relative.replace(os.sep, "/")
 
 
-def managed_otg_devices(input_path: str, output_dir: str, libxr_config: str = "") -> list[str]:
-    """在不触发代码生成的前提下，识别当前配置中由 LibXR 接管的非 Host 模式 OTG 实例名。
-    Return the normalized names of OTG instances managed by LibXR (non-Host and enabled under
-    effective settings, respecting CubeMX middleware defaults) without running code generation.
-    """
-    if not os.path.exists(input_path):
-        return []
-    reset_settings()
-    project_data = load_configuration(input_path)
-    load_libxr_config(output_dir, libxr_config)
-    _name_libxr_config(output_dir, libxr_config)
-    peripherals = project_data.get("Peripherals", {})
-    _default_usb_enables(peripherals)
-    managed: list[str] = []
-    for instance, config in peripherals.get("USB", {}).items():
-        name = _USB_INSTANCES.get((instance or "").upper())
-        if name is None or not name.startswith("USB_OTG_"):
-            continue
-        if _pcd_handle(instance, config) is None:
-            continue
-        inst_cfg = _settings("USB", name.lower())
-        if (
-            _flag(f"USB.{name.lower()}.enable", inst_cfg.setdefault("enable", False))
-            and name not in managed
-        ):
-            managed.append(name)
-    return managed
-
-
 def generate(
     input_path: str, output_path: str, use_xrobot: bool = False, libxr_config: str = ""
 ) -> None:
@@ -4428,8 +4341,6 @@ def generate(
         )
         load_libxr_config(output_dir, libxr_config)
         _name_libxr_config(output_dir, libxr_config)
-        global cubemx_irq_handlers
-        cubemx_irq_handlers = _cubemx_irq_handlers(os.path.dirname(os.path.abspath(output_dir)))
         check_generator_pin()
         initialize_registry(use_xrobot)
 
@@ -4477,29 +4388,6 @@ def generate(
         logging.error(tr(f"Generation failed: {str(e)}", f"生成失败：{str(e)}"))
         logging.debug(tr("Traceback:", "调用栈："), exc_info=True)
         sys.exit(1)
-
-
-# CubeMX 生成的中断函数定义，例如 void OTG_FS_IRQHandler(void)。
-# An interrupt handler definition CubeMX generates, such as void OTG_FS_IRQHandler(void).
-_IRQ_HANDLER_DEFINITION = re.compile(
-    r"^\s*void\s+(\w+_IRQHandler)\s*\(\s*void\s*\)\s*\{?\s*$", re.M
-)
-
-
-def _cubemx_irq_handlers(project_root: str) -> set[str] | None:
-    """project_root/Core/Src 的 .c 文件中定义的中断函数名；没有这个目录时为 None。
-    The interrupt handler names defined in the .c files of project_root/Core/Src; None without
-    that directory.
-    """
-    source_dir = os.path.join(project_root, "Core", "Src")
-    if not os.path.isdir(source_dir):
-        return None
-    names = set()
-    for entry in sorted(os.listdir(source_dir)):
-        if entry.endswith(".c"):
-            with open(os.path.join(source_dir, entry), encoding="utf-8", errors="replace") as f:
-                names.update(_IRQ_HANDLER_DEFINITION.findall(f.read()))
-    return names
 
 
 def _report_files(output_dir: str, written: list, unchanged: list, removed: list) -> None:

@@ -1257,7 +1257,7 @@ class USBParser(PeripheralParser):
             if usb_name.startswith("USB_OTG_"):
                 self._record_otg_code_generation(usb_name, cfg)
             elif usb_name in ("USB", "USB_DRD_FS"):
-                self._record_fsdev_vectors(cfg)
+                self._record_fsdev_vectors(usb_name, cfg)
 
     _FSDEV_IRQS = frozenset(
         {
@@ -1271,8 +1271,21 @@ class USBParser(PeripheralParser):
             "USB_FS_IRQn",
             "USB_DRD_FS_IRQn",
             "USB_IRQn",
+            "USBWakeUp_IRQn",
+            "USBWakeUp_RMP_IRQn",
+            "USB_FS_WKUP_IRQn",
+            "USB_WKUP_IRQn",
         }
     )
+
+    def _record_usb_init_function(self, usb_name: str, cfg: dict) -> None:
+        """记下 USB 实例在 Project Manager 中初始化函数是否被调用、是否为 static。
+        Record whether CubeMX calls MX_<usb>_PCD_Init() and whether it is static.
+        """
+        entries = [e for e in _init_functions(self.raw_map).get(usb_name, []) if e["generate"]]
+        cfg["InitCalled"] = any(e["called"] for e in entries)
+        cfg["InitStatic"] = any(e["static"] for e in entries)
+        cfg["CodeGenRecorded"] = True
 
     def _record_otg_code_generation(self, usb_name: str, cfg: dict) -> None:
         """记下 OTG 实例在 CubeMX 中的代码生成设置，供生成器检查。
@@ -1292,10 +1305,7 @@ class USBParser(PeripheralParser):
         generation. CodeGenRecorded marks that the parser scanned these settings from the .ioc
         file.
         """
-        entries = [e for e in _init_functions(self.raw_map).get(usb_name, []) if e["generate"]]
-        cfg["InitCalled"] = any(e["called"] for e in entries)
-        cfg["InitStatic"] = any(e["static"] for e in entries)
-        cfg["CodeGenRecorded"] = True
+        self._record_usb_init_function(usb_name, cfg)
         stem = usb_name[len("USB_") :]  # OTG_FS / OTG_HS
         vectors = {}
         for key, value in self.raw_map.items():
@@ -1309,12 +1319,12 @@ class USBParser(PeripheralParser):
             }
         cfg["Vectors"] = vectors
 
-    def _record_fsdev_vectors(self, cfg: dict) -> None:
-        """记下 FSDEV / DRD USB 实例的 NVIC 中断设置和 F3 USB 中断重映射标记。
-        Record the NVIC vector settings and the F3 USB interrupt remap flag for an FSDEV or DRD
-        USB instance.
+    def _record_fsdev_vectors(self, usb_name: str, cfg: dict) -> None:
+        """记下 FSDEV / DRD USB 实例的初始化调用、NVIC 中断设置和 F3 USB 中断重映射标记。
+        Record the init-call flags, NVIC vector settings, and the F3 USB interrupt remap flag
+        for an FSDEV or DRD USB instance.
         """
-        cfg["CodeGenRecorded"] = True
+        self._record_usb_init_function(usb_name, cfg)
         vectors = {}
         for key, value in self.raw_map.items():
             root, _, irq = key.partition(".")

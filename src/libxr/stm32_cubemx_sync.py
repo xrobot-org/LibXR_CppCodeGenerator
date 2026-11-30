@@ -1,16 +1,13 @@
 """libxr stm32 sync：STM32CubeMX 生成代码之后更新 LibXR 的生成结果。
 libxr stm32 sync: bring the LibXR output up to date after STM32CubeMX generated the code.
 
-sync 依次解析 .ioc、生成 User/app_main.cpp、在 .ioc 中关掉 LibXR 接管的 OTG 实例的初始化调用
-和中断函数生成（见 otg_ioc_edits()）、更新 CMake 集成。setup 把 cmake/libxr_after_cubemx.cmd
-登记为 CubeMX 的生成后脚本（Project Manager > Code Generator > User Actions > After Code
-Generation），此后每次在 CubeMX 中生成代码都会自动运行 sync。
-sync parses the .ioc file, generates User/app_main.cpp, turns off in the .ioc file the
-initialization call and the interrupt handler of the OTG instances LibXR takes over (see
-otg_ioc_edits()) and updates the CMake integration. setup registers
-cmake/libxr_after_cubemx.cmd as the post-generation script of CubeMX (Project Manager > Code
-Generator > User Actions > After Code Generation), so every code generation in CubeMX runs
-sync.
+sync 依次解析 .ioc、生成 User/app_main.cpp、更新 CMake 集成。setup 把
+cmake/libxr_after_cubemx.cmd 登记为 CubeMX 的生成后脚本（Project Manager > Code Generator >
+User Actions > After Code Generation），此后每次在 CubeMX 中生成代码都会自动运行 sync。
+sync parses the .ioc file, generates User/app_main.cpp and updates the CMake integration.
+setup registers cmake/libxr_after_cubemx.cmd as the post-generation script of CubeMX
+(Project Manager > Code Generator > User Actions > After Code Generation), so every code
+generation in CubeMX runs sync.
 
 CubeMX 只把脚本的输出显示在 Output 窗口，脚本失败时照常完成生成。所以 sync 的输出同时写进
 .libxr/after_cubemx.log，生成的 User/app_main.cpp 记下 .ioc 的摘要；LibXR.CMake 在配置时比对
@@ -31,7 +28,6 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Iterable
 
 from xr_syntax.i18n import tr
 
@@ -170,81 +166,6 @@ def _line_pattern(key: str) -> re.Pattern:
     return re.compile(rf"^{re.escape(key)}=([^\r\n]*)", re.MULTILINE)
 
 
-def otg_ioc_edits(text: str, instances: Iterable[str]) -> tuple[str, list[str]]:
-    """在 .ioc 文本 text 中关掉 OTG 实例 instances（如 USB_OTG_FS）的初始化调用和中断函数生成，
-    返回新文本和改动的说明。
-    Turn off in the .ioc text text the initialization call and the interrupt handler of the OTG
-    instances (such as USB_OTG_FS), returning the new text and descriptions of the changes.
-
-    ProjectManager.functionlistsort 中 MX_<实例>_PCD_Init 一项的 <不调用> 设为 true、<静态> 设为
-    false（没有调用的 static 函数会产生编译警告）；NVIC.<OTG_x>_IRQn 的第 6 项（Generate IRQ
-    handler）设为 false，中断本身保持开启。之后 CubeMX 生成的代码不再引用 PCD 句柄，它和 HAL 的
-    PCD 代码被链接器回收。
-    In ProjectManager.functionlistsort the <no call> field of MX_<instance>_PCD_Init becomes true
-    and its <static> field false (an uncalled static function draws a compiler warning); field 6
-    of NVIC.<OTG_x>_IRQn (Generate IRQ handler) becomes false while the interrupt stays enabled.
-    The code CubeMX generates afterwards no longer references the PCD handle, and the linker
-    drops it with the PCD code of HAL.
-    """
-    changes = []
-    for name in instances:
-        function = f"MX_{name}_PCD_Init"
-        pattern = _line_pattern("ProjectManager.functionlistsort")
-        match = pattern.search(text)
-        if match:
-            entries = match.group(1).split(",")
-            for index, entry in enumerate(entries):
-                parts = entry.split("-")
-                offset = 1 if parts and parts[0] in ("true", "false") else 0
-                if len(parts) < offset + 6 or parts[offset + 1] != function:
-                    continue
-                wanted = parts[:]
-                wanted[offset + 3] = "true"
-                wanted[offset + 5] = "false"
-                if wanted != parts:
-                    entries[index] = "-".join(wanted)
-                    changes.append(
-                        tr(
-                            f"{function}: not called from main(), not static",
-                            f"{function}：main() 不调用，非 static",
-                        )
-                    )
-            text = text[: match.start(1)] + ",".join(entries) + text[match.end(1) :]
-        stem = name[len("USB_") :]
-        main_irq_re = re.compile(rf"(?:USB_)?{re.escape(stem)}_IRQn")
-        irq_pattern = re.compile(
-            rf"^NVIC\.((?:USB_)?{re.escape(stem)}(?:_\w+)?_IRQn)=([^\r\n]*)", re.MULTILINE
-        )
-        pos = 0
-        out = []
-        for match in irq_pattern.finditer(text):
-            out.append(text[pos : match.start(2)])
-            irq = match.group(1)
-            fields = match.group(2).split("\\:")
-            is_secondary = not main_irq_re.fullmatch(irq)
-            if is_secondary and fields and fields[0] != "false":
-                fields[0] = "false"
-                changes.append(
-                    tr(
-                        f"{irq}: disabled in NVIC (main IRQ only)",
-                        f"{irq}：已在 NVIC 中关闭（仅保留主中断）",
-                    )
-                )
-            if len(fields) > 5 and fields[5] != "false":
-                fields[5] = "false"
-                changes.append(
-                    tr(
-                        f"{irq}: the IRQ handler is not generated",
-                        f"{irq}：不生成中断函数",
-                    )
-                )
-            out.append("\\:".join(fields))
-            pos = match.end(2)
-        out.append(text[pos:])
-        text = "".join(out)
-    return text, changes
-
-
 def set_after_script(text: str, path: str) -> tuple[str, str | None]:
     """把 .ioc 文本 text 中的生成后脚本设为 path，返回新文本和原来的脚本（没有或为空时为 None）。
     原来已是别的脚本时不改动。
@@ -381,50 +302,19 @@ def install_hook(project_dir: str, ioc_path: str) -> None:
         )
 
 
-def apply_otg_settings(ioc_path: str, instances: Iterable[str]) -> bool:
-    """在 .ioc 中关掉 instances 的初始化调用和中断函数生成（见 otg_ioc_edits()），返回是否改动。
-    Turn off the initialization call and the interrupt handler of instances in the .ioc file
-    (see otg_ioc_edits()), returning whether anything changed.
-    """
-    instances = list(instances)
-    if not instances:
-        return False
-    text = _read_ioc(ioc_path)
-    new_text, changes = otg_ioc_edits(text, instances)
-    if new_text == text:
-        return False
-    _write_ioc(ioc_path, new_text)
-    name = os.path.basename(ioc_path)
-    logging.info(
-        tr(
-            f"{name}: {'; '.join(changes)}. They take effect when STM32CubeMX generates the "
-            "code next time (reopen the .ioc file if it is open in STM32CubeMX); until then "
-            "LibXR takes over the generated calls",
-            f"{name}：{'；'.join(changes)}。下次在 STM32CubeMX 中生成代码时生效（.ioc 正在 "
-            "STM32CubeMX 中打开时需重新打开）；在此之前由 LibXR 接管生成的调用",
-        )
-    )
-    return True
-
-
 def sync(project_dir: str, after_cubemx: bool = False) -> int:
     """更新 project_dir 中 LibXR 的生成结果，返回退出码（0 成功，1 失败）。
     Bring the LibXR output of project_dir up to date and return the exit code (0 on success, 1
     on failure).
 
     依次：检查工程（见 check_project()）；解析 .ioc 并生成 User/app_main.cpp（沿用工程是否使用
-    XRobot）；在 .ioc 中关掉 LibXR 接管的 OTG 实例的初始化调用和中断函数生成，有改动时再解析和
-    生成一次，使 app_main.cpp 记下改后 .ioc 的摘要；更新 CMake 集成；更新已安装的生成后脚本。
-    输出同时写进 SYNC_LOG，最后一行是结果。after_cubemx 表示由 CubeMX 的生成后脚本调用，结果行
-    这时说明怎样手动重试。
+    XRobot）；更新 CMake 集成；更新已安装的生成后脚本。输出同时写进 SYNC_LOG，最后一行是结果。
+    after_cubemx 表示由 CubeMX 的生成后脚本调用，结果行这时说明怎样手动重试。
     In order: check the project (see check_project()); parse the .ioc file and generate
-    User/app_main.cpp, keeping whether the project uses XRobot; turn off in the .ioc file the
-    initialization call and the interrupt handler of the OTG instances LibXR takes over, and
-    parse and generate once more after a change, so that app_main.cpp records the digest of the
-    changed .ioc file; update the CMake integration; update an installed post-generation
-    script. The output also goes to SYNC_LOG, whose last line is the result. after_cubemx means
-    the post-generation script of CubeMX called it; the result line then tells how to retry by
-    hand.
+    User/app_main.cpp, keeping whether the project uses XRobot; update the CMake integration;
+    update an installed post-generation script. The output also goes to SYNC_LOG, whose last
+    line is the result. after_cubemx means the post-generation script of CubeMX called it; the
+    result line then tells how to retry by hand.
     """
     from libxr import generator_code_stm32
     from libxr.config_cubemx_project import check_project
@@ -447,19 +337,12 @@ def sync(project_dir: str, after_cubemx: bool = False) -> int:
                     "LibXR：在 STM32CubeMX 生成代码之后更新 LibXR 的生成结果",
                 )
             )
-        ioc_path = check_project(project_dir)
+        check_project(project_dir)
         yaml_path = os.path.join(project_dir, ".config.yaml")
         cpp_path = os.path.join(project_dir, "User", "app_main.cpp")
         use_xrobot = project_uses_xrobot(project_dir)
         parse_project(project_dir, yaml_path, summary=False)
-        managed_otg = generator_code_stm32.managed_otg_devices(yaml_path, os.path.dirname(cpp_path))
-        if apply_otg_settings(ioc_path, managed_otg):
-            parse_project(project_dir, yaml_path, summary=False)
-        for _ in range(2):
-            generator_code_stm32.generate(yaml_path, cpp_path, use_xrobot)
-            if not apply_otg_settings(ioc_path, generator_code_stm32.otg_devices):
-                break
-            parse_project(project_dir, yaml_path, summary=False)
+        generator_code_stm32.generate(yaml_path, cpp_path, use_xrobot)
         integrate(project_dir)
         if os.path.exists(os.path.join(project_dir, HOOK_CMD)):
             for relative, text in ((HOOK_CMD, HOOK_CMD_TEXT), (HOOK_SH, HOOK_SH_TEXT)):

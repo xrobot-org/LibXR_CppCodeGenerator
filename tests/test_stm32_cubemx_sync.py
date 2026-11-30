@@ -1,8 +1,8 @@
-"""STM32CubeMX 生成后步骤（libxr.stm32_cubemx_sync）：.ioc 的修改、生成后脚本的登记、.ioc 摘要和
-LibXR.CMake 中的摘要检查，以及 sync 失败时的日志。
-The STM32CubeMX post-generation step (libxr.stm32_cubemx_sync): the changes to the .ioc file,
-the registration of the post-generation script, the .ioc digest and its check in LibXR.CMake,
-and the log of a failed sync.
+"""STM32CubeMX 生成后步骤（libxr.stm32_cubemx_sync）：生成后脚本的登记、.ioc 摘要和
+LibXR.CMake 中的摘要检查，以及 sync 保持 .ioc 只读与失败时的日志。
+The STM32CubeMX post-generation step (libxr.stm32_cubemx_sync): registration of the
+post-generation script, the .ioc digest and its check in LibXR.CMake, read-only .ioc
+handling in sync, and the log of a failed sync.
 """
 
 import os
@@ -16,7 +16,6 @@ from unittest import mock
 
 from fixtures import GeneratorTestCase, TestCase
 
-from libxr import generator_code_stm32 as generator
 from libxr import generator_stm32_cmake as stm32_cmake
 from libxr import stm32_cubemx_sync as cubemx_sync
 
@@ -36,39 +35,10 @@ IOC = (
 
 
 class IocChanges(TestCase):
-    """.ioc 的修改只动目标字段，换行保持原样。
-    The changes to the .ioc file touch only the target fields and keep the line endings.
+    """生成后脚本只登记一次，不覆盖已有脚本，且摘要忽略换行差异。
+    The post-generation script is registered once without replacing an existing user script,
+    and the digest ignores line endings.
     """
-
-    def test_the_otg_instance_is_neither_called_nor_handled_by_cubemx(self):
-        text, changes = cubemx_sync.otg_ioc_edits(IOC, ["USB_OTG_FS"])
-        self.assertEqual(len(changes), 2)
-        self.assertIn("3-MX_USB_OTG_FS_PCD_Init-USB_OTG_FS-true-HAL-false\r\n", text)
-        self.assertIn(
-            "NVIC.OTG_FS_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\r\n",
-            text,
-        )
-        # Other entries and interrupts stay as they were.
-        self.assertIn("2-MX_GPIO_Init-GPIO-false-HAL-true", text)
-        self.assertIn("NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:false\\:true\\:", text)
-        self.assertEqual(text.count("\r\n"), IOC.count("\r\n"))
-        # A second run changes nothing.
-        self.assertEqual(cubemx_sync.otg_ioc_edits(text, ["USB_OTG_FS"]), (text, []))
-
-    def test_otg_ioc_edits_disables_secondary_and_wba_handlers(self):
-        ioc = (
-            "NVIC.OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
-            "NVIC.OTG_HS_EP1_IN_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
-            "NVIC.OTG_HS_EP1_OUT_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
-            "NVIC.OTG_HS_WKUP_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
-            "NVIC.USB_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
-        )
-        updated, changes = cubemx_sync.otg_ioc_edits(ioc, ["USB_OTG_HS"])
-        self.assertEqual(len(changes), 8)
-        for main_key in ("OTG_HS_IRQn", "USB_OTG_HS_IRQn"):
-            self.assertIn(f"NVIC.{main_key}=true\\:5\\:0\\:false\\:false\\:false\\:", updated)
-        for sub_key in ("OTG_HS_EP1_IN_IRQn", "OTG_HS_EP1_OUT_IRQn", "OTG_HS_WKUP_IRQn"):
-            self.assertIn(f"NVIC.{sub_key}=false\\:5\\:0\\:false\\:false\\:false\\:", updated)
 
     def test_the_post_generation_script_is_registered_once(self):
         text, other = cubemx_sync.set_after_script(IOC, cubemx_sync.HOOK_CMD)
@@ -306,9 +276,8 @@ class HookScripts(TestCase):
 
 
 class GeneratedRecords(GeneratorTestCase):
-    """生成器记下 .ioc 摘要，并按 Core/Src 中实际生成的中断函数决定是否补向量函数。
-    The generator records the .ioc digest and writes a vector function according to the
-    interrupt handlers actually generated in Core/Src.
+    """生成器记下 .ioc 摘要。
+    The generator records the .ioc digest.
     """
 
     def test_the_notice_names_the_ioc_digest(self):
@@ -317,35 +286,6 @@ class GeneratedRecords(GeneratorTestCase):
         project["IocDigest"] = "0123456789abcdef"
         code = self.generate(project)
         self.assertIn("// Board.ioc digest: 0123456789abcdef\n", code)
-
-    def test_the_generated_sources_decide_the_vector(self):
-        settings = {
-            "Role": "Device",
-            "Vectors": {"OTG_HS_IRQn": {"Enabled": True, "Handler": False}},
-        }
-        generator.libxr_settings.setdefault("USB", {})["usb_otg_hs"] = {"enable": True}
-        project = self.project(peripherals={"USB": {"USB_OTG_HS": {"enable": True, **settings}}})
-        # The .ioc file already turns the handler off, but Core/Src still defines it: no second
-        # definition.
-        generator.cubemx_irq_handlers = {"OTG_HS_IRQHandler"}
-        try:
-            self.assertNotIn("void OTG_HS_IRQHandler", self.generate(project))
-            generator.cubemx_irq_handlers = set()
-            self.assertIn('extern "C" void OTG_HS_IRQHandler(void)', self.generate(project))
-        finally:
-            generator.cubemx_irq_handlers = None
-        self.assertEqual(generator.otg_devices, ["USB_OTG_HS"])
-
-    def test_cubemx_irq_handlers_detects_same_line_and_next_line_braces(self):
-        with tempfile.TemporaryDirectory() as directory:
-            src_dir = Path(directory) / "Core" / "Src"
-            src_dir.mkdir(parents=True)
-            (src_dir / "stm32f4xx_it.c").write_text(
-                "void OTG_FS_IRQHandler(void) {\n}\nvoid USART1_IRQHandler(void)\n{\n}\n",
-                encoding="utf-8",
-            )
-            handlers = generator._cubemx_irq_handlers(directory)
-            self.assertEqual(handlers, {"OTG_FS_IRQHandler", "USART1_IRQHandler"})
 
 
 @unittest.skipUnless(shutil.which("cmake"), "cmake is not available")
@@ -415,7 +355,40 @@ class FailedSync(TestCase):
             self.assertIn("missing Core/ directory", log)
             self.assertIn("python -m libxr stm32 sync", log.strip().splitlines()[-1])
 
-    def test_sync_heals_otg_wkup_without_handler_before_generate(self):
+    def test_sync_keeps_ioc_untouched_and_adds_gitignore(self):
+        valid_ioc = (
+            "#MicroXplorer Configuration settings - do not modify\r\n"
+            "Mcu.Family=STM32F4\r\n"
+            "Mcu.Name=STM32F407I(E-G)Hx\r\n"
+            "Mcu.CPN=STM32F407IGH6\r\n"
+            "Mcu.IP0=USB_OTG_FS\r\n"
+            "Mcu.IPNb=1\r\n"
+            "Mcu.UserName=STM32F407IGH6\r\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\r\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\r\n"
+            "NVIC.OTG_FS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
+            "ProjectManager.functionlistsort=1-SystemClock_Config-RCC-false-HAL-false,"
+            "2-MX_USB_OTG_FS_PCD_Init-USB_OTG_FS-false-HAL-true\r\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Core" / "Src").mkdir(parents=True)
+            (root / "User").mkdir()
+            (root / "Board.ioc").write_bytes(valid_ioc.encode("utf-8"))
+            (root / "CMakeLists.txt").write_text("project(Board)\n", encoding="utf-8")
+            (root / ".gitignore").write_text("build/**\n", encoding="utf-8")
+            with self.assertLogs(level="INFO"):
+                rc = cubemx_sync.sync(str(root), after_cubemx=False)
+            self.assertEqual(rc, 0)
+            self.assertEqual((root / "Board.ioc").read_bytes(), valid_ioc.encode("utf-8"))
+            self.assertTrue((root / "User" / "app_main.cpp").is_file())
+            self.assertIn(".libxr/\n", (root / ".gitignore").read_text(encoding="utf-8"))
+            self.assertEqual(
+                (root / cubemx_sync.CACHED_PYTHON).read_text(encoding="utf-8"),
+                sys.executable + "\n",
+            )
+
+    def test_sync_rejects_enabled_wkup_without_touching_ioc(self):
         wkup_ioc = (
             "#MicroXplorer Configuration settings - do not modify\r\n"
             "Mcu.Family=STM32F4\r\n"
@@ -427,7 +400,7 @@ class FailedSync(TestCase):
             "USB_OTG_FS.IPParameters=VirtualMode\r\n"
             "USB_OTG_FS.VirtualMode=Device_Only\r\n"
             "NVIC.OTG_FS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
-            "NVIC.OTG_FS_WKUP_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\r\n"
+            "NVIC.OTG_FS_WKUP_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\r\n"
             "ProjectManager.functionlistsort=1-SystemClock_Config-RCC-false-HAL-false,"
             "2-MX_USB_OTG_FS_PCD_Init-USB_OTG_FS-false-HAL-true\r\n"
         )
@@ -435,23 +408,14 @@ class FailedSync(TestCase):
             root = Path(directory)
             (root / "Core" / "Src").mkdir(parents=True)
             (root / "User").mkdir()
-            (root / "Board.ioc").write_text(wkup_ioc, encoding="utf-8")
+            (root / "Board.ioc").write_bytes(wkup_ioc.encode("utf-8"))
             (root / "CMakeLists.txt").write_text("project(Board)\n", encoding="utf-8")
-            (root / ".gitignore").write_text("build/**\n", encoding="utf-8")
-            with self.assertLogs(level="INFO"):
+            with self.assertLogs(level="ERROR"):
                 rc = cubemx_sync.sync(str(root), after_cubemx=False)
-            self.assertEqual(rc, 0)
-            healed = (root / "Board.ioc").read_text(encoding="utf-8")
-            self.assertIn(
-                "NVIC.OTG_FS_WKUP_IRQn=false\\:5\\:0\\:false\\:false\\:false\\:",
-                healed,
-            )
-            self.assertTrue((root / "User" / "app_main.cpp").is_file())
-            self.assertIn(".libxr/\n", (root / ".gitignore").read_text(encoding="utf-8"))
-            self.assertEqual(
-                (root / cubemx_sync.CACHED_PYTHON).read_text(encoding="utf-8"),
-                sys.executable + "\n",
-            )
+            self.assertEqual(rc, 1)
+            self.assertEqual((root / "Board.ioc").read_bytes(), wkup_ioc.encode("utf-8"))
+            log = (root / cubemx_sync.SYNC_LOG).read_text(encoding="utf-8")
+            self.assertIn("OTG_FS_WKUP_IRQn must be disabled in STM32CubeMX NVIC", log)
 
 
 if __name__ == "__main__":

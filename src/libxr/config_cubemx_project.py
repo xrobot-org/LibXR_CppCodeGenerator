@@ -671,11 +671,10 @@ def setup_project(
     its choice: XRobot code is generated again when User/app_main.cpp was generated with
     --xrobot. At the end it describes what is left to do by hand (see _report_next_steps()).
     """
-    from libxr import generator_code_stm32
     from libxr.generator_code_stm32 import generate
     from libxr.generator_stm32_cmake import integrate, project_uses_xrobot
     from libxr.peripheral_analyzer_stm32 import parse_project
-    from libxr.stm32_cubemx_sync import apply_otg_settings, install_hook
+    from libxr.stm32_cubemx_sync import install_hook
 
     if shutil.which("git") is None:
         logging.error(
@@ -779,25 +778,9 @@ def setup_project(
 
     logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
     parse_project(project_dir, yaml_output, summary=False)
-    try:
-        managed_otg = generator_code_stm32.managed_otg_devices(yaml_output, user_path)
-    except generator_code_stm32.LibXRConfigError as error:
-        logging.error(str(error))
-        sys.exit(1)
-    if apply_otg_settings(ioc_file, managed_otg):
-        parse_project(project_dir, yaml_output, summary=False)
 
     logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))
     generate(yaml_output, cpp_output, xrobot_enable)
-
-    # LibXR 接管的 OTG 实例：在 .ioc 中关掉初始化调用和中断函数生成，再解析和生成一次，使
-    # app_main.cpp 记下改后 .ioc 的摘要。
-    # The OTG instances LibXR takes over: turn off their initialization call and interrupt
-    # handler in the .ioc file, then parse and generate once more so that app_main.cpp records
-    # the digest of the changed .ioc file.
-    if apply_otg_settings(ioc_file, generator_code_stm32.otg_devices):
-        parse_project(project_dir, yaml_output, summary=False)
-        generate(yaml_output, cpp_output, xrobot_enable)
 
     integrate(project_dir)
 

@@ -530,6 +530,8 @@ class UsbRoles(TestCase):
                             "VirtualMode": mode,
                             "Role": role,
                             "PCDHandle": "hpcd_USB_DRD_FS",
+                            "InitCalled": False,
+                            "InitStatic": False,
                             "CodeGenRecorded": True,
                         }
                     },
@@ -546,7 +548,14 @@ class UsbRoles(TestCase):
             usb = self.parse("", ioc)["Peripherals"]["USB"]
         self.assertEqual(
             usb,
-            {"USB_DRD_FS": {"PCDHandle": "hpcd_USB_DRD_FS", "CodeGenRecorded": True}},
+            {
+                "USB_DRD_FS": {
+                    "PCDHandle": "hpcd_USB_DRD_FS",
+                    "InitCalled": False,
+                    "InitStatic": False,
+                    "CodeGenRecorded": True,
+                }
+            },
         )
 
     def test_the_mode_of_a_profile_gives_the_role(self):
@@ -562,6 +571,7 @@ class UsbRoles(TestCase):
                 "InitCalled": False,
                 "InitStatic": False,
                 "CodeGenRecorded": True,
+                "Vectors": {"OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
             },
         )
         self.assertEqual(usb["USB_OTG_FS"]["Role"], "Device")
@@ -605,12 +615,14 @@ class UsbRoles(TestCase):
             "NVIC.USB_LP_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\n"
             "NVIC.USB_HP_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
             "NVIC.USB_LP_CAN_RX0_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+            "NVIC.USBWakeUp_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
         )
         with self.assertLogs(level="WARNING"):
             usb_f3 = self.parse("", ioc_f3)["Peripherals"]["USB"]["USB"]
         self.assertTrue(usb_f3["CodeGenRecorded"])
         self.assertTrue(usb_f3["UsbItRemap"])
         self.assertIn("USB_LP_IRQn", usb_f3["Vectors"])
+        self.assertTrue(usb_f3["Vectors"]["USBWakeUp_IRQn"]["Enabled"])
 
         ioc_wba = (
             "Mcu.Family=STM32WBA\n"

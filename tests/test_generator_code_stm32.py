@@ -405,10 +405,8 @@ class PeripheralObjects(GeneratorTestCase):
 
     def test_an_otg_device_works_with_the_cubemx_defaults(self):
         # CubeMX 默认调用初始化函数并生成中断函数：LibXR 在链接时包装 HAL_PCD_Init() 和
-        # HAL_PCD_IRQHandler()，生成器不加向量函数，也不要求改 CubeMX。
-        # By default CubeMX calls the initialization function and generates the interrupt
-        # handler: LibXR wraps HAL_PCD_Init() and HAL_PCD_IRQHandler() at link time, so the
-        # generator adds no vector function and asks for no CubeMX change.
+        # HAL_PCD_IRQHandler()，生成器保持零侵入不生成向量函数；开启 EP1_OUT 且生成 Handler 时
+        # 仅给建议关闭的警告。
         project = self.usb_otg_hs(
             {
                 "Role": "Device",
@@ -420,11 +418,13 @@ class PeripheralObjects(GeneratorTestCase):
                 },
             }
         )
-        code = self.generate(project)
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(project)
         self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code)
         self.assertNotIn("IRQHandler", code)
+        self.assertTrue(any("OTG_HS_EP1_OUT_IRQn is enabled" in line for line in logs.output))
 
-    def test_an_otg_vector_is_written_when_cubemx_generates_none(self):
+    def test_otg_warns_when_cubemx_handler_is_unticked(self):
         project = self.usb_otg_hs(
             {
                 "Role": "Device",
@@ -432,12 +432,15 @@ class PeripheralObjects(GeneratorTestCase):
                 "Vectors": {"OTG_HS_IRQn": {"Enabled": True, "Handler": False}},
             }
         )
-        code = self.generate(project)
-        self.assertIn(
-            'extern "C" void OTG_HS_IRQHandler(void) { STM32USBOtgDevice::Dispatch(USB_OTG_HS); }\n'
-            "\n"
-            'extern "C" void app_main(void)\n',
-            code,
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(project)
+        self.assertNotIn("OTG_HS_IRQHandler", code)
+        self.assertTrue(
+            any(
+                'extern "C" void OTG_HS_IRQHandler(void) '
+                "{ LibXR::STM32USBOtgDevice::Dispatch(USB_OTG_HS); }" in line
+                for line in logs.output
+            )
         )
 
     def test_an_otg_interrupt_must_be_enabled(self):
@@ -445,7 +448,8 @@ class PeripheralObjects(GeneratorTestCase):
             {"Role": "Device", "Vectors": {"OTG_HS_IRQn": {"Enabled": False, "Handler": True}}}
         )
         with self.assertRaisesMessage(
-            ValueError, "USB_OTG_HS: OTG_HS_IRQn is not enabled; enable it in STM32CubeMX NVIC"
+            LibXRConfigError,
+            "USB_OTG_HS: OTG_HS_IRQn is not enabled; enable it in STM32CubeMX NVIC",
         ):
             self.generate(project)
 
@@ -463,6 +467,9 @@ class PeripheralObjects(GeneratorTestCase):
         self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code)
         self.assertTrue(
             any("MX_USB_OTG_HS_PCD_Init is static and not called" in line for line in logs.output)
+        )
+        self.assertTrue(
+            any("LibXR::STM32USBOtgDevice::Dispatch(USB_OTG_HS);" in line for line in logs.output)
         )
 
     def test_an_otg_device_takes_its_settings(self):
@@ -739,7 +746,7 @@ class PeripheralObjects(GeneratorTestCase):
         self.assertTrue(any("USB.usb_otg_hs" in line and "DTCMRAM" in line for line in logs.output))
 
     def test_usb_vectors_for_wba_fsdev_and_missing_recorded_nvic(self):
-        # WBA uses USB_OTG_HS_IRQHandler.
+        # WBA uses USB_OTG_HS_IRQn and warns with exact Dispatch signature when Handler is off.
         self.setUp()
         generator.libxr_settings.setdefault("USB", {})["usb_otg_hs"] = {"enable": True}
         wba = self.project(
@@ -755,9 +762,18 @@ class PeripheralObjects(GeneratorTestCase):
             mcu="STM32WBA65RI",
             family="STM32WBA",
         )
-        self.assertIn('extern "C" void USB_OTG_HS_IRQHandler(void)', self.generate(wba))
+        with self.assertLogs(level="WARNING") as logs:
+            wba_code = self.generate(wba)
+        self.assertNotIn("IRQHandler", wba_code)
+        self.assertTrue(
+            any(
+                'extern "C" void USB_OTG_HS_IRQHandler(void) '
+                "{ LibXR::STM32USBOtgDevice::Dispatch(USB_OTG_HS); }" in line
+                for line in logs.output
+            )
+        )
 
-        # CodeGenRecorded with missing main IRQ warns loudly and still emits fallback Handler.
+        # CodeGenRecorded with missing main IRQ raises LibXRConfigError strictly.
         self.setUp()
         generator.libxr_settings.setdefault("USB", {})["usb_otg_hs"] = {"enable": True}
         missing = self.project(
@@ -767,6 +783,31 @@ class PeripheralObjects(GeneratorTestCase):
                         "Role": "Device",
                         "CodeGenRecorded": True,
                         "Vectors": {
+                            "OTG_HS_EP1_IN_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32H723VGT6",
+            family="STM32H7",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "USB_OTG_HS: OTG_HS_IRQn is not enabled; enable it in STM32CubeMX NVIC",
+        ):
+            self.generate(missing)
+
+        # Enabled EP1_IN without CubeMX handler is refused strictly.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_otg_hs"] = {"enable": True}
+        ep1_no_handler = self.project(
+            peripherals={
+                "USB": {
+                    "USB_OTG_HS": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {
+                            "OTG_HS_IRQn": {"Enabled": True, "Handler": True},
                             "OTG_HS_EP1_IN_IRQn": {"Enabled": True, "Handler": False},
                         },
                     }
@@ -775,11 +816,10 @@ class PeripheralObjects(GeneratorTestCase):
             mcu="STM32H723VGT6",
             family="STM32H7",
         )
-        with self.assertLogs(level="WARNING") as logs:
-            missing_code = self.generate(missing)
-        self.assertTrue(any("OTG_HS_IRQn is not enabled" in line for line in logs.output))
-        self.assertIn('extern "C" void OTG_HS_IRQHandler(void)', missing_code)
-        self.assertIn('extern "C" void OTG_HS_EP1_IN_IRQHandler(void)', missing_code)
+        with self.assertRaisesMessage(
+            LibXRConfigError, "USB_OTG_HS: OTG_HS_EP1_IN_IRQn must be disabled in STM32CubeMX NVIC"
+        ):
+            self.generate(ep1_no_handler)
 
         # Total OTG FIFO RAM budget check: F4 OTG_FS limit is 1280 B, H7 OTG_FS limit is 4096 B.
         self.setUp()
@@ -812,7 +852,7 @@ class PeripheralObjects(GeneratorTestCase):
         )
         self.assertIn("STM32USBDeviceOtgFS usb_otg_fs(", self.generate(h7_ok))
 
-        # F3 remapped LP + HP vs unremapped F302 shared CAN/USB.
+        # Dual-line FSDEV must enable BOTH LP and HP, and warns with FSDEV Dispatch signature.
         self.setUp()
         generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
         f3_remap = self.project(
@@ -825,7 +865,6 @@ class PeripheralObjects(GeneratorTestCase):
                         "Vectors": {
                             "USB_LP_IRQn": {"Enabled": True, "Handler": False},
                             "USB_HP_IRQn": {"Enabled": True, "Handler": False},
-                            "USB_LP_CAN_RX0_IRQn": {"Enabled": True, "Handler": True},
                         },
                     }
                 }
@@ -833,10 +872,88 @@ class PeripheralObjects(GeneratorTestCase):
             mcu="STM32F302CBT6",
             family="STM32F3",
         )
-        code = self.generate(f3_remap)
-        self.assertIn('extern "C" void USB_LP_IRQHandler(void)', code)
-        self.assertIn('extern "C" void USB_HP_IRQHandler(void)', code)
-        self.assertNotIn("USB_LP_CAN_RX0_IRQHandler", code)
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(f3_remap)
+        self.assertNotIn("IRQHandler", code)
+        self.assertTrue(
+            any("LibXR::STM32USBDeviceDevFs::Dispatch();" in line for line in logs.output)
+        )
+
+        # Dual-line FSDEV missing HP raises LibXRConfigError.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f1_no_hp = self.project(
+            peripherals={
+                "USB": {
+                    "USB": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "InitCalled": False,
+                        "Vectors": {
+                            "USB_LP_CAN1_RX0_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F103C8Tx",
+            family="STM32F1",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "USB_FS: USB_HP_CAN1_TX_IRQn is not enabled; enable it in STM32CubeMX NVIC",
+        ):
+            self.generate(f1_no_hp)
+
+        # F1/F3 FSDEV with InitCalled=False warns because MX_USB_PCD_Init records handle.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f1_no_init = self.project(
+            peripherals={
+                "USB": {
+                    "USB": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "InitCalled": False,
+                        "Vectors": {
+                            "USB_LP_CAN1_RX0_IRQn": {"Enabled": True, "Handler": True},
+                            "USB_HP_CAN1_TX_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F103C8Tx",
+            family="STM32F1",
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self.generate(f1_no_init)
+        self.assertTrue(
+            any("STM32F1 FSDEV relies on MX_USB_FS_PCD_Init()" in line for line in logs.output)
+        )
+
+        # Enabled FSDEV wakeup IRQ is refused strictly.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f3_wkup = self.project(
+            peripherals={
+                "USB": {
+                    "USB": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {
+                            "USB_LP_CAN_RX0_IRQn": {"Enabled": True, "Handler": True},
+                            "USB_HP_CAN_TX_IRQn": {"Enabled": True, "Handler": True},
+                            "USBWakeUp_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F302CBT6",
+            family="STM32F3",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError, "USB_FS: USBWakeUp_IRQn must be disabled in STM32CubeMX NVIC"
+        ):
+            self.generate(f3_wkup)
 
         # U5 must select USB_IRQn even when PCDHandle is hpcd_USB_DRD_FS.
         self.setUp()
@@ -855,11 +972,15 @@ class PeripheralObjects(GeneratorTestCase):
             mcu="STM32U535RETx",
             family="STM32U5",
         )
-        u5_code = self.generate(u5_drd)
-        self.assertIn('extern "C" void USB_IRQHandler(void)', u5_code)
+        with self.assertLogs(level="WARNING") as logs:
+            u5_code = self.generate(u5_drd)
+        self.assertNotIn("USB_IRQHandler", u5_code)
         self.assertNotIn("USB_DRD_FS_IRQHandler", u5_code)
+        self.assertTrue(
+            any("LibXR::STM32USBDeviceDevFs::Dispatch();" in line for line in logs.output)
+        )
 
-        # Enabled OTG WKUP without a CubeMX handler is refused instead of ignoring EXTI clear.
+        # Enabled OTG WKUP (even with Handler=True) is refused strictly.
         self.setUp()
         generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {"enable": True}
         wkup_proj = self.project(
@@ -870,7 +991,7 @@ class PeripheralObjects(GeneratorTestCase):
                         "CodeGenRecorded": True,
                         "Vectors": {
                             "OTG_FS_IRQn": {"Enabled": True, "Handler": True},
-                            "OTG_FS_WKUP_IRQn": {"Enabled": True, "Handler": False},
+                            "OTG_FS_WKUP_IRQn": {"Enabled": True, "Handler": True},
                         },
                     }
                 }
@@ -879,9 +1000,7 @@ class PeripheralObjects(GeneratorTestCase):
             family="STM32F4",
         )
         with self.assertRaisesMessage(
-            LibXRConfigError,
-            "USB_OTG_FS: OTG_FS_WKUP_IRQn is enabled in CubeMX NVIC without an IRQ handler; "
-            "disable OTG_FS_WKUP_IRQn in CubeMX NVIC or run `libxr stm32 sync`",
+            LibXRConfigError, "USB_OTG_FS: OTG_FS_WKUP_IRQn must be disabled in STM32CubeMX NVIC"
         ):
             self.generate(wkup_proj)
 

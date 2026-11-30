@@ -689,35 +689,6 @@ class SetupRun(LibXRRemote, GeneratorTestCase):
             .endswith(stm32_cmake.include_cmake_cmd)
         )
 
-    def test_setup_project_exits_cleanly_on_libxr_config_error(self):
-        project = self.tmp / "bad-config-project"
-        (project / "Core").mkdir(parents=True)
-        (project / "User").mkdir(parents=True)
-        (project / "demo.ioc").write_text(IOC, encoding="utf-8")
-        (project / "CMakeLists.txt").write_text("project(demo)\n", encoding="utf-8")
-        with (
-            mock.patch.object(cubemx_cfg, "is_git_repo", return_value=True),
-            mock.patch.object(cubemx_cfg, "add_libxr"),
-            mock.patch("libxr.stm32_cubemx_sync.install_hook"),
-            mock.patch("libxr.peripheral_analyzer_stm32.parse_project"),
-            mock.patch.object(
-                generator,
-                "managed_otg_devices",
-                side_effect=generator.LibXRConfigError("bad libxr config"),
-            ),
-            self.assertLogs(level="ERROR") as logs,
-            self.assertRaises(SystemExit) as exit_exc,
-        ):
-            cubemx_cfg.setup_project(
-                str(project),
-                terminal_source="usart1",
-                xrobot_enable=False,
-                commit=self.default,
-                git_source=str(self.remote),
-            )
-        self.assertEqual(exit_exc.exception.code, 1)
-        self.assertEqual(logs.output, ["ERROR:root:bad libxr config"])
-
 
 if __name__ == "__main__":
     unittest.main()
