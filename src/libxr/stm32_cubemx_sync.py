@@ -466,6 +466,7 @@ def sync(project_dir: str, after_cubemx: bool = False) -> int:
                 _write_if_changed(os.path.join(project_dir, relative), text)
             _make_executable(project_dir, HOOK_CMD)
             _make_executable(project_dir, HOOK_SH)
+        _ignore_log(project_dir)
         _record_python(project_dir)
         ok = True
     except SystemExit as error:

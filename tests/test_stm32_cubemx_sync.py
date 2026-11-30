@@ -437,6 +437,7 @@ class FailedSync(TestCase):
             (root / "User").mkdir()
             (root / "Board.ioc").write_text(wkup_ioc, encoding="utf-8")
             (root / "CMakeLists.txt").write_text("project(Board)\n", encoding="utf-8")
+            (root / ".gitignore").write_text("build/**\n", encoding="utf-8")
             with self.assertLogs(level="INFO"):
                 rc = cubemx_sync.sync(str(root), after_cubemx=False)
             self.assertEqual(rc, 0)
@@ -446,6 +447,11 @@ class FailedSync(TestCase):
                 healed,
             )
             self.assertTrue((root / "User" / "app_main.cpp").is_file())
+            self.assertIn(".libxr/\n", (root / ".gitignore").read_text(encoding="utf-8"))
+            self.assertEqual(
+                (root / cubemx_sync.CACHED_PYTHON).read_text(encoding="utf-8"),
+                sys.executable + "\n",
+            )
 
 
 if __name__ == "__main__":
