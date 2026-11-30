@@ -632,6 +632,103 @@ class UsbRoles(TestCase):
             usb_wba["Vectors"], {"USB_OTG_HS_IRQn": {"Enabled": True, "Handler": False}}
         )
 
+    def test_azrtos_usbx_detection_respects_checked_and_role(self):
+        # 1) USBJjUSBX_Checked=false 且 _SwParameter 残留 UXOoDeviceOoCoreStack:true（如 DevC ThreadX）
+        # 不得误报 USBX。
+        ioc_unchecked = (
+            "Mcu.Family=STM32F4\n"
+            "Mcu.CPN=STM32F407IGT6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "Mcu.ThirdParty0=STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0.USBJjUSBX_Checked=false\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0_SwParameter="
+            "USBXCcUSBJjUSBXJjUXOoDeviceOoCoreStack\\:true;"
+            "USBXCcUSBJjUSBXJjUXOoDeviceOoControllers\\:true;\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_unchecked = self.parse("", ioc_unchecked)["Peripherals"]["USB"]
+        self.assertNotIn("USBX", usb_unchecked)
+
+        # 2) USBJjUSBX_Checked=true 且启用 UXOoDevice 时记入 USBX (Role=Device)。
+        ioc_dev = (
+            "Mcu.Family=STM32F4\n"
+            "Mcu.CPN=STM32F407IGT6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "Mcu.ThirdParty0=STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0.USBJjUSBX_Checked=true\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0_SwParameter="
+            "USBXCcUSBJjUSBXJjUXOoDeviceOoCoreStack\\:true;\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_dev = self.parse("", ioc_dev)["Peripherals"]["USB"]
+        self.assertEqual(usb_dev["USBX"]["Role"], "Device")
+
+        # 3) USBJjUSBX_Checked=true 但仅启用 UXOoHost 时不记为 Device 中间件。
+        ioc_host = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H743IIT6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "Mcu.ThirdParty0=STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0.USBJjUSBX_Checked=true\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0_SwParameter="
+            "USBXCcUSBJjUSBXJjUXOoHostOoCoreStack\\:true;\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Host_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_host = self.parse("", ioc_host)["Peripherals"]["USB"]
+        self.assertNotIn("USBX", usb_host)
+
+    def test_stale_device_profile_does_not_override_host_role(self):
+        ioc = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H723VGT6\n"
+            "Mcu.IP0=USB_OTG_HS\n"
+            "PA11.Mode=Host_Only_FS\n"
+            "PA11.Signal=USB_OTG_HS_DM\n"
+            "PA12.Mode=Host_Only_FS\n"
+            "PA12.Signal=USB_OTG_HS_DP\n"
+            "USB_OTG_HS.IPParameters=VirtualMode-Host_Only_FS\n"
+            "USB_OTG_HS.VirtualMode-Device_Only_FS=Device_Only_FS\n"
+            "USB_OTG_HS.VirtualMode-Host_Only_FS=Host_Only_FS\n"
+            "ProjectManager.functionlistsort=1-SystemClock_Config-RCC-false-HAL-false,"
+            "2-MX_USB_OTG_HS_HCD_Init-USB_OTG_HS-false-HAL-true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb = self.parse("", ioc)["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(usb["Role"], "Host")
+        self.assertEqual(usb["ActiveMode"], "Host_Only_FS")
+
+    def test_dual_hs_otg_instances_record_role_and_vectors(self):
+        ioc = (
+            "Mcu.Family=STM32N6\n"
+            "Mcu.CPN=STM32N657X0H6\n"
+            "Mcu.IP0=USB1_OTG_HS\n"
+            "Mcu.IP1=USB2_OTG_HS\n"
+            "USB1_OTG_HS.IPParameters=VirtualMode\n"
+            "USB1_OTG_HS.VirtualMode=Internal_Phy_Device\n"
+            "USB2_OTG_HS.IPParameters=VirtualMode\n"
+            "USB2_OTG_HS.VirtualMode=Internal_Phy_Device\n"
+            "NVIC.USB1_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+            "NVIC.USB2_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb = self.parse("", ioc)["Peripherals"]["USB"]
+        self.assertEqual(usb["USB1_OTG_HS"]["Role"], "Device")
+        self.assertEqual(
+            usb["USB1_OTG_HS"]["Vectors"],
+            {"USB1_OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
+        )
+        self.assertEqual(usb["USB2_OTG_HS"]["Role"], "Device")
+        self.assertEqual(
+            usb["USB2_OTG_HS"]["Vectors"],
+            {"USB2_OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
+        )
+
 
 class Rtos(TestCase):
     """FreeRTOS 和 ThreadX 的不同来源都写出对应的段，libxr gen 据此选择 LibXR 的系统。
