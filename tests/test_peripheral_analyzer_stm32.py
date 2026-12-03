@@ -1164,6 +1164,156 @@ class PeripheralChecks(TestCase):
         self.assertIn("ADC1: DMA is enabled with ContinuousConvMode=DISABLE", f1_text)
         self.assertNotIn("DMAContinuousRequests", f1_text)
 
+    def test_cross_family_adc_spi_u3_dma_irqs_and_wl5_cm0plus(self):
+        # 1. N6 / U3 / U5 / H543 走 ConversionDataManagement；F373 / WB0 / WL3 跳过连续请求检查。
+        cdm_template = textwrap.dedent("""\
+            Mcu.Family={family}
+            Mcu.CPN={cpn}
+            Mcu.IP0=ADC1
+            Mcu.IP1=TIM6
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            ADC1.IPParameters=Resolution
+            ADC1.ContinuousConvMode=ENABLE
+            ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            Dma.Request0=ADC1
+            Dma.ADC1.0.Instance=GPDMA1_Channel0
+        """)
+        for family, cpn in (
+            ("STM32N6", "STM32N657X0H3Q"),
+            ("STM32U3", "STM32U385RGT6"),
+            ("STM32U5", "STM32U575RIT6"),
+            ("STM32H5", "STM32H543ZIT6"),
+        ):
+            with self.assertLogs(level="WARNING") as logs:
+                self._parse_standalone(cdm_template.format(family=family, cpn=cpn))
+            text = "\n".join(logs.output)
+            self.assertIn("ADC_CONVERSIONDATA_DMA_CIRCULAR", text)
+            self.assertNotIn("DMAContinuousRequests", text)
+
+        for family, cpn in (
+            ("STM32F3", "STM32F373VCT6"),
+            ("STM32WB0", "STM32WB09KE"),
+            ("STM32WL3", "STM32WL33CC"),
+        ):
+            with self.assertNoLogs(level="WARNING"):
+                self._parse_standalone(cdm_template.format(family=family, cpn=cpn))
+
+        # 2. STM32U3 SPI v2 (SPI_IT_EOT) 开启双方向 DMA 时，SPI1_IRQn 未开启应警告。
+        u3_spi_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32U3
+            Mcu.IP0=SPI1
+            Mcu.IP1=TIM6
+            SPI1.Mode=SPI_MODE_MASTER
+            NVIC.TimeBase=TIM6_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
+            Dma.Request0=SPI1_RX
+            Dma.Request1=SPI1_TX
+            Dma.SPI1_RX.0.Instance=GPDMA1_Channel0
+            Dma.SPI1_TX.1.Instance=GPDMA1_Channel1
+            NVIC.SPI1_IRQn=false\\:5\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(u3_spi_ioc)
+        self.assertIn("SPI1: SPI1_IRQn is disabled", "\n".join(logs.output))
+
+        # 3. DMA IRQ 命名特例：C0 (DMAMUX1_DMA1_CH4_5_IRQn)、WB0/WL3 (DMA_IRQn)、H7A3/B0/B3 (BDMA1_IRQn)。
+        c0_dma_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32C0
+            Mcu.IP0=I2C1
+            Mcu.IP1=TIM6
+            NVIC.TimeBase=TIM6_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
+            Dma.Request0=I2C1_RX
+            Dma.Request1=I2C1_TX
+            Dma.I2C1_RX.0.Instance=DMA1_Channel4
+            Dma.I2C1_TX.1.Instance=DMA1_Channel5
+            NVIC.DMAMUX1_DMA1_CH4_5_IRQn=false\\:0\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(c0_dma_ioc)
+        self.assertIn("I2C1: DMAMUX1_DMA1_CH4_5_IRQn is disabled", "\n".join(logs.output))
+
+        wb0_dma_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32WB0
+            Mcu.IP0=I2C1
+            Mcu.IP1=TIM1
+            NVIC.TimeBase=TIM1_IRQn
+            NVIC.TimeBaseIP=TIM1
+            NVIC.TIM1_IRQn=true\\:0\\:0\\:false\\:true
+            Dma.Request0=I2C1_RX
+            Dma.Request1=I2C1_TX
+            Dma.I2C1_RX.0.Instance=DMA1_Channel1
+            Dma.I2C1_TX.1.Instance=DMA1_Channel2
+            NVIC.DMA_IRQn=false\\:0\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(wb0_dma_ioc)
+        self.assertIn("I2C1: DMA_IRQn is disabled", "\n".join(logs.output))
+
+        h7_bdma1_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H7A3ZIT6
+            Mcu.IP0=I2C1
+            Mcu.IP1=TIM6
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            Bdma.Request0=I2C1_RX
+            Bdma.Request1=I2C1_TX
+            Bdma.I2C1_RX.0.Instance=BDMA1_Channel0
+            Bdma.I2C1_TX.1.Instance=BDMA1_Channel1
+            NVIC.BDMA1_IRQn=false\\:5\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(h7_bdma1_ioc)
+        self.assertIn("I2C1: BDMA1_IRQn is disabled", "\n".join(logs.output))
+
+        # 4. 双核 STM32WL5x：NVIC2 (CM0+) 优先级 0 不报警告，NVIC1 (CM4) 优先级 0 仍报警；
+        # 仅开启 FREERTOS_M0PLUS 时亦不报警。
+        wl5_dual_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32WL
+            Mcu.CPN=STM32WL55JC
+            Mcu.IP0=FREERTOS_M4
+            Mcu.IP1=FREERTOS_M0PLUS
+            Mcu.IP2=USART1
+            Mcu.IP3=USART2
+            Mcu.IP4=TIM6
+            FREERTOS_M4.Tasks01=defaultTask
+            FREERTOS_M0PLUS.Tasks01=defaultTask
+            USART1.BaudRate=115200
+            USART2.BaudRate=115200
+            NVIC.TimeBase=TIM6_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC1.USART1_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC2.USART2_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(wl5_dual_ioc)
+        wl5_text = "\n".join(logs.output)
+        self.assertIn("USART1: USART1_IRQn has preemption priority 0", wl5_text)
+        self.assertNotIn("USART2_IRQn", wl5_text)
+
+        wl5_cm0_only_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32WL
+            Mcu.CPN=STM32WL55JC
+            Mcu.IP0=FREERTOS_M0PLUS
+            Mcu.IP1=USART2
+            Mcu.IP2=TIM6
+            FREERTOS_M0PLUS.Tasks01=defaultTask
+            USART2.BaudRate=115200
+            NVIC.TimeBase=TIM6_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.USART2_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(wl5_cm0_only_ioc)
+
 
 if __name__ == "__main__":
     unittest.main()

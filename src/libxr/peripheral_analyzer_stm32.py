@@ -2223,14 +2223,25 @@ _NO_BASEPRI_FAMILIES = (
 
 # SPI v2 IP 系列在 DMA_NORMAL 下通过 SPI_IT_EOT 完成传输，开启 DMA 时需开启 SPI 中断。
 # SPI v2 IP families finish DMA_NORMAL transfers via SPI_IT_EOT and require the SPI IRQ.
-_SPI_V2_FAMILIES = ("STM32H7", "STM32H5", "STM32U5", "STM32WBA", "STM32N6")
+_SPI_V2_FAMILIES = ("STM32H7", "STM32H5", "STM32U3", "STM32U5", "STM32WBA", "STM32N6")
+
+# STM32ADC 的 AssertDMAContReqEnabled 按 HasConversionDataManagement 优先分流：
+# 定义了 ConversionDataManagement 的系列/型号只检查 ADC_CONVERSIONDATA_DMA_CIRCULAR；
+# 无此二字段的型号跳过检查，其余系列检查 DMAContinuousRequests。
+# STM32ADC AssertDMAContReqEnabled branches on HasConversionDataManagement first:
+# families/parts defining ConversionDataManagement check ADC_CONVERSIONDATA_DMA_CIRCULAR only;
+# parts with neither field skip the check, while remaining families check DMAContinuousRequests.
+_ADC_CONVERSION_DATA_MGMT_FAMILIES = ("STM32H7", "STM32N6", "STM32U3", "STM32U5")
+_ADC_NO_DMA_CONT_REQ_FAMILIES = ("STM32F1", "STM32WB0", "STM32WL3")
+_ADC_NO_DMA_CONT_REQ_TYPES = ("STM32F373", "STM32F378")
+_ADC_H5_ADC3_TYPES = ("STM32H543", "STM32H553")
 
 
 def _dma_stream_matches_irq(stream: str, irq: str) -> bool:
     """DMA stream/channel 名（如 DMA2_Stream5、DMA1_Channel3、GPDMA1_Channel0）是否对应
-    给定的 NVIC 中断名（含单控制器及跨控制器合并通道中断）。
+    给定的 NVIC 中断名（含单控制器、跨控制器合并及全局合并 DMA 中断）。
     Whether a DMA stream/channel name corresponds to a given NVIC IRQ name, including
-    single-controller and cross-controller combined channel IRQs.
+    single-controller, cross-controller combined, and controller-wide DMA IRQs.
     """
     if not stream:
         return False
@@ -2240,8 +2251,10 @@ def _dma_stream_matches_irq(stream: str, irq: str) -> bool:
     if match is None:
         return False
     ctrl, ch_str = match.groups()
+    if irq == f"{ctrl}_IRQn" or (ctrl in ("DMA", "DMA1") and irq == "DMA_IRQn"):
+        return True
     ch_num = int(ch_str)
-    for irq_ctrl, chans_str in re.findall(r"([A-Za-z]+\d*)_(?:Ch|Channel)(\d+(?:_\d+)*)", irq):
+    for irq_ctrl, chans_str in re.findall(r"([A-Za-z]+\d*)_(?:Ch|CH|Channel)(\d+(?:_\d+)*)", irq):
         if irq_ctrl != ctrl:
             continue
         nums = [int(n) for n in chans_str.split("_")]
@@ -2277,31 +2290,53 @@ def _peripheral_matches_irq(name: str, irq: str) -> bool:
 
 def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager) -> None:
     """检查已生成外设及其 DMA 的显式 NVIC 条目：必填中断未开启，或可屏蔽系列下 FreeRTOS
-    抢占优先级为 0 时记录警告；未出现在 .ioc 中的 NVIC 条目不警告，并跳过 HAL 时基与无
-    BASEPRI 的 ARMv6-M 系列优先级 0 检查。
+    抢占优先级为 0 时记录警告；未出现在 .ioc 中的 NVIC 条目不警告，并跳过 HAL 时基、无
+    BASEPRI 的 ARMv6-M 系列及双核 STM32WL5x CM0+ 从核的优先级 0 检查。
     Warn when an explicit NVIC entry of a generated peripheral or its DMA is disabled (where
-    required), or has preemption priority 0 under FreeRTOS on families with BASEPRI; absent
-    entries, the HAL timebase IRQ, and ARMv6-M priority 0 are skipped.
+    required), or has preemption priority 0 under FreeRTOS on cores with BASEPRI; absent entries,
+    the HAL timebase IRQ, ARMv6-M families, and dual-core STM32WL5x CM0+ are skipped.
     """
     timebase_irq = config.timebase.get("IRQ")
-    nvic_entries: list[tuple[str, bool, str | None]] = []
+    nvic_entries: list[tuple[str, bool, str | None, str]] = []
     for key, value in raw_map.items():
         root, _, irq = key.partition(".")
         if not root.startswith("NVIC") or not irq.endswith("_IRQn") or irq == timebase_irq:
             continue
         fields = str(value).replace("\\:", ":").split(":")
-        nvic_entries.append((irq, fields[0] == "true", fields[1] if len(fields) > 1 else None))
+        nvic_entries.append(
+            (irq, fields[0] == "true", fields[1] if len(fields) > 1 else None, root)
+        )
     if not nvic_entries:
         return
 
-    nvic_by_irq = {irq: (enabled, prio) for irq, enabled, prio in nvic_entries}
+    nvic_by_irq = {irq: (enabled, prio, root) for irq, enabled, prio, root in nvic_entries}
     family = str(config.mcu_config.get("Family") or "")
-    check_freertos_prio0 = config.freertos and not family.startswith(_NO_BASEPRI_FAMILIES)
+    mcu_type = str(config.mcu_config.get("Type") or raw_map.get("Mcu.Name") or "")
+    no_basepri_family = family.startswith(_NO_BASEPRI_FAMILIES)
+    is_wl5 = family.startswith("STM32WL") or mcu_type.startswith(
+        ("STM32WL54", "STM32WL55", "STM32WL5M")
+    )
+    has_freertos_m0plus = any(
+        k.startswith("FREERTOS_M0PLUS")
+        or (re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "FREERTOS_M0PLUS")
+        for k, v in raw_map.items()
+    )
+    has_freertos_m4 = any(
+        k.startswith("FREERTOS_M4")
+        or (re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "FREERTOS_M4")
+        for k, v in raw_map.items()
+    )
+    wl5_cm0plus_only = is_wl5 and has_freertos_m0plus and not has_freertos_m4
     seen_disabled: set[str] = set()
     seen_prio0: set[str] = set()
 
     def inspect_irq(
-        owner: str, irq: str, enabled: bool, prio: str | None, require_en: bool
+        owner: str,
+        irq: str,
+        enabled: bool,
+        prio: str | None,
+        require_en: bool,
+        root: str = "NVIC",
     ) -> None:
         """检查单条 NVIC 中断的启用状态与 FreeRTOS 抢占优先级。
         Check enable state and FreeRTOS preemption priority of one NVIC interrupt.
@@ -2316,7 +2351,14 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
                     "中断正常工作",
                 )
             )
-        if check_freertos_prio0 and enabled and prio == "0" and irq not in seen_prio0:
+        allow_prio0 = no_basepri_family or (is_wl5 and (root == "NVIC2" or wl5_cm0plus_only))
+        if (
+            config.freertos
+            and not allow_prio0
+            and enabled
+            and prio == "0"
+            and irq not in seen_prio0
+        ):
             seen_prio0.add(irq)
             logging.warning(
                 tr(
@@ -2338,15 +2380,15 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
             stream = str(dma_map.get(key, {}).get("stream") or "")
             if not stream:
                 continue
-            for irq, enabled, prio in nvic_entries:
+            for irq, enabled, prio, root in nvic_entries:
                 if _dma_stream_matches_irq(stream, irq):
-                    inspect_irq(owner, irq, enabled, prio, require_en=True)
+                    inspect_irq(owner, irq, enabled, prio, require_en=True, root=root)
 
     peripherals = config.peripherals
     for name, inst in peripherals.get("USART", {}).items():
-        for irq, enabled, prio in nvic_entries:
+        for irq, enabled, prio, root in nvic_entries:
             if _peripheral_matches_irq(name, irq):
-                inspect_irq(name, irq, enabled, prio, require_en=True)
+                inspect_irq(name, irq, enabled, prio, require_en=True, root=root)
         active_dirs = tuple(
             d
             for flag, d in (("DMA_TX", "dma_tx"), ("DMA_RX", "dma_rx"))
@@ -2357,31 +2399,33 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
     spi_v2_ip = family.startswith(_SPI_V2_FAMILIES)
     for name, inst in peripherals.get("SPI", {}).items():
         uses_dma = inst.get("DMA_TX") == "ENABLE" and inst.get("DMA_RX") == "ENABLE"
-        for irq, enabled, prio in nvic_entries:
+        for irq, enabled, prio, root in nvic_entries:
             if _peripheral_matches_irq(name, irq):
-                inspect_irq(name, irq, enabled, prio, require_en=(uses_dma and spi_v2_ip))
+                inspect_irq(
+                    name, irq, enabled, prio, require_en=(uses_dma and spi_v2_ip), root=root
+                )
         if uses_dma:
             inspect_dma(name, inst, ("dma_tx", "dma_rx"))
 
     for name, inst in peripherals.get("I2C", {}).items():
         uses_dma = inst.get("DMA_TX") == "ENABLE" and inst.get("DMA_RX") == "ENABLE"
-        for irq, enabled, prio in nvic_entries:
+        for irq, enabled, prio, root in nvic_entries:
             if _peripheral_matches_irq(name, irq):
-                inspect_irq(name, irq, enabled, prio, require_en=uses_dma)
+                inspect_irq(name, irq, enabled, prio, require_en=uses_dma, root=root)
         if uses_dma:
             inspect_dma(name, inst, ("dma_tx", "dma_rx"))
 
     for name, inst in peripherals.get("ADC", {}).items():
-        for irq, enabled, prio in nvic_entries:
+        for irq, enabled, prio, root in nvic_entries:
             if _peripheral_matches_irq(name, irq):
-                inspect_irq(name, irq, enabled, prio, require_en=False)
+                inspect_irq(name, irq, enabled, prio, require_en=False, root=root)
         if inst.get("DMA") == "ENABLE":
             inspect_dma(name, inst, ("dma",))
 
     for name, inst in peripherals.get("TIM", {}).items():
-        for irq, enabled, prio in nvic_entries:
+        for irq, enabled, prio, root in nvic_entries:
             if _peripheral_matches_irq(name, irq):
-                inspect_irq(name, irq, enabled, prio, require_en=False)
+                inspect_irq(name, irq, enabled, prio, require_en=False, root=root)
         inspect_dma(name, inst, tuple(inst.get("dma", {}).keys()))
 
     has_can3 = (
@@ -2389,33 +2433,33 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
         or any(
             re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "CAN3" for k, v in raw_map.items()
         )
-        or any("CAN3_" in irq for irq, _, _ in nvic_entries)
+        or any("CAN3_" in irq for irq, _, _, _ in nvic_entries)
     )
     for name in peripherals.get("CAN", {}):
         rx_suffix = "RX1" if (name == "CAN3" or (name == "CAN2" and not has_can3)) else "RX0"
         primary = re.compile(rf"(?:^|_){re.escape(name)}_(?:TX|{rx_suffix})_IRQn$")
         secondary = re.compile(rf"(?:^|_){re.escape(name)}(?:_|$)")
-        for irq, enabled, prio in nvic_entries:
+        for irq, enabled, prio, root in nvic_entries:
             if primary.search(irq) or (name in ("CAN", "CAN1") and irq == "CEC_CAN_IRQn"):
-                inspect_irq(name, irq, enabled, prio, require_en=True)
+                inspect_irq(name, irq, enabled, prio, require_en=True, root=root)
             elif secondary.search(irq[:-5]):
-                inspect_irq(name, irq, enabled, prio, require_en=False)
+                inspect_irq(name, irq, enabled, prio, require_en=False, root=root)
 
     for name in peripherals.get("FDCAN", {}):
         primary = re.compile(rf"^{re.escape(name)}_IT0_IRQn$")
         secondary = re.compile(rf"^{re.escape(name)}_")
-        for irq, enabled, prio in nvic_entries:
+        for irq, enabled, prio, root in nvic_entries:
             if primary.match(irq) or irq == "TIM16_FDCAN_IT0_IRQn":
-                inspect_irq(name, irq, enabled, prio, require_en=True)
+                inspect_irq(name, irq, enabled, prio, require_en=True, root=root)
             elif secondary.match(irq) or irq == "TIM17_FDCAN_IT1_IRQn":
-                inspect_irq(name, irq, enabled, prio, require_en=False)
+                inspect_irq(name, irq, enabled, prio, require_en=False, root=root)
 
-    if check_freertos_prio0:
+    if config.freertos and not no_basepri_family:
         for usb_name, usb_cfg in peripherals.get("USB", {}).items():
             for irq in usb_cfg.get("Vectors", {}):
                 if irq in nvic_by_irq:
-                    enabled, prio = nvic_by_irq[irq]
-                    inspect_irq(usb_name, irq, enabled, prio, require_en=False)
+                    enabled, prio, root = nvic_by_irq[irq]
+                    inspect_irq(usb_name, irq, enabled, prio, require_en=False, root=root)
 
 
 def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManager) -> None:
@@ -2435,6 +2479,10 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
             )
 
     family = str(config.mcu_config.get("Family") or "")
+    mcu_type = str(config.mcu_config.get("Type") or raw_map.get("Mcu.Name") or "")
+    has_adc3 = "ADC3" in config.peripherals.get("ADC", {}) or any(
+        re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "ADC3" for k, v in raw_map.items()
+    )
     for name, inst in config.peripherals.get("ADC", {}).items():
         has_ip_params = f"{name}.IPParameters" in raw_map
         cont = raw_map.get(f"{name}.ContinuousConvMode")
@@ -2451,7 +2499,18 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
                         "ContinuousConvMode == ENABLE",
                     )
                 )
-            if family.startswith("STM32H7"):
+            uses_cdm = (
+                family.startswith(_ADC_CONVERSION_DATA_MGMT_FAMILIES)
+                or f"{name}.ConversionDataManagement" in raw_map
+                or (
+                    family.startswith("STM32H5")
+                    and (mcu_type.startswith(_ADC_H5_ADC3_TYPES) or has_adc3)
+                )
+            )
+            no_dma_cont_req = family.startswith(
+                _ADC_NO_DMA_CONT_REQ_FAMILIES
+            ) or mcu_type.startswith(_ADC_NO_DMA_CONT_REQ_TYPES)
+            if uses_cdm:
                 cdm = raw_map.get(f"{name}.ConversionDataManagement")
                 if (cdm is not None and cdm != "ADC_CONVERSIONDATA_DMA_CIRCULAR") or (
                     cdm is None and has_ip_params
@@ -2465,7 +2524,7 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
                             "ADC_CONVERSIONDATA_DMA_CIRCULAR，STM32ADC 构造期断言会失败",
                         )
                     )
-            elif not family.startswith("STM32F1") and (
+            elif not no_dma_cont_req and (
                 dma_cont == "DISABLE" or (dma_cont is None and has_ip_params)
             ):
                 logging.warning(
