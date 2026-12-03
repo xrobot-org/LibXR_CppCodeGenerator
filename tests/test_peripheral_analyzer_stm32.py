@@ -1405,6 +1405,87 @@ class PeripheralChecks(TestCase):
         with self.assertNoLogs(level="WARNING"):
             self._parse_standalone(wl5_cm0_only_ioc)
 
+    def test_dual_core_shared_irq_and_h7_adc3_irq(self):
+        # 双核 .ioc 对同一中断同时给出 NVIC1 与 NVIC2 时，互不覆盖且跨核不互相误报。
+        dual_shared_ok_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32WL
+            Mcu.CPN=STM32WL55JC
+            Mcu.IP0=FREERTOS_M4
+            Mcu.IP1=FREERTOS_M0PLUS
+            Mcu.IP2=USART1
+            Mcu.IP3=TIM6
+            FREERTOS_M4.Tasks01=defaultTask
+            FREERTOS_M0PLUS.Tasks01=defaultTask
+            USART1.BaudRate=115200
+            NVIC.TimeBase=TIM6_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC1.USART1_IRQn=true\\:5\\:0\\:false\\:true
+            NVIC2.USART1_IRQn=false\\:0\\:0\\:false\\:true
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(dual_shared_ok_ioc)
+
+        # NVIC 开启且优先级为 0、NVIC2 关闭（且晚出现）时，USB 路径不被 NVIC2 覆盖仍应报 prio 0；
+        # 仅在一个核开启 USART3 中断时不应误报 disabled（但应报 prio 0）；双核均关闭才报 disabled。
+        dual_shared_warn_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H747XIH6
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=USART2
+            Mcu.IP2=USB_OTG_FS
+            Mcu.IP3=TIM6
+            Mcu.IP4=USART3
+            FREERTOS.Tasks01=defaultTask
+            USART2.BaudRate=115200
+            USART3.BaudRate=115200
+            USB_OTG_FS.VirtualMode=Device_Only
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.OTG_FS_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC2.OTG_FS_IRQn=false\\:5\\:0\\:false\\:true
+            NVIC1.USART3_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC2.USART3_IRQn=false\\:5\\:0\\:false\\:true
+            NVIC1.USART2_IRQn=false\\:5\\:0\\:false\\:true
+            NVIC2.USART2_IRQn=false\\:5\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(dual_shared_warn_ioc)
+        warn_text = "\n".join(logs.output)
+        self.assertIn("USB_OTG_FS: OTG_FS_IRQn has preemption priority 0", warn_text)
+        self.assertIn("USART3: USART3_IRQn has preemption priority 0", warn_text)
+        self.assertNotIn("USART3: USART3_IRQn is disabled", warn_text)
+        self.assertIn("USART2: USART2_IRQn is disabled", warn_text)
+
+        # STM32H7 仅启用 ADC3 时，闲置的 ADC_IRQn 不应归入 ADC3，只检查 ADC3_IRQn。
+        h7_adc3_irq_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H723VGT6
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=ADC3
+            Mcu.IP2=TIM6
+            ADC3.ContinuousConvMode=DISABLE
+            ADC3.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.ADC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.ADC3_IRQn=true\\:5\\:0\\:false\\:true
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(h7_adc3_irq_ioc)
+
+        h7_adc3_prio0_ioc = h7_adc3_irq_ioc.replace(
+            "NVIC.ADC3_IRQn=true\\:5\\:0\\:false\\:true",
+            "NVIC.ADC3_IRQn=true\\:0\\:0\\:false\\:true",
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(h7_adc3_prio0_ioc)
+        adc3_text = "\n".join(logs.output)
+        self.assertIn("ADC3: ADC3_IRQn has preemption priority 0", adc3_text)
+        self.assertNotIn("ADC_IRQn", adc3_text)
+
 
 if __name__ == "__main__":
     unittest.main()
