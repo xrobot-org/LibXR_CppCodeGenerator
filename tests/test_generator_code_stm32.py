@@ -1731,7 +1731,7 @@ class PeripheralObjects(GeneratorTestCase):
                 "  static STM32PWM pwm_tim1_ch1(&htim1, TIM_CHANNEL_1, false);",
                 "  static STM32PWM pwm_tim1_ch1n(&htim1, TIM_CHANNEL_1, true);",
                 "  static STM32UART usart1(&huart1, {nullptr, 0}, {nullptr, 0}, 5);",
-                "  static STM32I2C i2c1(&hi2c1, i2c1_buf, 3);",
+                "  static STM32I2C i2c1(&hi2c1, i2c1_buf, UINT32_MAX);",
                 "  static STM32SPI spi1(&hspi1, spi1_rx_buf, spi1_tx_buf, UINT32_MAX);",
                 "  static STM32CAN can1(&hcan1, 5);",
                 "  static STM32CANFD fdcan2(&hfdcan2, 5);",
@@ -1948,7 +1948,7 @@ class PeripheralObjects(GeneratorTestCase):
         # nothing used to say so while every DMA buffer landed in DTCM (MC02 measured RAM_D1: 0 B).
         peripherals = {
             "USART": {"USART1": {"DMA_RX": "ENABLE"}, "USART2": {}},
-            "I2C": {"I2C1": {}},
+            "I2C": {"I2C1": {"DMA_TX": "ENABLE", "DMA_RX": "ENABLE"}},
             "SPI": {"SPI1": {"DMA_TX": "ENABLE", "DMA_RX": "ENABLE"}},
         }
         generator.libxr_settings["SPI"] = {"spi1": {"dma_section": ".axi_ram"}}
@@ -2125,6 +2125,96 @@ class PeripheralObjects(GeneratorTestCase):
         # 默认 buffer_size 为 32 字节，每个 rank 16 个 uint16_t。
         # The default buffer_size is 32 bytes, 16 uint16_t per rank.
         self.assertIn("alignas(4) static uint16_t adc3_buf[192];", code)
+
+    def test_i2c_and_adc_polling_paths_and_dtcm_tracking(self):
+        generator.libxr_settings["I2C"] = {
+            "i2c1": {"buffer_size": 32},
+            "i2c2": {"buffer_size": 32, "dma_enable_min_size": 8},
+            "i2c3": {"buffer_size": 32, "dma_section": ".axi_ram"},
+        }
+        peripherals = {
+            "I2C": {
+                "I2C1": {},
+                "I2C2": {"DMA_RX": "ENABLE"},
+                "I2C3": {"DMA_RX": "ENABLE", "DMA_TX": "ENABLE"},
+            },
+            "ADC": {"ADC1": {"Channels": ["ADC_CHANNEL_0"]}},
+        }
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(
+                self.project(
+                    peripherals=peripherals,
+                    mcu="STM32H723VGT6",
+                    family="STM32H7",
+                )
+            )
+        self.assertIn("static STM32I2C i2c1(&hi2c1, i2c1_buf, UINT32_MAX);", code)
+        self.assertIn("static STM32I2C i2c2(&hi2c2, i2c2_buf, UINT32_MAX);", code)
+        self.assertIn("static STM32I2C i2c3(&hi2c3, i2c3_buf, 3);", code)
+        self.assertNotIn("dma_enable_min_size", generator.libxr_settings["I2C"]["i2c1"])
+        self.assertEqual(generator.libxr_settings["I2C"]["i2c2"]["dma_enable_min_size"], 8)
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:root:I2C2 has DMA for RX only; an I2C uses DMA only with DMA for both "
+                "RX and TX, so i2c2 takes the polling path and its RX DMA channel is not used. "
+                "Enable DMA for TX in STM32CubeMX to use DMA"
+            ],
+        )
+
+        # H7 上开启 DMA 的 ADC 会提示缺少 dma_section；轮询 ADC 与无 DMA I2C 不会。
+        # On H7 an ADC with DMA warns about missing dma_section; polling ADC and no-DMA I2C do not.
+        self.setUp()
+        with self.assertLogs(level="WARNING") as logs:
+            self.generate(
+                self.project(
+                    peripherals={
+                        "ADC": {
+                            "ADC2": {
+                                "DMA": "ENABLE",
+                                "RegularConversions": ["ADC_CHANNEL_1"],
+                            }
+                        }
+                    },
+                    mcu="STM32H723VGT6",
+                    family="STM32H7",
+                )
+            )
+        self.assertIn("ADC.adc2", logs.output[0])
+
+    def test_gpdma_uart_rx_requires_even_buffer_size(self):
+        for dma_type in ("GPDMA", "HPDMA", "LPDMA"):
+            with self.subTest(dma_type=dma_type):
+                self.setUp()
+                generator.libxr_settings["USART"] = {
+                    "usart1": {"rx_buffer_size": 15, "tx_buffer_size": 16}
+                }
+                project = self.project(
+                    peripherals={
+                        "USART": {
+                            "USART1": {
+                                "DMA_RX": "ENABLE",
+                                "DMA_RX_TYPE": dma_type,
+                            }
+                        }
+                    }
+                )
+                with self.assertRaises(generator.LibXRConfigError):
+                    self.generate(project)
+
+                self.setUp()
+                generator.libxr_settings["USART"] = {
+                    "usart1": {"rx_buffer_size": 16, "tx_buffer_size": 16}
+                }
+                code = self.generate(project)
+                self.assertIn("alignas(4) static uint8_t usart1_rx_buf[16];\n", code)
+
+        # 经典 DMA 允许奇数接收缓冲区。
+        # Classic DMA allows an odd receive buffer size.
+        self.setUp()
+        generator.libxr_settings["USART"] = {"usart1": {"rx_buffer_size": 15, "tx_buffer_size": 16}}
+        code = self.generate(self.project(peripherals={"USART": {"USART1": {"DMA_RX": "ENABLE"}}}))
+        self.assertIn("alignas(4) static uint8_t usart1_rx_buf[15];\n", code)
 
 
 class Database(GeneratorTestCase):

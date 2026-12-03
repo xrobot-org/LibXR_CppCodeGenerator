@@ -993,5 +993,71 @@ class Timebase(TestCase):
             self.parse(self.TIMER + "NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true\n")
 
 
+class PeripheralChecks(TestCase):
+    """生成外设的 NVIC 启用与 FreeRTOS 优先级 0 检查，以及 UART/ADC 模式警告。
+    Checks of NVIC enable state and FreeRTOS priority 0 on generated peripherals, and UART/ADC
+    mode warnings.
+    """
+
+    parse = ParsedConfiguration.parse
+
+    def test_peripheral_nvic_disabled_and_freertos_prio0_warnings(self):
+        ioc = (
+            "Mcu.IP10=FREERTOS\n"
+            "Mcu.IP11=I2C1\n"
+            "Mcu.IP12=CAN1\n"
+            "Mcu.IP13=TIM6\n"
+            "NVIC.TimeBase=TIM6_DAC_IRQn\n"
+            "NVIC.TimeBaseIP=TIM6\n"
+            "NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "Dma.Request8=I2C1_RX\n"
+            "Dma.Request9=I2C1_TX\n"
+            "Dma.I2C1_RX.8.Instance=DMA1_Channel2\n"
+            "Dma.I2C1_TX.9.Instance=DMA1_Channel3\n"
+            "NVIC.USART1_IRQn=false\\:5\\:0\\:false\\:true\n"
+            "NVIC.DMA2_Stream5_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC.DMA1_Channel2_3_IRQn=false\\:5\\:0\\:false\\:true\n"
+            "NVIC.I2C1_EV_IRQn=false\\:5\\:0\\:false\\:true\n"
+            "NVIC.CAN1_RX0_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC.OTG_FS_IRQn=true\\:0\\:0\\:false\\:true\n"
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self.parse(ioc)
+        text = "\n".join(logs.output)
+        self.assertIn("USART1: USART1_IRQn is disabled", text)
+        self.assertIn("DMA1_Channel2_3_IRQn is disabled", text)
+        self.assertIn("I2C1: I2C1_EV_IRQn is disabled", text)
+        self.assertIn("USART1: DMA2_Stream5_IRQn has preemption priority 0", text)
+        self.assertIn("CAN1: CAN1_RX0_IRQn has preemption priority 0", text)
+        self.assertIn("USB: OTG_FS_IRQn has preemption priority 0", text)
+        self.assertNotIn("TIM6_DAC_IRQn", text)
+
+    def test_uart_and_adc_mode_warnings(self):
+        ioc = (
+            "Mcu.IP10=ADC1\n"
+            "Mcu.IP11=ADC2\n"
+            "Dma.USART1_TX.1.Mode=DMA_CIRCULAR\n"
+            "ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1\n"
+            "ADC1.ContinuousConvMode=DISABLE\n"
+            "ADC1.DMAContinuousRequests=DISABLE\n"
+            "Dma.ADC1.8.Instance=DMA2_Stream0\n"
+            "Dma.ADC1.8.Mode=DMA_NORMAL\n"
+            "Dma.Request8=ADC1\n"
+            "ADC2.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_2\n"
+            "ADC2.Channel-1\\#ChannelRegularConversion=ADC_CHANNEL_3\n"
+            "ADC2.ContinuousConvMode=ENABLE\n"
+            "ADC2.NbrOfConversion=2\n"
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self.parse(ioc)
+        text = "\n".join(logs.output)
+        self.assertIn("USART1: TX DMA mode is Circular", text)
+        self.assertIn("ADC1: DMA is enabled with ContinuousConvMode=DISABLE", text)
+        self.assertIn("ADC1: DMA is enabled with DMAContinuousRequests=DISABLE", text)
+        self.assertIn("ADC1: ADC DMA mode is Normal", text)
+        self.assertIn("ADC2: polling ADC has ContinuousConvMode=ENABLE", text)
+        self.assertIn("ADC2: polling ADC has multiple regular conversions", text)
+
+
 if __name__ == "__main__":
     unittest.main()
