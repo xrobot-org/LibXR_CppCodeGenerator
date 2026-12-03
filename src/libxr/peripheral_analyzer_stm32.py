@@ -2225,16 +2225,15 @@ _NO_BASEPRI_FAMILIES = (
 # SPI v2 IP families finish DMA_NORMAL transfers via SPI_IT_EOT and require the SPI IRQ.
 _SPI_V2_FAMILIES = ("STM32H7", "STM32H5", "STM32U3", "STM32U5", "STM32WBA", "STM32N6")
 
-# STM32ADC 的 AssertDMAContReqEnabled 按 HasConversionDataManagement 优先分流：
-# 定义了 ConversionDataManagement 的系列/型号只检查 ADC_CONVERSIONDATA_DMA_CIRCULAR；
-# 无此二字段的型号跳过检查，其余系列检查 DMAContinuousRequests。
-# STM32ADC AssertDMAContReqEnabled branches on HasConversionDataManagement first:
-# families/parts defining ConversionDataManagement check ADC_CONVERSIONDATA_DMA_CIRCULAR only;
-# parts with neither field skip the check, while remaining families check DMAContinuousRequests.
-_ADC_CONVERSION_DATA_MGMT_FAMILIES = ("STM32H7", "STM32N6", "STM32U3", "STM32U5")
+# STM32ADC 的 AssertDMAContReqEnabled 按 HasConversionDataManagement 优先分流，且部分
+# 异构芯片同一家族内不同 ADC 实例分别对应 ConversionDataManagement 与 DMAContinuousRequests；
+# 无此二字段的型号跳过检查。
+# STM32ADC AssertDMAContReqEnabled branches on HasConversionDataManagement first, and
+# heterogeneous chips split ConversionDataManagement vs DMAContinuousRequests per instance;
+# parts with neither field skip the check.
+_ADC_H7_V90_TYPES = ("STM32H723", "STM32H725", "STM32H730", "STM32H733", "STM32H735")
 _ADC_NO_DMA_CONT_REQ_FAMILIES = ("STM32F1", "STM32WB0", "STM32WL3")
 _ADC_NO_DMA_CONT_REQ_TYPES = ("STM32F373", "STM32F378")
-_ADC_H5_ADC3_TYPES = ("STM32H543", "STM32H553")
 
 
 def _dma_stream_matches_irq(stream: str, irq: str) -> bool:
@@ -2251,7 +2250,9 @@ def _dma_stream_matches_irq(stream: str, irq: str) -> bool:
     if match is None:
         return False
     ctrl, ch_str = match.groups()
-    if irq == f"{ctrl}_IRQn" or (ctrl in ("DMA", "DMA1") and irq == "DMA_IRQn"):
+    if irq in (f"{ctrl}_IRQn", f"{ctrl}_DMAMUX1_OVR_IRQn") or (
+        ctrl in ("DMA", "DMA1") and irq == "DMA_IRQn"
+    ):
         return True
     ch_num = int(ch_str)
     for irq_ctrl, chans_str in re.findall(r"([A-Za-z]+\d*)_(?:Ch|CH|Channel)(\d+(?:_\d+)*)", irq):
@@ -2266,20 +2267,27 @@ def _dma_stream_matches_irq(stream: str, irq: str) -> bool:
 
 
 def _peripheral_matches_irq(name: str, irq: str) -> bool:
-    """外设实例名（如 USART3、I2C2、SPI3、ADC1）是否命中 NVIC 中断名（含合并中断）。
-    Whether a peripheral instance name matches a given NVIC IRQ name, including combined IRQs.
+    """外设实例名（如 USART3、I2C2、SPI3、ADC1、ADC）是否命中 NVIC 中断名（含合并及无编号 ADC 中断）。
+    Whether a peripheral instance name matches a given NVIC IRQ name, including combined and
+    unnumbered ADC IRQs.
     """
     match = re.fullmatch(r"(I2C|[A-Za-z]+)(\d*)", name)
     if match is None:
         return False
     inst_prefix, inst_num_str = match.groups()
     body = irq[:-5] if irq.endswith("_IRQn") else irq
+    if inst_prefix == "ADC" and re.search(r"(?:^|_)ADC(?:_|$)", body):
+        return True
     for token_prefix, nums_str in re.findall(r"(I2C|[A-Za-z]+)(\d+(?:_\d+)*)", body):
         if token_prefix != inst_prefix:
             continue
         if not inst_num_str:
-            return False
-        inst_num = int(inst_num_str)
+            if inst_prefix == "ADC":
+                inst_num = 1
+            else:
+                return False
+        else:
+            inst_num = int(inst_num_str)
         nums = [int(n) for n in nums_str.split("_")]
         if len(nums) == 1 and inst_num == nums[0]:
             return True
@@ -2480,17 +2488,17 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
 
     family = str(config.mcu_config.get("Family") or "")
     mcu_type = str(config.mcu_config.get("Type") or raw_map.get("Mcu.Name") or "")
-    has_adc3 = "ADC3" in config.peripherals.get("ADC", {}) or any(
-        re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "ADC3" for k, v in raw_map.items()
+    is_cubemx_project = any(
+        k in raw_map for k in ("Mcu.CPN", "ProjectManager.DeviceId", "MxCube.Version")
     )
     for name, inst in config.peripherals.get("ADC", {}).items():
-        has_ip_params = f"{name}.IPParameters" in raw_map
+        assume_defaults = f"{name}.IPParameters" in raw_map or is_cubemx_project
         cont = raw_map.get(f"{name}.ContinuousConvMode")
         dma_cont = raw_map.get(f"{name}.DMAContinuousRequests")
         nbr_raw = raw_map.get(f"{name}.NbrOfConversion")
         nbr = int(nbr_raw) if nbr_raw is not None and str(nbr_raw).isdigit() else None
         if inst.get("DMA") == "ENABLE":
-            if cont == "DISABLE" or (cont is None and has_ip_params):
+            if cont == "DISABLE" or (cont is None and assume_defaults):
                 logging.warning(
                     tr(
                         f"{name}: DMA is enabled with ContinuousConvMode=DISABLE, but STM32ADC "
@@ -2499,21 +2507,27 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
                         "ContinuousConvMode == ENABLE",
                     )
                 )
-            uses_cdm = (
-                family.startswith(_ADC_CONVERSION_DATA_MGMT_FAMILIES)
-                or f"{name}.ConversionDataManagement" in raw_map
-                or (
-                    family.startswith("STM32H5")
-                    and (mcu_type.startswith(_ADC_H5_ADC3_TYPES) or has_adc3)
-                )
-            )
+            if f"{name}.ConversionDataManagement" in raw_map:
+                uses_cdm = True
+            elif f"{name}.DMAContinuousRequests" in raw_map:
+                uses_cdm = False
+            elif family.startswith("STM32H7"):
+                uses_cdm = not (name == "ADC3" and mcu_type.startswith(_ADC_H7_V90_TYPES))
+            elif family.startswith("STM32U5"):
+                uses_cdm = name != "ADC4"
+            elif family.startswith(("STM32N6", "STM32U3")):
+                uses_cdm = True
+            elif family.startswith("STM32H5"):
+                uses_cdm = name == "ADC3"
+            else:
+                uses_cdm = False
             no_dma_cont_req = family.startswith(
                 _ADC_NO_DMA_CONT_REQ_FAMILIES
             ) or mcu_type.startswith(_ADC_NO_DMA_CONT_REQ_TYPES)
             if uses_cdm:
                 cdm = raw_map.get(f"{name}.ConversionDataManagement")
                 if (cdm is not None and cdm != "ADC_CONVERSIONDATA_DMA_CIRCULAR") or (
-                    cdm is None and has_ip_params
+                    cdm is None and assume_defaults
                 ):
                     logging.warning(
                         tr(
@@ -2525,7 +2539,7 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
                         )
                     )
             elif not no_dma_cont_req and (
-                dma_cont == "DISABLE" or (dma_cont is None and has_ip_params)
+                dma_cont == "DISABLE" or (dma_cont is None and assume_defaults)
             ):
                 logging.warning(
                     tr(

@@ -1165,40 +1165,91 @@ class PeripheralChecks(TestCase):
         self.assertNotIn("DMAContinuousRequests", f1_text)
 
     def test_cross_family_adc_spi_u3_dma_irqs_and_wl5_cm0plus(self):
-        # 1. N6 / U3 / U5 / H543 走 ConversionDataManagement；F373 / WB0 / WL3 跳过连续请求检查。
+        # 1. N6 / U3 / U5(ADC1) / H5(ADC3) 走 ConversionDataManagement；
+        # 异构芯片 H723(ADC3) / U5(ADC4) / H543(ADC1) 走 DMAContinuousRequests；
+        # F373 / WB0 / WL3 跳过连续请求检查；NUCLEO-F072RB 式全默认 .ioc 省略 IPParameters 亦能捕获。
         cdm_template = textwrap.dedent("""\
             Mcu.Family={family}
             Mcu.CPN={cpn}
-            Mcu.IP0=ADC1
+            Mcu.IP0={adc}
             Mcu.IP1=TIM6
             NVIC.TimeBase=TIM6_DAC_IRQn
             NVIC.TimeBaseIP=TIM6
             NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
-            ADC1.IPParameters=Resolution
-            ADC1.ContinuousConvMode=ENABLE
-            ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
-            Dma.Request0=ADC1
-            Dma.ADC1.0.Instance=GPDMA1_Channel0
+            {adc}.IPParameters=Resolution
+            {adc}.ContinuousConvMode=ENABLE
+            {adc}.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            Dma.Request0={adc}
+            Dma.{adc}.0.Instance=GPDMA1_Channel0
         """)
-        for family, cpn in (
-            ("STM32N6", "STM32N657X0H3Q"),
-            ("STM32U3", "STM32U385RGT6"),
-            ("STM32U5", "STM32U575RIT6"),
-            ("STM32H5", "STM32H543ZIT6"),
+        for family, cpn, adc in (
+            ("STM32N6", "STM32N657X0H3Q", "ADC1"),
+            ("STM32U3", "STM32U385RGT6", "ADC1"),
+            ("STM32U5", "STM32U575RIT6", "ADC1"),
+            ("STM32H5", "STM32H543ZIT6", "ADC3"),
         ):
             with self.assertLogs(level="WARNING") as logs:
-                self._parse_standalone(cdm_template.format(family=family, cpn=cpn))
+                self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
             text = "\n".join(logs.output)
             self.assertIn("ADC_CONVERSIONDATA_DMA_CIRCULAR", text)
             self.assertNotIn("DMAContinuousRequests", text)
 
-        for family, cpn in (
-            ("STM32F3", "STM32F373VCT6"),
-            ("STM32WB0", "STM32WB09KE"),
-            ("STM32WL3", "STM32WL33CC"),
+        for family, cpn, adc in (
+            ("STM32H7", "STM32H723VGT6", "ADC3"),
+            ("STM32U5", "STM32U575RIT6", "ADC4"),
+            ("STM32H5", "STM32H543ZIT6", "ADC1"),
+        ):
+            with self.assertLogs(level="WARNING") as logs:
+                self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
+            text = "\n".join(logs.output)
+            self.assertIn("DMAContinuousRequests=DISABLE", text)
+            self.assertNotIn("ConversionDataManagement", text)
+
+        h723_adc3_valid = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H723VGT6
+            Mcu.IP0=ADC3
+            Mcu.IP1=TIM6
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            ADC3.ContinuousConvMode=ENABLE
+            ADC3.DMAContinuousRequests=ENABLE
+            ADC3.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            Dma.Request0=ADC3
+            Dma.ADC3.0.Instance=BDMA_Channel0
+            Dma.ADC3.0.Mode=DMA_CIRCULAR
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(h723_adc3_valid)
+
+        for family, cpn, adc in (
+            ("STM32F3", "STM32F373VCT6", "ADC1"),
+            ("STM32WB0", "STM32WB09KE", "ADC1"),
+            ("STM32WL3", "STM32WL33CC", "ADC1"),
         ):
             with self.assertNoLogs(level="WARNING"):
-                self._parse_standalone(cdm_template.format(family=family, cpn=cpn))
+                self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
+
+        f0_all_default_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F0
+            Mcu.CPN=STM32F072RBT6
+            Mcu.IP0=ADC
+            Mcu.IP1=TIM6
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            PA0.Signal=ADC_IN0
+            VP_ADC_Vref_Input.Signal=ADC_Vref_Input
+            Dma.Request0=ADC
+            Dma.ADC.0.Instance=DMA1_Channel1
+            Dma.ADC.0.Mode=DMA_CIRCULAR
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(f0_all_default_ioc)
+        f0_text = "\n".join(logs.output)
+        self.assertIn("ADC: DMA is enabled with ContinuousConvMode=DISABLE", f0_text)
+        self.assertIn("ADC: DMA is enabled with DMAContinuousRequests=DISABLE", f0_text)
 
         # 2. STM32U3 SPI v2 (SPI_IT_EOT) 开启双方向 DMA 时，SPI1_IRQn 未开启应警告。
         u3_spi_ioc = textwrap.dedent("""\
@@ -1219,7 +1270,8 @@ class PeripheralChecks(TestCase):
             self._parse_standalone(u3_spi_ioc)
         self.assertIn("SPI1: SPI1_IRQn is disabled", "\n".join(logs.output))
 
-        # 3. DMA IRQ 命名特例：C0 (DMAMUX1_DMA1_CH4_5_IRQn)、WB0/WL3 (DMA_IRQn)、H7A3/B0/B3 (BDMA1_IRQn)。
+        # 3. DMA IRQ 命名特例：C0 (DMAMUX1_DMA1_CH4_5/CH4_5_6_7_IRQn)、WB0/WL3 (DMA_IRQn)、
+        # H7A3/B0/B3 (BDMA1_IRQn) 及 WL5x CM0+ (DMA2_DMAMUX1_OVR_IRQn)。
         c0_dma_ioc = textwrap.dedent("""\
             Mcu.Family=STM32C0
             Mcu.IP0=I2C1
@@ -1230,12 +1282,27 @@ class PeripheralChecks(TestCase):
             Dma.Request0=I2C1_RX
             Dma.Request1=I2C1_TX
             Dma.I2C1_RX.0.Instance=DMA1_Channel4
-            Dma.I2C1_TX.1.Instance=DMA1_Channel5
-            NVIC.DMAMUX1_DMA1_CH4_5_IRQn=false\\:0\\:0\\:false\\:true
+            Dma.I2C1_TX.1.Instance=DMA1_Channel6
+            NVIC.DMAMUX1_DMA1_CH4_5_6_7_IRQn=false\\:0\\:0\\:false\\:true
         """)
         with self.assertLogs(level="WARNING") as logs:
             self._parse_standalone(c0_dma_ioc)
-        self.assertIn("I2C1: DMAMUX1_DMA1_CH4_5_IRQn is disabled", "\n".join(logs.output))
+        self.assertIn("I2C1: DMAMUX1_DMA1_CH4_5_6_7_IRQn is disabled", "\n".join(logs.output))
+        self.assertTrue(
+            peripheral_analyzer_stm32._dma_stream_matches_irq(
+                "DMA1_Channel4", "DMAMUX1_DMA1_CH4_5_IRQn"
+            )
+        )
+        self.assertTrue(
+            peripheral_analyzer_stm32._dma_stream_matches_irq(
+                "DMA2_Channel3", "DMA2_DMAMUX1_OVR_IRQn"
+            )
+        )
+        self.assertFalse(
+            peripheral_analyzer_stm32._dma_stream_matches_irq(
+                "DMA1_Channel3", "DMA2_DMAMUX1_OVR_IRQn"
+            )
+        )
 
         wb0_dma_ioc = textwrap.dedent("""\
             Mcu.Family=STM32WB0
@@ -1272,7 +1339,31 @@ class PeripheralChecks(TestCase):
             self._parse_standalone(h7_bdma1_ioc)
         self.assertIn("I2C1: BDMA1_IRQn is disabled", "\n".join(logs.output))
 
-        # 4. 双核 STM32WL5x：NVIC2 (CM0+) 优先级 0 不报警告，NVIC1 (CM4) 优先级 0 仍报警；
+        # 4. 无编号 ADC IRQ（F2/F4/F7/H7 ADC_IRQn、F0/L0 ADC1_COMP_IRQn、U0 ADC_COMP1_2_IRQn）匹配且不误中 SDADC。
+        f4_adc_irq_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.CPN=STM32F407IGH6
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=ADC1
+            Mcu.IP2=TIM6
+            ADC1.ContinuousConvMode=DISABLE
+            ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.ADC_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(f4_adc_irq_ioc)
+        self.assertIn("ADC1: ADC_IRQn has preemption priority 0", "\n".join(logs.output))
+        self.assertTrue(peripheral_analyzer_stm32._peripheral_matches_irq("ADC", "ADC1_COMP_IRQn"))
+        self.assertTrue(
+            peripheral_analyzer_stm32._peripheral_matches_irq("ADC", "ADC_COMP1_2_IRQn")
+        )
+        self.assertFalse(peripheral_analyzer_stm32._peripheral_matches_irq("ADC1", "SDADC1_IRQn"))
+        self.assertFalse(peripheral_analyzer_stm32._peripheral_matches_irq("ADC", "SDADC1_IRQn"))
+
+        # 5. 双核 STM32WL5x：NVIC2 (CM0+) 优先级 0 不报警告，NVIC1 (CM4) 优先级 0 仍报警；
         # 仅开启 FREERTOS_M0PLUS 时亦不报警。
         wl5_dual_ioc = textwrap.dedent("""\
             Mcu.Family=STM32WL
