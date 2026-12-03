@@ -2897,6 +2897,7 @@ class PeripheralFactory:
         cdcs = _cdc_items(inst_cfg)
 
         _use_header("stm32_usb_otg.hpp" if is_otg else "stm32_usb_fsdev.hpp")
+        _use_header("stm32_hardware_id.hpp")
         _use_header("cdc_uart.hpp")
         if is_otg:
             _check_otg_vectors(name, config, family, instance)
@@ -3018,7 +3019,7 @@ class PeripheralFactory:
                 f"0x{bcd:X}",
                 Braces(f"&{strings}"),
                 Braces(Braces(*[f"&{cdc_name}" for cdc_name in cdc_names])),
-                Braces("reinterpret_cast<void*>(UID_BASE)", "12"),
+                "STM32HardwareID().Data()",
             ],
         )
         lines.append(f"{INDENT}{inst_lower}.Init(false);")
@@ -3042,6 +3043,7 @@ _HEADER_NAMES = {
     "stm32_dac.hpp": ("STM32DAC",),
     "stm32_flash.hpp": ("STM32Flash",),
     "stm32_gpio.hpp": ("STM32GPIO",),
+    "stm32_hardware_id.hpp": ("STM32HardwareID",),
     "stm32_i2c.hpp": ("STM32I2C",),
     "stm32_pwm.hpp": ("STM32PWM",),
     "stm32_spi.hpp": ("STM32SPI",),

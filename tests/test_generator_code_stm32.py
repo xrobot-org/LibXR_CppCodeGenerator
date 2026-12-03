@@ -590,6 +590,7 @@ class PeripheralObjects(GeneratorTestCase):
         self.setUp()
         code = self.generate(project, existing=existing)
         self.assertIn('#include "stm32_usb_otg.hpp"\n', code)
+        self.assertIn('#include "stm32_hardware_id.hpp"\n', code)
         self.assertIn("extern PCD_HandleTypeDef hpcd_USB_OTG_HS1;\n", code)
         self.assertEqual(
             generator._pcd_handle("USB1_OTG_HS", {"Role": "Device"}), "hpcd_USB_OTG_HS1"
@@ -600,6 +601,7 @@ class PeripheralObjects(GeneratorTestCase):
         self.assertIn("static STM32USBDeviceOtgHS1 usb1_otg_hs(\n", code)
         self.assertIn("{STM32USBOtgDevice::Phy::EMBEDDED_HS, false, false, true}", code)
         self.assertIn("static STM32USBDeviceOtgHS2 usb2_otg_hs(\n", code)
+        self.assertEqual(code.count("STM32HardwareID().Data());"), 2)
 
     def test_an_otg_device_works_with_the_cubemx_defaults(self):
         # CubeMX 默认调用初始化函数并生成中断函数：LibXR 在链接时包装 HAL_PCD_Init() 和
@@ -725,8 +727,7 @@ class PeripheralObjects(GeneratorTestCase):
             "       {usb_otg_hs_ep1_in_buf, 192},\n"
             "       {usb_otg_hs_ep2_in_buf, 64}},\n"
             "      USB::DeviceDescriptor::PacketSize0::SIZE_64, 0x1234, 0x5678, 0x200,\n"
-            "      {&usb_otg_hs_strings}, {{&usb_otg_hs_cdc}},\n"
-            "      {reinterpret_cast<void*>(UID_BASE), 12});\n"
+            "      {&usb_otg_hs_strings}, {{&usb_otg_hs_cdc}}, STM32HardwareID().Data());\n"
             "  usb_otg_hs.Init(false);\n"
             "  usb_otg_hs.Start(false);\n",
             code,
@@ -765,7 +766,7 @@ class PeripheralObjects(GeneratorTestCase):
             "       {usb_otg_hs_ep4_in_buf, 64}},\n"
             "      USB::DeviceDescriptor::PacketSize0::SIZE_8, 0x1D50, 0x6199, 0x100,\n"
             "      {&usb_otg_hs_strings}, {{&usb_otg_hs_cdc, &usb_otg_hs_cdc2}},\n"
-            "      {reinterpret_cast<void*>(UID_BASE), 12});\n",
+            "      STM32HardwareID().Data());\n",
             code,
         )
         self.assertEqual(
@@ -873,15 +874,18 @@ class PeripheralObjects(GeneratorTestCase):
             "  static USB::CDCUart usb_fs_cdc2(USB::Endpoint::EPNumber::EP3,\n"
             "                                  USB::Endpoint::EPNumber::EP3,\n"
             "                                  USB::Endpoint::EPNumber::EP4, 128, 128, 5);\n"
-            "  static STM32USBDeviceDevFs usb_fs({{usb_fs_ep0_out_buf, 8},\n"
-            "                                     {usb_fs_ep1_out_buf, 64},\n"
-            "                                     {{nullptr, 0}, 0},\n"
-            "                                     {usb_fs_ep3_out_buf, 64}},\n"
-            "                                    {{usb_fs_ep0_in_buf, 8},\n"
-            "                                     {usb_fs_ep1_in_buf, 64},\n"
-            "                                     {usb_fs_ep2_in_buf, 16},\n"
-            "                                     {usb_fs_ep3_in_buf, 64},\n"
-            "                                     {usb_fs_ep4_in_buf, 16}},\n",
+            "  static STM32USBDeviceDevFs usb_fs(\n"
+            "      {{usb_fs_ep0_out_buf, 8},\n"
+            "       {usb_fs_ep1_out_buf, 64},\n"
+            "       {{nullptr, 0}, 0},\n"
+            "       {usb_fs_ep3_out_buf, 64}},\n"
+            "      {{usb_fs_ep0_in_buf, 8},\n"
+            "       {usb_fs_ep1_in_buf, 64},\n"
+            "       {usb_fs_ep2_in_buf, 16},\n"
+            "       {usb_fs_ep3_in_buf, 64},\n"
+            "       {usb_fs_ep4_in_buf, 16}},\n"
+            "      USB::DeviceDescriptor::PacketSize0::SIZE_8, 0x1D50, 0x6199, 0x100,\n"
+            "      {&usb_fs_strings}, {{&usb_fs_cdc, &usb_fs_cdc2}}, STM32HardwareID().Data());\n",
             code,
         )
 
@@ -1542,6 +1546,8 @@ class PeripheralObjects(GeneratorTestCase):
             code = self.generate(self.usb_fs("Host"), use_xrobot=False)
         self.assertNotIn("hpcd_", code)
         self.assertNotIn("usb_fs", code)
+        self.assertNotIn("stm32_hardware_id.hpp", code)
+        self.assertNotIn("STM32HardwareID", code)
         self.assertEqual(
             logs.output,
             [
@@ -1578,6 +1584,8 @@ class PeripheralObjects(GeneratorTestCase):
                     code = self.generate(self.project(peripherals={"USB": usb}), use_xrobot=False)
                 self.assertEqual(generator.libxr_settings["USB"]["usb_otg_fs"]["enable"], enabled)
                 self.assertEqual("static STM32USBDeviceOtgFS usb_otg_fs(" in code, enabled)
+                self.assertEqual('#include "stm32_hardware_id.hpp"\n' in code, enabled)
+                self.assertEqual("STM32HardwareID().Data());" in code, enabled)
                 if notice:
                     self.assertEqual(logs.output, notice)
 
@@ -1589,6 +1597,7 @@ class PeripheralObjects(GeneratorTestCase):
         with self.assertLogs(level="WARNING") as logs:
             code = self.generate(self.project(peripherals={"USB": usb}), use_xrobot=False)
         self.assertNotIn("STM32USBDevice", code)
+        self.assertNotIn("stm32_hardware_id.hpp", code)
         self.assertEqual(
             logs.output,
             [
@@ -2257,11 +2266,13 @@ class UserCodeNames(GeneratorTestCase):
     def test_the_drivers_that_the_user_code_uses_are_included(self):
         existing = self.existing(
             "  static STM32Flash flash(FLASH_REGIONS, FLASH_REGION_NUMBER);\n"
+            "  static STM32HardwareID hardware_id;\n"
             "  static DatabaseRaw<32> database(flash);\n"
         )
         code = self.generate(existing=existing)
         self.assertIn('#include "flash_map.hpp"\n', code)
         self.assertIn('#include "stm32_flash.hpp"\n', code)
+        self.assertIn('#include "stm32_hardware_id.hpp"\n', code)
         self.assertEqual(self.generate(existing=code), code)
 
     def test_flash_map_is_not_included_without_a_flash_layout(self):
