@@ -1001,6 +1001,17 @@ class PeripheralChecks(TestCase):
 
     parse = ParsedConfiguration.parse
 
+    def _parse_standalone(self, content: str) -> dict:
+        """单独解析一段 .ioc 文本（不拼入公共 IOC 夹具）。
+        Parse standalone .ioc content without prepending the shared IOC fixture.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            ioc_path = Path(directory) / "standalone.ioc"
+            ioc_path.write_text(content, encoding="utf-8")
+            result = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path))
+            self.assertIsNotNone(result)
+            return result
+
     def test_peripheral_nvic_disabled_and_freertos_prio0_warnings(self):
         ioc = (
             "Mcu.IP10=FREERTOS\n"
@@ -1019,6 +1030,8 @@ class PeripheralChecks(TestCase):
             "NVIC.DMA1_Channel2_3_IRQn=false\\:5\\:0\\:false\\:true\n"
             "NVIC.I2C1_EV_IRQn=false\\:5\\:0\\:false\\:true\n"
             "NVIC.CAN1_RX0_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC.CAN2_RX0_IRQn=false\\:5\\:0\\:false\\:true\n"
+            "NVIC.CAN2_RX1_IRQn=false\\:5\\:0\\:false\\:true\n"
             "NVIC.OTG_FS_IRQn=true\\:0\\:0\\:false\\:true\n"
         )
         with self.assertLogs(level="WARNING") as logs:
@@ -1029,13 +1042,74 @@ class PeripheralChecks(TestCase):
         self.assertIn("I2C1: I2C1_EV_IRQn is disabled", text)
         self.assertIn("USART1: DMA2_Stream5_IRQn has preemption priority 0", text)
         self.assertIn("CAN1: CAN1_RX0_IRQn has preemption priority 0", text)
-        self.assertIn("USB: OTG_FS_IRQn has preemption priority 0", text)
+        # 无 CAN3 时 CAN2 使用 RX1（FIFO1）：RX1 关闭应警告，RX0 关闭不应误报。
+        self.assertIn("CAN2: CAN2_RX1_IRQn is disabled", text)
+        self.assertNotIn("CAN2: CAN2_RX0_IRQn is disabled", text)
+        self.assertIn("USB_OTG_FS: OTG_FS_IRQn has preemption priority 0", text)
         self.assertNotIn("TIM6_DAC_IRQn", text)
+
+    def test_armv6m_freertos_and_combined_family_irqs(self):
+        # ARMv6-M（STM32G0）无 BASEPRI：优先级 0 不应报 FreeRTOS 警告；同时验证跨控制器 DMA、
+        # 合并外设向量、G0B1 FDCAN 与 USB_UCPD1_2_IRQn。
+        g0_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32G0
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=USART4
+            Mcu.IP2=I2C3
+            Mcu.IP3=SPI3
+            Mcu.IP4=FDCAN1
+            Mcu.IP5=USB_DRD_FS
+            Mcu.IP6=TIM6
+            USART4.BaudRate=115200
+            FDCAN1.Mode=FDCAN_MODE_NORMAL
+            NVIC.TimeBase=TIM6_DAC_LPTIM1_IRQn
+            NVIC.TimeBaseIP=TIM6
+            Dma.Request0=I2C3_RX
+            Dma.Request1=I2C3_TX
+            Dma.I2C3_RX.0.Instance=DMA2_Channel1
+            Dma.I2C3_TX.1.Instance=DMA2_Channel2
+            USB_DRD_FS.VirtualMode=Device_Only
+            NVIC.TIM6_DAC_LPTIM1_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.USART3_4_5_6_LPUART1_IRQn=false\\:0\\:0\\:false\\:true
+            NVIC.I2C2_3_IRQn=false\\:0\\:0\\:false\\:true
+            NVIC.SPI2_3_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.TIM16_FDCAN_IT0_IRQn=false\\:0\\:0\\:false\\:true
+            NVIC.DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQn=false\\:0\\:0\\:false\\:true
+            NVIC.USB_UCPD1_2_IRQn=true\\:0\\:0\\:false\\:false
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(g0_ioc)
+        text = "\n".join(logs.output)
+        self.assertIn("USART4: USART3_4_5_6_LPUART1_IRQn is disabled", text)
+        self.assertIn("I2C3: I2C2_3_IRQn is disabled", text)
+        self.assertIn("I2C3: DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQn is disabled", text)
+        self.assertIn("FDCAN1: TIM16_FDCAN_IT0_IRQn is disabled", text)
+        self.assertNotIn("preemption priority 0", text)
+
+        # H7 SPI 开启双方向 DMA 时，SPIx_IRQn（SPI_IT_EOT）未开启应警告。
+        h7_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.IP0=SPI1
+            Mcu.IP1=TIM6
+            SPI1.Mode=SPI_MODE_MASTER
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            Dma.Request0=SPI1_RX
+            Dma.Request1=SPI1_TX
+            Dma.SPI1_RX.0.Instance=DMA1_Stream0
+            Dma.SPI1_TX.1.Instance=DMA1_Stream1
+            NVIC.SPI1_IRQn=false\\:5\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(h7_ioc)
+        self.assertIn("SPI1: SPI1_IRQn is disabled", "\n".join(logs.output))
 
     def test_uart_and_adc_mode_warnings(self):
         ioc = (
             "Mcu.IP10=ADC1\n"
             "Mcu.IP11=ADC2\n"
+            "Mcu.IP12=ADC3\n"
             "Dma.USART1_TX.1.Mode=DMA_CIRCULAR\n"
             "ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1\n"
             "ADC1.ContinuousConvMode=DISABLE\n"
@@ -1047,6 +1121,9 @@ class PeripheralChecks(TestCase):
             "ADC2.Channel-1\\#ChannelRegularConversion=ADC_CHANNEL_3\n"
             "ADC2.ContinuousConvMode=ENABLE\n"
             "ADC2.NbrOfConversion=2\n"
+            "ADC3.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_0\n"
+            "VP_ADC3_VS_TEMPSENSOR.Signal=ADC3_TEMPSENSOR\n"
+            "VP_ADC3_VS_VREFINT.Signal=ADC3_VREFINT\n"
         )
         with self.assertLogs(level="WARNING") as logs:
             self.parse(ioc)
@@ -1057,6 +1134,35 @@ class PeripheralChecks(TestCase):
         self.assertIn("ADC1: ADC DMA mode is Normal", text)
         self.assertIn("ADC2: polling ADC has ContinuousConvMode=ENABLE", text)
         self.assertIn("ADC2: polling ADC has multiple regular conversions", text)
+        # 仅有 1 个规则通道 + 内部传感器虚拟引脚（Channels=3）不应误报多规则通道。
+        self.assertNotIn("ADC3: polling ADC has multiple regular conversions", text)
+
+        # H7 省略默认 ConversionDataManagement（有 IPParameters），F1 省略时不应误报 DMAContinuousRequests。
+        h7_adc = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.IP0=ADC1
+            Mcu.IP1=TIM6
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            ADC1.IPParameters=Resolution
+            ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            Dma.Request0=ADC1
+            Dma.ADC1.0.Instance=DMA1_Stream0
+            Dma.ADC1.0.Mode=DMA_CIRCULAR
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(h7_adc)
+        h7_text = "\n".join(logs.output)
+        self.assertIn("ADC1: DMA is enabled with ContinuousConvMode=DISABLE", h7_text)
+        self.assertIn("ADC_CONVERSIONDATA_DMA_CIRCULAR", h7_text)
+
+        f1_adc = h7_adc.replace("STM32H7", "STM32F1")
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(f1_adc)
+        f1_text = "\n".join(logs.output)
+        self.assertIn("ADC1: DMA is enabled with ContinuousConvMode=DISABLE", f1_text)
+        self.assertNotIn("DMAContinuousRequests", f1_text)
 
 
 if __name__ == "__main__":

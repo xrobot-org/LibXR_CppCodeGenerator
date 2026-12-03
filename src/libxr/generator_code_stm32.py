@@ -2326,16 +2326,16 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                     if (
                         p_type_base == "USART"
                         and config.get("DMA_RX_TYPE") in ("GPDMA", "HPDMA", "LPDMA")
-                        and (rx_size < 2 or rx_size % 2 != 0)
+                        and (rx_size < 4 or rx_size % 4 != 0 or rx_size > 4 * 65535)
                     ):
                         dma_type = config.get("DMA_RX_TYPE")
                         raise LibXRConfigError(
                             tr(
                                 f"{key}.rx_buffer_size is {rx_size}: {dma_type} UART RX uses "
-                                "a 2-node circular linked list and requires an even "
-                                "rx_buffer_size >= 2",
+                                "a 4-node circular linked list and requires rx_buffer_size to be "
+                                "a multiple of 4 in 4..262140",
                                 f"{key}.rx_buffer_size 为 {rx_size}：{dma_type} UART 接收使用"
-                                "两节点环形链表，要求 rx_buffer_size 为 >= 2 的偶数",
+                                "四节点环形链表，要求 rx_buffer_size 为 4..262140 内 4 的倍数",
                             )
                         )
                     add(key, "uint8_t", f"{instance_lower}_rx_buf", rx_size, section)

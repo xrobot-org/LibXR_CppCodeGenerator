@@ -2182,13 +2182,9 @@ class PeripheralObjects(GeneratorTestCase):
             )
         self.assertIn("ADC.adc2", logs.output[0])
 
-    def test_gpdma_uart_rx_requires_even_buffer_size(self):
+    def test_gpdma_uart_rx_requires_multiple_of_four_buffer_size(self):
         for dma_type in ("GPDMA", "HPDMA", "LPDMA"):
             with self.subTest(dma_type=dma_type):
-                self.setUp()
-                generator.libxr_settings["USART"] = {
-                    "usart1": {"rx_buffer_size": 15, "tx_buffer_size": 16}
-                }
                 project = self.project(
                     peripherals={
                         "USART": {
@@ -2199,8 +2195,13 @@ class PeripheralObjects(GeneratorTestCase):
                         }
                     }
                 )
-                with self.assertRaises(generator.LibXRConfigError):
-                    self.generate(project)
+                for bad_size in (2, 14, 15, 262144):
+                    self.setUp()
+                    generator.libxr_settings["USART"] = {
+                        "usart1": {"rx_buffer_size": bad_size, "tx_buffer_size": 16}
+                    }
+                    with self.assertRaises(generator.LibXRConfigError):
+                        self.generate(project)
 
                 self.setUp()
                 generator.libxr_settings["USART"] = {
@@ -2209,12 +2210,12 @@ class PeripheralObjects(GeneratorTestCase):
                 code = self.generate(project)
                 self.assertIn("alignas(4) static uint8_t usart1_rx_buf[16];\n", code)
 
-        # 经典 DMA 允许奇数接收缓冲区。
-        # Classic DMA allows an odd receive buffer size.
+        # 经典 DMA 允许非 4 倍数接收缓冲区。
+        # Classic DMA allows receive buffer sizes that are not a multiple of 4.
         self.setUp()
-        generator.libxr_settings["USART"] = {"usart1": {"rx_buffer_size": 15, "tx_buffer_size": 16}}
+        generator.libxr_settings["USART"] = {"usart1": {"rx_buffer_size": 14, "tx_buffer_size": 16}}
         code = self.generate(self.project(peripherals={"USART": {"USART1": {"DMA_RX": "ENABLE"}}}))
-        self.assertIn("alignas(4) static uint8_t usart1_rx_buf[15];\n", code)
+        self.assertIn("alignas(4) static uint8_t usart1_rx_buf[14];\n", code)
 
 
 class Database(GeneratorTestCase):
