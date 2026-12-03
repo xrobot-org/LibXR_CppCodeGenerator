@@ -1872,6 +1872,14 @@ def _spi_uses_dma(config: dict) -> bool:
     return all(config.get(f"DMA_{direction}") == "ENABLE" for direction in ("RX", "TX"))
 
 
+def _i2c_uses_dma(config: dict) -> bool:
+    """I2C 实例的配置 config 中两个方向都开启了 DMA 时为 True；只有一个方向开启时 I2C 也不用 DMA。
+    True when the configuration config of an I2C instance enables DMA in both directions; with
+    DMA in a single direction the I2C does not use DMA either.
+    """
+    return all(config.get(f"DMA_{direction}") == "ENABLE" for direction in ("RX", "TX"))
+
+
 def dma_argument(name: str) -> "str | Braces":
     """名为 name 的 DMA 缓冲区传给驱动的参数；该缓冲区没有登记时直接用名字。
     The argument that passes the DMA buffer name to a driver; the name itself when no such
@@ -2315,6 +2323,21 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 if tx_dma:
                     add(key, "uint8_t", f"{instance_lower}_tx_buf", tx_size, section)
                 if rx_dma:
+                    if (
+                        p_type_base == "USART"
+                        and config.get("DMA_RX_TYPE") in ("GPDMA", "HPDMA", "LPDMA")
+                        and (rx_size < 4 or rx_size % 4 != 0 or rx_size > 4 * 65535)
+                    ):
+                        dma_type = config.get("DMA_RX_TYPE")
+                        raise LibXRConfigError(
+                            tr(
+                                f"{key}.rx_buffer_size is {rx_size}: {dma_type} UART RX uses "
+                                "a 4-node circular linked list and requires rx_buffer_size to be "
+                                "a multiple of 4 in 4..262140",
+                                f"{key}.rx_buffer_size 为 {rx_size}：{dma_type} UART 接收使用"
+                                "四节点环形链表，要求 rx_buffer_size 为 4..262140 内 4 的倍数",
+                            )
+                        )
                     add(key, "uint8_t", f"{instance_lower}_rx_buf", rx_size, section)
 
         # I2C/ADC 外设
@@ -2356,9 +2379,17 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                         f"{instance_lower}_buf",
                         ch_cnt * elems_per_channel,
                         section,
+                        track_unplaced=(config.get("DMA") == "ENABLE"),
                     )
                 else:
-                    add(key, "uint8_t", f"{instance_lower}_buf", buf_size, section)
+                    add(
+                        key,
+                        "uint8_t",
+                        f"{instance_lower}_buf",
+                        buf_size,
+                        section,
+                        track_unplaced=_i2c_uses_dma(config),
+                    )
 
         elif p_type_base == "USB":
             # 为每个已启用的 USB 实例生成端点缓冲区（所在段由 dma_section 决定）。
@@ -2656,17 +2687,40 @@ class PeripheralFactory:
 
     @staticmethod
     def _generate_i2c(instance: str, config: dict) -> tuple:
-        """生成使用 <instance>_buf 缓冲区的 STM32I2C 对象；dma_enable_min_size 默认为 3。
-        Generate the STM32I2C object with the <instance>_buf buffer; dma_enable_min_size
-        defaults to 3.
+        """生成使用 <instance>_buf 缓冲区的 STM32I2C 对象。
+        Generate the STM32I2C object with the <instance>_buf buffer.
+
+        两个方向都开启了 DMA 的 I2C（见 _i2c_uses_dma()）使用 dma_enable_min_size（默认为 3）；
+        其余 I2C（含单方向开启 DMA）将 dma_enable_min_size 写成 UINT32_MAX，总走轮询路径，
+        不读写 dma_enable_min_size；仅单方向开启 DMA 时记录警告。
+        An I2C with DMA in both directions (see _i2c_uses_dma()) reads dma_enable_min_size
+        (default 3); any other I2C, one with DMA in a single direction included, writes
+        UINT32_MAX so it always polls without reading or writing dma_enable_min_size, and
+        warns when only one direction enables DMA.
         """
         name = instance.lower()
-        i2c_config = _settings("I2C", name)
-        dma_min_size = _integer(
-            f"I2C.{name}.dma_enable_min_size",
-            i2c_config.setdefault("dma_enable_min_size", 3),
-            0,
-        )
+        if _i2c_uses_dma(config):
+            i2c_config = _settings("I2C", name)
+            dma_min_size = _integer(
+                f"I2C.{name}.dma_enable_min_size",
+                i2c_config.setdefault("dma_enable_min_size", 3),
+                0,
+            )
+        else:
+            dma_min_size = "UINT32_MAX"
+            directions = [d for d in ("RX", "TX") if config.get(f"DMA_{d}") == "ENABLE"]
+            if directions:
+                on, off = directions[0], ({"RX", "TX"} - set(directions)).pop()
+                logging.warning(
+                    tr(
+                        f"{instance} has DMA for {on} only; an I2C uses DMA only with DMA for "
+                        f"both RX and TX, so {name} takes the polling path and its {on} DMA "
+                        f"channel is not used. Enable DMA for {off} in STM32CubeMX to use DMA",
+                        f"{instance} 只有 {on} 方向开启了 DMA；I2C 只在 RX 和 TX 都有 DMA 时使用 "
+                        f"DMA，{name} 走轮询路径，{on} 的 DMA 通道不被使用。需要 DMA 时请在 "
+                        f"STM32CubeMX 中为 {off} 开启 DMA",
+                    )
+                )
         _use_header("stm32_i2c.hpp")
         _use_handle("I2C_HandleTypeDef", f"h{name}")
         _register_device(name, "I2C")

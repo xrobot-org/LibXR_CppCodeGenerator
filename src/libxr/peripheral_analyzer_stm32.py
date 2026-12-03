@@ -1972,6 +1972,8 @@ def parse_ioc_file(ioc_path: str) -> dict[str, Any] | None:
 
         _drop_ungenerated_instances(config, raw_map)
         _check_exti_nvic(raw_map, config.pin_registry, config.mcu_config.get("Family") or "")
+        _check_peripheral_nvic(raw_map, config)
+        _check_peripheral_modes(raw_map, config)
         _check_os2_event_flags(raw_map, os.path.dirname(ioc_path))
         return config.clean_structure()
     except Exception as e:
@@ -2205,6 +2207,370 @@ def _check_os2_event_flags(raw_map: dict[str, str], directory: str) -> None:
     )
     for line in OS2_TIMER_OVERRIDES:
         logging.warning(f"  {line}")
+
+
+# ARMv6-M 系列无 BASEPRI 寄存器，FreeRTOS 使用 PRIMASK，优先级 0 可合法调用 FromISR。
+# ARMv6-M families lack BASEPRI; FreeRTOS masks interrupts via PRIMASK, so priority 0 is valid.
+_NO_BASEPRI_FAMILIES = (
+    "STM32F0",
+    "STM32L0",
+    "STM32G0",
+    "STM32C0",
+    "STM32U0",
+    "STM32WB0",
+    "STM32WL3",
+)
+
+# SPI v2 IP 系列在 DMA_NORMAL 下通过 SPI_IT_EOT 完成传输，开启 DMA 时需开启 SPI 中断。
+# SPI v2 IP families finish DMA_NORMAL transfers via SPI_IT_EOT and require the SPI IRQ.
+_SPI_V2_FAMILIES = ("STM32H7", "STM32H5", "STM32U3", "STM32U5", "STM32WBA", "STM32N6")
+
+# STM32ADC 的 AssertDMAContReqEnabled 按 HasConversionDataManagement 优先分流，且部分
+# 异构芯片同一家族内不同 ADC 实例分别对应 ConversionDataManagement 与 DMAContinuousRequests；
+# 无此二字段的型号跳过检查。
+# STM32ADC AssertDMAContReqEnabled branches on HasConversionDataManagement first, and
+# heterogeneous chips split ConversionDataManagement vs DMAContinuousRequests per instance;
+# parts with neither field skip the check.
+_ADC_H7_V90_TYPES = ("STM32H723", "STM32H725", "STM32H730", "STM32H733", "STM32H735")
+_ADC_NO_DMA_CONT_REQ_FAMILIES = ("STM32F1", "STM32WB0", "STM32WL3")
+_ADC_NO_DMA_CONT_REQ_TYPES = ("STM32F373", "STM32F378")
+
+
+def _dma_stream_matches_irq(stream: str, irq: str) -> bool:
+    """DMA stream/channel 名（如 DMA2_Stream5、DMA1_Channel3、GPDMA1_Channel0）是否对应
+    给定的 NVIC 中断名（含单控制器、跨控制器合并及全局合并 DMA 中断）。
+    Whether a DMA stream/channel name corresponds to a given NVIC IRQ name, including
+    single-controller, cross-controller combined, and controller-wide DMA IRQs.
+    """
+    if not stream:
+        return False
+    if irq.startswith(f"{stream}_"):
+        return True
+    match = re.fullmatch(r"([A-Za-z]+\d*)_Channel(\d+)", stream)
+    if match is None:
+        return False
+    ctrl, ch_str = match.groups()
+    if irq in (f"{ctrl}_IRQn", f"{ctrl}_DMAMUX1_OVR_IRQn") or (
+        ctrl in ("DMA", "DMA1") and irq == "DMA_IRQn"
+    ):
+        return True
+    ch_num = int(ch_str)
+    for irq_ctrl, chans_str in re.findall(r"([A-Za-z]+\d*)_(?:Ch|CH|Channel)(\d+(?:_\d+)*)", irq):
+        if irq_ctrl != ctrl:
+            continue
+        nums = [int(n) for n in chans_str.split("_")]
+        if len(nums) == 1 and ch_num == nums[0]:
+            return True
+        if len(nums) >= 2 and nums[0] <= ch_num <= nums[-1]:
+            return True
+    return False
+
+
+def _peripheral_matches_irq(name: str, irq: str) -> bool:
+    """外设实例名（如 USART3、I2C2、SPI3、ADC1、ADC）是否命中 NVIC 中断名（含合并及无编号 ADC 中断）。
+    Whether a peripheral instance name matches a given NVIC IRQ name, including combined and
+    unnumbered ADC IRQs.
+    """
+    match = re.fullmatch(r"(I2C|[A-Za-z]+)(\d*)", name)
+    if match is None:
+        return False
+    inst_prefix, inst_num_str = match.groups()
+    body = irq[:-5] if irq.endswith("_IRQn") else irq
+    if inst_prefix == "ADC" and re.search(r"(?:^|_)ADC(?:_|$)", body):
+        return True
+    for token_prefix, nums_str in re.findall(r"(I2C|[A-Za-z]+)(\d+(?:_\d+)*)", body):
+        if token_prefix != inst_prefix:
+            continue
+        if not inst_num_str:
+            if inst_prefix == "ADC":
+                inst_num = 1
+            else:
+                return False
+        else:
+            inst_num = int(inst_num_str)
+        nums = [int(n) for n in nums_str.split("_")]
+        if len(nums) == 1 and inst_num == nums[0]:
+            return True
+        if len(nums) >= 2 and nums[0] <= inst_num <= nums[-1]:
+            return True
+    return False
+
+
+def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager) -> None:
+    """检查已生成外设及其 DMA 的显式 NVIC 条目：必填中断未开启，或可屏蔽系列下 FreeRTOS
+    抢占优先级为 0 时记录警告；未出现在 .ioc 中的 NVIC 条目不警告，并跳过 HAL 时基、无
+    BASEPRI 的 ARMv6-M 系列及双核 STM32WL5x CM0+ 从核的优先级 0 检查。
+    Warn when an explicit NVIC entry of a generated peripheral or its DMA is disabled (where
+    required), or has preemption priority 0 under FreeRTOS on cores with BASEPRI; absent entries,
+    the HAL timebase IRQ, ARMv6-M families, and dual-core STM32WL5x CM0+ are skipped.
+    """
+    timebase_irq = config.timebase.get("IRQ")
+    nvic_by_irq: dict[str, list[tuple[bool, str | None, str]]] = defaultdict(list)
+    for key, value in raw_map.items():
+        root, _, irq = key.partition(".")
+        if not root.startswith("NVIC") or not irq.endswith("_IRQn") or irq == timebase_irq:
+            continue
+        fields = str(value).replace("\\:", ":").split(":")
+        nvic_by_irq[irq].append((fields[0] == "true", fields[1] if len(fields) > 1 else None, root))
+    if not nvic_by_irq:
+        return
+
+    family = str(config.mcu_config.get("Family") or "")
+    mcu_type = str(config.mcu_config.get("Type") or raw_map.get("Mcu.Name") or "")
+    no_basepri_family = family.startswith(_NO_BASEPRI_FAMILIES)
+    is_wl5 = family.startswith("STM32WL") or mcu_type.startswith(
+        ("STM32WL54", "STM32WL55", "STM32WL5M")
+    )
+    has_freertos_m0plus = any(
+        k.startswith("FREERTOS_M0PLUS")
+        or (re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "FREERTOS_M0PLUS")
+        for k, v in raw_map.items()
+    )
+    has_freertos_m4 = any(
+        k.startswith("FREERTOS_M4")
+        or (re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "FREERTOS_M4")
+        for k, v in raw_map.items()
+    )
+    wl5_cm0plus_only = is_wl5 and has_freertos_m0plus and not has_freertos_m4
+    seen_disabled: set[str] = set()
+    seen_prio0: set[str] = set()
+
+    def inspect_irq(owner: str, irq: str, require_en: bool) -> None:
+        """检查同名 NVIC 中断跨核条目列表的启用状态与 FreeRTOS 抢占优先级。
+        Check enable state and FreeRTOS preemption priority across all NVIC entries of one IRQ.
+        """
+        entries = nvic_by_irq.get(irq, [])
+        if (
+            require_en
+            and entries
+            and not any(enabled for enabled, _, _ in entries)
+            and irq not in seen_disabled
+        ):
+            seen_disabled.add(irq)
+            logging.warning(
+                tr(
+                    f"{owner}: {irq} is disabled in STM32CubeMX NVIC; enable it for "
+                    f"{owner} interrupts",
+                    f"{owner}：{irq} 在 STM32CubeMX 的 NVIC 中未开启；请开启它以使 {owner} "
+                    "中断正常工作",
+                )
+            )
+        if config.freertos and irq not in seen_prio0:
+            for enabled, prio, root in entries:
+                allow_prio0 = no_basepri_family or (
+                    is_wl5 and (root == "NVIC2" or wl5_cm0plus_only)
+                )
+                if enabled and prio == "0" and not allow_prio0:
+                    seen_prio0.add(irq)
+                    logging.warning(
+                        tr(
+                            f"{owner}: {irq} has preemption priority 0 in NVIC, which is "
+                            "incompatible with FreeRTOS FromISR calls; set a numeric priority >= "
+                            "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
+                            f"{owner}：{irq} 在 NVIC 中的抢占优先级为 0，与 FreeRTOS 的 FromISR "
+                            "调用不兼容；请将优先级数值设为不小于 "
+                            "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
+                        )
+                    )
+                    break
+
+    def inspect_dma(owner: str, inst: dict, dirs: tuple[str, ...]) -> None:
+        """检查外设所挂 DMA 通道对应的 NVIC 中断。
+        Check NVIC interrupts matching the DMA streams/channels attached to a peripheral.
+        """
+        dma_map = inst.get("dma", {})
+        for key in dirs:
+            stream = str(dma_map.get(key, {}).get("stream") or "")
+            if not stream:
+                continue
+            for irq in nvic_by_irq:
+                if _dma_stream_matches_irq(stream, irq):
+                    inspect_irq(owner, irq, require_en=True)
+
+    peripherals = config.peripherals
+    for name, inst in peripherals.get("USART", {}).items():
+        for irq in nvic_by_irq:
+            if _peripheral_matches_irq(name, irq):
+                inspect_irq(name, irq, require_en=True)
+        active_dirs = tuple(
+            d
+            for flag, d in (("DMA_TX", "dma_tx"), ("DMA_RX", "dma_rx"))
+            if inst.get(flag) == "ENABLE"
+        )
+        inspect_dma(name, inst, active_dirs)
+
+    spi_v2_ip = family.startswith(_SPI_V2_FAMILIES)
+    for name, inst in peripherals.get("SPI", {}).items():
+        uses_dma = inst.get("DMA_TX") == "ENABLE" and inst.get("DMA_RX") == "ENABLE"
+        for irq in nvic_by_irq:
+            if _peripheral_matches_irq(name, irq):
+                inspect_irq(name, irq, require_en=(uses_dma and spi_v2_ip))
+        if uses_dma:
+            inspect_dma(name, inst, ("dma_tx", "dma_rx"))
+
+    for name, inst in peripherals.get("I2C", {}).items():
+        uses_dma = inst.get("DMA_TX") == "ENABLE" and inst.get("DMA_RX") == "ENABLE"
+        for irq in nvic_by_irq:
+            if _peripheral_matches_irq(name, irq):
+                inspect_irq(name, irq, require_en=uses_dma)
+        if uses_dma:
+            inspect_dma(name, inst, ("dma_tx", "dma_rx"))
+
+    for name, inst in peripherals.get("ADC", {}).items():
+        for irq in nvic_by_irq:
+            if family.startswith("STM32H7") and name == "ADC3" and irq == "ADC_IRQn":
+                continue
+            if _peripheral_matches_irq(name, irq):
+                inspect_irq(name, irq, require_en=False)
+        if inst.get("DMA") == "ENABLE":
+            inspect_dma(name, inst, ("dma",))
+
+    for name, inst in peripherals.get("TIM", {}).items():
+        for irq in nvic_by_irq:
+            if _peripheral_matches_irq(name, irq):
+                inspect_irq(name, irq, require_en=False)
+        inspect_dma(name, inst, tuple(inst.get("dma", {}).keys()))
+
+    has_can3 = (
+        "CAN3" in peripherals.get("CAN", {})
+        or any(
+            re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "CAN3" for k, v in raw_map.items()
+        )
+        or any("CAN3_" in irq for irq in nvic_by_irq)
+    )
+    for name in peripherals.get("CAN", {}):
+        rx_suffix = "RX1" if (name == "CAN3" or (name == "CAN2" and not has_can3)) else "RX0"
+        primary = re.compile(rf"(?:^|_){re.escape(name)}_(?:TX|{rx_suffix})_IRQn$")
+        secondary = re.compile(rf"(?:^|_){re.escape(name)}(?:_|$)")
+        for irq in nvic_by_irq:
+            if primary.search(irq) or (name in ("CAN", "CAN1") and irq == "CEC_CAN_IRQn"):
+                inspect_irq(name, irq, require_en=True)
+            elif secondary.search(irq[:-5]):
+                inspect_irq(name, irq, require_en=False)
+
+    for name in peripherals.get("FDCAN", {}):
+        primary = re.compile(rf"^{re.escape(name)}_IT0_IRQn$")
+        secondary = re.compile(rf"^{re.escape(name)}_")
+        for irq in nvic_by_irq:
+            if primary.match(irq) or irq == "TIM16_FDCAN_IT0_IRQn":
+                inspect_irq(name, irq, require_en=True)
+            elif secondary.match(irq) or irq == "TIM17_FDCAN_IT1_IRQn":
+                inspect_irq(name, irq, require_en=False)
+
+    if config.freertos and not no_basepri_family:
+        for usb_name, usb_cfg in peripherals.get("USB", {}).items():
+            for irq in usb_cfg.get("Vectors", {}):
+                if irq in nvic_by_irq:
+                    inspect_irq(usb_name, irq, require_en=False)
+
+
+def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManager) -> None:
+    """检查 UART 与 ADC 的 CubeMX 模式是否满足 LibXR 驱动的构造期断言；不满足时记录警告。
+    Warn when CubeMX settings of UART or ADC violate STM32UART / STM32ADC constructor ASSERTs.
+    """
+    for name, inst in config.peripherals.get("USART", {}).items():
+        dma_tx = inst.get("dma", {}).get("dma_tx")
+        if dma_tx and dma_tx.get("mode") == "Circular":
+            logging.warning(
+                tr(
+                    f"{name}: TX DMA mode is Circular in CubeMX, but STM32UART requires Normal "
+                    "mode (DMA_NORMAL)",
+                    f"{name}：CubeMX 中 TX DMA 为 Circular 模式，但 STM32UART 要求 Normal "
+                    "模式（DMA_NORMAL）",
+                )
+            )
+
+    family = str(config.mcu_config.get("Family") or "")
+    mcu_type = str(config.mcu_config.get("Type") or raw_map.get("Mcu.Name") or "")
+    is_cubemx_project = any(
+        k in raw_map for k in ("Mcu.CPN", "ProjectManager.DeviceId", "MxCube.Version")
+    )
+    for name, inst in config.peripherals.get("ADC", {}).items():
+        assume_defaults = f"{name}.IPParameters" in raw_map or is_cubemx_project
+        cont = raw_map.get(f"{name}.ContinuousConvMode")
+        dma_cont = raw_map.get(f"{name}.DMAContinuousRequests")
+        nbr_raw = raw_map.get(f"{name}.NbrOfConversion")
+        nbr = int(nbr_raw) if nbr_raw is not None and str(nbr_raw).isdigit() else None
+        if inst.get("DMA") == "ENABLE":
+            if cont == "DISABLE" or (cont is None and assume_defaults):
+                logging.warning(
+                    tr(
+                        f"{name}: DMA is enabled with ContinuousConvMode=DISABLE, but STM32ADC "
+                        "asserts ContinuousConvMode == ENABLE",
+                        f"{name}：开启 DMA 时 ContinuousConvMode 为 DISABLE，但 STM32ADC 会断言 "
+                        "ContinuousConvMode == ENABLE",
+                    )
+                )
+            if f"{name}.ConversionDataManagement" in raw_map:
+                uses_cdm = True
+            elif f"{name}.DMAContinuousRequests" in raw_map:
+                uses_cdm = False
+            elif family.startswith("STM32H7"):
+                uses_cdm = not (name == "ADC3" and mcu_type.startswith(_ADC_H7_V90_TYPES))
+            elif family.startswith("STM32U5"):
+                uses_cdm = name != "ADC4"
+            elif family.startswith(("STM32N6", "STM32U3")):
+                uses_cdm = True
+            elif family.startswith("STM32H5"):
+                uses_cdm = name == "ADC3"
+            else:
+                uses_cdm = False
+            no_dma_cont_req = family.startswith(
+                _ADC_NO_DMA_CONT_REQ_FAMILIES
+            ) or mcu_type.startswith(_ADC_NO_DMA_CONT_REQ_TYPES)
+            if uses_cdm:
+                cdm = raw_map.get(f"{name}.ConversionDataManagement")
+                if (cdm is not None and cdm != "ADC_CONVERSIONDATA_DMA_CIRCULAR") or (
+                    cdm is None and assume_defaults
+                ):
+                    logging.warning(
+                        tr(
+                            f"{name}: DMA is enabled without ADC_CONVERSIONDATA_DMA_CIRCULAR, "
+                            "but STM32ADC asserts ConversionDataManagement == "
+                            "ADC_CONVERSIONDATA_DMA_CIRCULAR",
+                            f"{name}：开启 DMA 时 ConversionDataManagement 不是 "
+                            "ADC_CONVERSIONDATA_DMA_CIRCULAR，STM32ADC 构造期断言会失败",
+                        )
+                    )
+            elif not no_dma_cont_req and (
+                dma_cont == "DISABLE" or (dma_cont is None and assume_defaults)
+            ):
+                logging.warning(
+                    tr(
+                        f"{name}: DMA is enabled with DMAContinuousRequests=DISABLE, but "
+                        "STM32ADC asserts DMAContinuousRequests == ENABLE",
+                        f"{name}：开启 DMA 时 DMAContinuousRequests 为 DISABLE，但 STM32ADC 会断言 "
+                        "DMAContinuousRequests == ENABLE",
+                    )
+                )
+            dma_cfg = inst.get("dma", {}).get("dma", {})
+            if dma_cfg.get("dma_type") in ("DMA", "BDMA") and dma_cfg.get("mode") == "Normal":
+                logging.warning(
+                    tr(
+                        f"{name}: ADC DMA mode is Normal in CubeMX, but STM32ADC asserts "
+                        "DMA_CIRCULAR",
+                        f"{name}：CubeMX 中 ADC DMA 为 Normal 模式，但 STM32ADC 会断言 DMA_CIRCULAR",
+                    )
+                )
+        else:
+            if cont == "ENABLE":
+                logging.warning(
+                    tr(
+                        f"{name}: polling ADC has ContinuousConvMode=ENABLE, but STM32ADC "
+                        "asserts ContinuousConvMode == DISABLE",
+                        f"{name}：轮询模式 ADC 的 ContinuousConvMode 为 ENABLE，但 STM32ADC 会断言 "
+                        "ContinuousConvMode == DISABLE",
+                    )
+                )
+            if len(inst.get("RegularConversions", [])) > 1 or (nbr is not None and nbr > 1):
+                logging.warning(
+                    tr(
+                        f"{name}: polling ADC has multiple regular conversions, but STM32ADC "
+                        "asserts NbrOfConversion == 1 without DMA",
+                        f"{name}：轮询模式 ADC 配置了多通道转换，但无 DMA 时 STM32ADC 会断言 "
+                        "NbrOfConversion == 1",
+                    )
+                )
 
 
 def _extract_key_value_pairs(file_handler: TextIO) -> dict[str, str]:
