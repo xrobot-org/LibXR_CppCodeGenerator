@@ -2501,7 +2501,11 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
                         "ContinuousConvMode == ENABLE",
                     )
                 )
-            if f"{name}.ConversionDataManagement" in raw_map:
+            # STM32H5 的 ConversionDataManagement 仅选择 DR/MDF，无 DMA_CIRCULAR 枚举，
+            # 含 ADC3 型号在内全系均通过 DMAContinuousRequests 控制连续 DMA 请求。
+            if family.startswith("STM32H5"):
+                uses_cdm = False
+            elif f"{name}.ConversionDataManagement" in raw_map:
                 uses_cdm = True
             elif f"{name}.DMAContinuousRequests" in raw_map:
                 uses_cdm = False
@@ -2511,8 +2515,6 @@ def _check_peripheral_modes(raw_map: dict[str, str], config: ConfigurationManage
                 uses_cdm = name != "ADC4"
             elif family.startswith(("STM32N6", "STM32U3")):
                 uses_cdm = True
-            elif family.startswith("STM32H5"):
-                uses_cdm = name == "ADC3"
             else:
                 uses_cdm = False
             no_dma_cont_req = family.startswith(
