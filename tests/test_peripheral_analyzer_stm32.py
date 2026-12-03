@@ -1165,8 +1165,8 @@ class PeripheralChecks(TestCase):
         self.assertNotIn("DMAContinuousRequests", f1_text)
 
     def test_cross_family_adc_spi_u3_dma_irqs_and_wl5_cm0plus(self):
-        # 1. N6 / U3 / U5(ADC1) / H5(ADC3) 走 ConversionDataManagement；
-        # 异构芯片 H723(ADC3) / U5(ADC4) / H543(ADC1) 走 DMAContinuousRequests；
+        # 1. N6 / U3 / U5(ADC1) 走 ConversionDataManagement；
+        # H723(ADC3) / U5(ADC4) / H5 全系（含 H543 ADC1/3）走 DMAContinuousRequests；
         # F373 / WB0 / WL3 跳过连续请求检查；NUCLEO-F072RB 式全默认 .ioc 省略 IPParameters 亦能捕获。
         cdm_template = textwrap.dedent("""\
             Mcu.Family={family}
@@ -1186,7 +1186,6 @@ class PeripheralChecks(TestCase):
             ("STM32N6", "STM32N657X0H3Q", "ADC1"),
             ("STM32U3", "STM32U385RGT6", "ADC1"),
             ("STM32U5", "STM32U575RIT6", "ADC1"),
-            ("STM32H5", "STM32H543ZIT6", "ADC3"),
         ):
             with self.assertLogs(level="WARNING") as logs:
                 self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
@@ -1198,12 +1197,31 @@ class PeripheralChecks(TestCase):
             ("STM32H7", "STM32H723VGT6", "ADC3"),
             ("STM32U5", "STM32U575RIT6", "ADC4"),
             ("STM32H5", "STM32H543ZIT6", "ADC1"),
+            ("STM32H5", "STM32H543ZIT6", "ADC3"),
         ):
             with self.assertLogs(level="WARNING") as logs:
                 self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
             text = "\n".join(logs.output)
             self.assertIn("DMAContinuousRequests=DISABLE", text)
             self.assertNotIn("ConversionDataManagement", text)
+
+        h543_adc3_valid = textwrap.dedent("""\
+            Mcu.Family=STM32H5
+            Mcu.CPN=STM32H543ZIT6
+            Mcu.IP0=ADC3
+            Mcu.IP1=TIM6
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            ADC3.ContinuousConvMode=ENABLE
+            ADC3.ConversionDataManagement=ADC_CONVERSIONDATA_DR
+            ADC3.DMAContinuousRequests=ENABLE
+            ADC3.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            Dma.Request0=ADC3
+            Dma.ADC3.0.Instance=GPDMA1_Channel0
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(h543_adc3_valid)
 
         h723_adc3_valid = textwrap.dedent("""\
             Mcu.Family=STM32H7
