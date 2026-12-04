@@ -287,12 +287,14 @@ class LibXRConfigFile(GeneratorTestCase):
         self.assertNotIn("CAN:", text)
 
     def test_non_mapping_file_is_an_error(self):
-        self.path.write_text("- usart1\n", encoding="utf-8")
-        with self.assertRaisesMessage(
-            config_file.LibXRConfigError,
-            f"{self.path} must contain a YAML mapping at the top level",
-        ):
-            generator.load_libxr_config(str(self.directory), "")
+        for body in ("- usart1\n", "null\n", "~\n", "!!null\n"):
+            with self.subTest(body=body):
+                self.path.write_text(body, encoding="utf-8")
+                with self.assertRaisesMessage(
+                    config_file.LibXRConfigError,
+                    f"{self.path} must contain a YAML mapping at the top level",
+                ):
+                    generator.load_libxr_config(str(self.directory), "")
 
     def test_a_section_that_is_not_a_mapping_is_an_error(self):
         # 以前报错不写是哪个文件。

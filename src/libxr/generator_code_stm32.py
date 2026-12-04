@@ -25,6 +25,7 @@ from xr_syntax.i18n import tr
 
 from libxr import libxr_config_file, update_notice
 from libxr.libxr_config_file import LibXRConfigError
+from libxr.peripheral_analyzer_stm32 import is_usb_device_middleware, is_usb_middleware_ip
 
 # --------------------------
 # 全局配置 / Global Configuration
@@ -1149,8 +1150,8 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
 
 def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfigError:
     """设置 key 的值 value 无效时的错误；信息写出 libxr_config_origin、key、value 和应有的值。
-    The error for the invalid value of the setting key; the message names libxr_config_origin,
-    key, value and what the value must be.
+    The error for the invalid value of the setting key; the message names
+    libxr_config_origin, key, value and what the value must be.
     """
     return LibXRConfigError(
         tr(
@@ -1160,7 +1161,7 @@ def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfig
     )
 
 
-def _settings(*keys: str) -> dict:
+def _settings(*keys: str, settings_store: dict | None = None) -> dict:
     """libxr_settings 中按 keys 逐层找到的设置段；缺少的段和空值（YAML 中只写了键）改为空映射。
     The settings section reached through keys in libxr_settings, level by level; a missing
     section or an empty value (only the key written in YAML) becomes an empty mapping.
@@ -1169,7 +1170,7 @@ def _settings(*keys: str) -> dict:
         LibXRConfigError: 路径上的某个值不是映射；信息中写出到它为止的键。
             A value on the way is not a mapping; the message names the keys up to it.
     """
-    section = libxr_settings
+    section = libxr_settings if settings_store is None else settings_store
     for depth, key in enumerate(keys):
         value = section.get(key)
         if value is None:
@@ -1267,42 +1268,30 @@ def _number(key: str, value) -> float | int:
     raise _invalid_setting(key, value, "a number", "数字")
 
 
-# CubeMX 的这些设备中间件自己使用 USB 外设的句柄，与 LibXR 的 USB 设备不能同时使用；
-# USB_HOST 不再阻断另一路 USB 设备控制器的默认启用。
-# These CubeMX device middlewares use the handle of the USB peripheral themselves and cannot be
-# used together with the LibXR USB device; USB_HOST does not block another controller's device.
-_USB_DEVICE_MIDDLEWARE = ("USB_DEVICE", "USBX")
-_USB_MIDDLEWARE = (*_USB_DEVICE_MIDDLEWARE, "USB_HOST")
-# USB 段中不是 USB 外设实例的名字：CubeMX 的中间件和 USB PD（USBPD），不生成 USB 设备也不警告。
-# The names in the USB section that are not USB peripheral instances: the CubeMX middleware and
-# USB PD (USBPD); they get no USB device and no warning.
-_NOT_USB_DEVICES = (*_USB_MIDDLEWARE, "USBPD")
-
-
-def _default_usb_enables(peripherals: dict) -> None:
+def _default_usb_enables(peripherals: dict, settings_store: dict | None = None) -> None:
     """为 libxr_config 中还没有 enable 的 USB 实例写入默认值，并检查中间件冲突。
     Write the default enable of the USB instances that have none in libxr_config and check
     middleware conflicts.
 
     CubeMX 中不是主机模式的 USB 实例默认启用；工程启用了 CubeMX 的 USB 设备中间件时都不启用，
     并记录一条说明；若用户在启用设备中间件的同时显式设 enable: true 则报错。既不是 _USB_INSTANCES
-    中的实例、也不是中间件（_NOT_USB_DEVICES）的名字记录一条警告，这样的实例不生成对象。
+    中的实例、也不是中间件（is_usb_middleware_ip()）的名字记录一条警告，这样的实例不生成对象。
     A USB instance that is not in host mode in CubeMX is enabled by default; when the project
     enables a CubeMX USB device middleware, none is, and a notice says why (or setting
     enable: true explicitly raises LibXRConfigError). A name that is neither an instance of
-    _USB_INSTANCES nor a middleware (_NOT_USB_DEVICES) is warned about; no object is generated
-    for it.
+    _USB_INSTANCES nor a middleware (is_usb_middleware_ip()) is warned about; no object is
+    generated for it.
     """
     usb = peripherals.get("USB", {})
     device_middleware = sorted(
         name
         for name, cfg in usb.items()
-        if name.upper() in _USB_DEVICE_MIDDLEWARE and cfg.get("Role") != "Host"
+        if is_usb_device_middleware(name) and cfg.get("Role") != "Host"
     )
     for instance, config in usb.items():
         name = _USB_INSTANCES.get(instance.upper())
         if name is None:
-            if instance.upper() not in _NOT_USB_DEVICES:
+            if not is_usb_middleware_ip(instance):
                 known = ", ".join(_USB_INSTANCES)
                 logging.warning(
                     tr(
@@ -1313,7 +1302,7 @@ def _default_usb_enables(peripherals: dict) -> None:
                     )
                 )
             continue
-        settings = _settings("USB", name.lower())
+        settings = _settings("USB", name.lower(), settings_store=settings_store)
         if "enable" in settings:
             if (
                 _flag(f"USB.{name.lower()}.enable", settings["enable"])
@@ -1343,6 +1332,72 @@ def _default_usb_enables(peripherals: dict) -> None:
                     f"{'、'.join(device_middleware)} 使用了这个 USB 外设",
                 )
             )
+
+
+def validate_user_settings(user_settings: dict) -> None:
+    """用默认配置骨架校验用户 YAML 顶层各设置段的类型（如禁止 `USB: []`）。
+    Validate user configuration section types against DEFAULT_SETTINGS (rejecting invalid
+    sections such as `USB: []`).
+    """
+    _deep_merge(copy.deepcopy(DEFAULT_SETTINGS), copy.deepcopy(user_settings))
+
+
+def generatable_usb_cdc_names(data: dict, *, user_settings: dict | None = None) -> set[str]:
+    """用生成器的完整 USB 校验规则计算当前配置实际可生成的 CDC 串口名（如 usb_otg_fs_cdc）。
+    Return the CDC serial names (for example usb_otg_fs_cdc) that can actually be generated
+    for data and user_settings using the generator's full validation pipeline, without mutating
+    module state.
+    """
+    peripherals = copy.deepcopy(data.get("Peripherals") or {})
+    mcu_cfg = data.get("Mcu") or {}
+    family = str(mcu_cfg.get("Family") or "")
+    mcu = str(mcu_cfg.get("Type") or mcu_cfg.get("Name") or "")
+    has_can = bool(peripherals.get("CAN"))
+
+    local_settings = copy.deepcopy(DEFAULT_SETTINGS)
+    names: set[str] = set()
+    try:
+        if user_settings is not None:
+            _deep_merge(local_settings, copy.deepcopy(user_settings))
+        _default_usb_enables(peripherals, settings_store=local_settings)
+        for instance, config in (peripherals.get("USB") or {}).items():
+            usb = _usb_settings(instance, settings_store=local_settings)
+            if usb is None:
+                continue
+            name, inst_cfg = usb
+            if not _flag(f"USB.{name.lower()}.enable", inst_cfg.get("enable", False)):
+                continue
+            if _pcd_handle(instance, config or {}) is None:
+                continue
+            cdcs = _cdc_items(inst_cfg)
+            ep0_sz = _integer("ep0_packet_size", inst_cfg["ep0_packet_size"])
+            if _is_otg_instance(name):
+                _check_otg_vectors(name, config or {}, family, instance)
+                hardware = _otg_hardware(name, config or {})
+                ep0_sz = _settle_otg_ep0(name, inst_cfg, hardware)
+                _settle_otg_fifos(name, inst_cfg, len(cdcs), hardware, ep0_sz, family, mcu)
+            else:
+                _check_fsdev_vectors(name, config or {}, family, mcu, instance)
+                tx_buf_sz = _integer("tx_buffer_size", inst_cfg["tx_buffer_size"], 0)
+                rx_buf_sz = _integer("rx_buffer_size", inst_cfg["rx_buffer_size"], 0)
+                _check_fsdev_pma(
+                    name,
+                    len(cdcs),
+                    ep0_sz,
+                    tx_buf_sz,
+                    rx_buf_sz,
+                    family,
+                    mcu,
+                    has_can,
+                )
+            inst_lower = name.lower()
+            names.update(
+                f"{inst_lower}_cdc" + (str(index + 1) if index else "")
+                for index in range(len(cdcs))
+            )
+    except (LibXRConfigError, ValueError, TypeError):
+        return set()
+    return names
 
 
 def _fsdev_irq_lines(
@@ -1456,7 +1511,7 @@ def _check_fsdev_vectors(
     _warn_static_uncalled_init(name, config, instance)
 
 
-def _usb_settings(instance: str) -> tuple[str, dict] | None:
+def _usb_settings(instance: str, settings_store: dict | None = None) -> tuple[str, dict] | None:
     """USB 实例的规范名和它在 libxr_settings["USB"] 中的设置；其他实例名（如 USB_DEVICE 中间件）
     为 None。
     The normalized name of a USB instance and its settings in libxr_settings["USB"]; None for
@@ -1500,7 +1555,7 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     if name is None:
         return None
     prefix = f"USB.{name.lower()}"
-    cfg = _settings("USB", name.lower())
+    cfg = _settings("USB", name.lower(), settings_store=settings_store)
     if not _flag(f"{prefix}.enable", cfg.setdefault("enable", False)):
         return name, cfg
     if "cdc_count" in cfg:
@@ -1515,7 +1570,7 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     _convert_legacy_cdc(prefix, cfg)
     try:
         ep0 = _integer("ep0_packet_size", cfg.get("ep0_packet_size", 8))
-    except ValueError:
+    except (ValueError, LibXRConfigError):
         ep0 = None
     if ep0 in (8, 16, 32, 64):
         cfg.setdefault("ep0_packet_size", ep0)

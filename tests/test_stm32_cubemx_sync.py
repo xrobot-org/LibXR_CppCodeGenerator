@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixtures import GeneratorTestCase, TestCase
+from fixtures import MULTICORE_IOC, MULTICORE_MXPROJECT, GeneratorTestCase, TestCase
 
 from libxr import generator_stm32_cmake as stm32_cmake
 from libxr import stm32_cubemx_sync as cubemx_sync
@@ -416,6 +416,86 @@ class FailedSync(TestCase):
             self.assertEqual((root / "Board.ioc").read_bytes(), wkup_ioc.encode("utf-8"))
             log = (root / cubemx_sync.SYNC_LOG).read_text(encoding="utf-8")
             self.assertIn("OTG_FS_WKUP_IRQn must be disabled in STM32CubeMX NVIC", log)
+
+
+class MulticoreSync(TestCase):
+    """多核工程下的 libxr stm32 sync：根目录写日志与 .ioc 只读，逐核生成各自配置与代码。
+    libxr stm32 sync on a multicore project: keeps the root .ioc read-only, logs at root,
+    and updates every core's configuration, C++ entry source and CMake integration.
+    """
+
+    def test_sync_updates_every_core_of_multicore_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ioc_bytes = MULTICORE_IOC.encode("utf-8")
+            (root / "demo.ioc").write_bytes(ioc_bytes)
+            (root / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+            (root / "Middlewares" / "Third_Party" / "LibXR").mkdir(parents=True)
+            for core in ("CM7", "CM4"):
+                (root / core / "Core" / "Inc").mkdir(parents=True)
+                (root / core / "User").mkdir()
+                (root / core / "CMakeLists.txt").write_text(f"project({core})\n", encoding="utf-8")
+            with self.assertLogs(level="INFO"):
+                rc = cubemx_sync.sync(str(root), after_cubemx=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual((root / "demo.ioc").read_bytes(), ioc_bytes)
+            log = (root / cubemx_sync.SYNC_LOG).read_text(encoding="utf-8")
+            self.assertIn("[LibXR] OK", log)
+            expected_digest = cubemx_sync.ioc_digest(str(root / "demo.ioc"))
+            self.assertIn(
+                "huart3", (root / "CM7" / "User" / "app_main.cpp").read_text(encoding="utf-8")
+            )
+            self.assertNotIn(
+                "huart3", (root / "CM4" / "User" / "app_main.cpp").read_text(encoding="utf-8")
+            )
+            for core in ("CM7", "CM4"):
+                self.assertIn(
+                    f" digest: {expected_digest}\n",
+                    (root / core / "User" / "app_main.cpp").read_text(encoding="utf-8"),
+                )
+                self.assertIn(
+                    "LIBXR_SOURCE_DIR",
+                    (root / core / "CMakeLists.txt").read_text(encoding="utf-8"),
+                )
+
+    @unittest.skipUnless(shutil.which("cmake"), "cmake is not available")
+    def test_multicore_subproject_digest_check_reads_parent_ioc_and_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Board.ioc").write_bytes(IOC.encode())
+            digest = cubemx_sync.ioc_digest(str(root / "Board.ioc"))
+            core = root / "CM7"
+            (core / "User").mkdir(parents=True)
+            (core / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.22)\nproject(cm7 NONE)\n"
+                + stm32_cmake.CUBEMX_BLOCK
+                + "\n",
+                encoding="utf-8",
+            )
+            (core / "User" / "app_main.cpp").write_text(
+                f"// Board.ioc digest: {digest}\n", encoding="utf-8"
+            )
+            ok_res = subprocess.run(
+                ["cmake", "-S", str(core), "-B", str(core / "build_ok")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
+            (core / "User" / "app_main.cpp").write_text(
+                "// Board.ioc digest: 0000000000000000\n", encoding="utf-8"
+            )
+            (root / ".libxr").mkdir(exist_ok=True)
+            (root / cubemx_sync.SYNC_LOG).write_text("[ERROR] root sync log\n", encoding="utf-8")
+            fail_res = subprocess.run(
+                ["cmake", "-S", str(core), "-B", str(core / "build_fail")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(fail_res.returncode, 0)
+            message = " ".join(fail_res.stderr.split())
+            self.assertIn("[ERROR] root sync log", message)
+            self.assertIn("changed after User/app_main.cpp was generated", message)
 
 
 if __name__ == "__main__":

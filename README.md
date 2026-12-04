@@ -135,6 +135,10 @@ $ libxr stm32 setup -t usart1
 
 Project requirements, `.gitattributes` rules, options and CMake toolchain switching are described in [STM32 code generation](https://xrobot.work/en/docs/code_gen/stm32).
 
+多核工程（如 STM32H745 / WL5x）由 `libxr stm32 setup` 与 `libxr stm32 sync` 自动按上下文识别各核子目录并分别生成配置与 `cmake/LibXR.CMake`（根目录保留唯一的 LibXR 子模块并通过 `LIBXR_SOURCE_DIR` 共享）；单独解析某个核时可传 `libxr parse --context CortexM7`。
+
+Multicore projects (such as STM32H745 / WL5x) are automatically detected by `libxr stm32 setup` and `libxr stm32 sync` to generate configuration and `cmake/LibXR.CMake` per core subproject while sharing a single root LibXR submodule via `LIBXR_SOURCE_DIR`; pass `libxr parse --context CortexM7` to parse a single core.
+
 ---
 
 ## 🧩 从工程到代码 / From Project to Code

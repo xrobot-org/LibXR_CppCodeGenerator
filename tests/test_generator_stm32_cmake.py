@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixtures import CUBEMX_STARM, GeneratorTestCase, TestCase
+from fixtures import CUBEMX_STARM, MULTICORE_IOC, MULTICORE_MXPROJECT, GeneratorTestCase, TestCase
 from xr_syntax.cmake import CMakeDocument
 
 from libxr import generator_stm32_cmake as stm32_cmake
@@ -1186,6 +1186,156 @@ class InsertedSettings(Integration):
             text, self.settings(text).replace(driver, driver + "\n"), True, newline="\r\n"
         )
         self.assertEqual(written, text.replace(driver, driver + MODULES_DIR_SETTING + "\n\n", 1))
+
+
+class MulticoreProjectRoot(TestCase):
+    """project_root_for() 识别真多核子工程并保护普通单核工程不被父目录 LibXR 误伤。
+    project_root_for() resolves real multicore subprojects without misclassifying a
+    single-core project placed inside a directory that happens to contain LibXR.
+    """
+
+    def test_single_core_project_ignores_parent_libxr_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            (parent / "Middlewares" / "Third_Party" / "LibXR").mkdir(parents=True)
+            single = parent / "single_board"
+            (single / "Core" / "Inc").mkdir(parents=True)
+            (single / "demo.ioc").write_text("Mcu.Name=STM32F103\n", encoding="utf-8")
+            (single / "CMakeLists.txt").write_text("project(single_board)\n", encoding="utf-8")
+
+            self.assertEqual(
+                os.path.realpath(stm32_cmake.project_root_for(str(single))),
+                os.path.realpath(single),
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(single))
+            cmake_text = (single / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertNotIn("LIBXR_SOURCE_DIR", cmake_text)
+            self.assertIn("include(${CMAKE_CURRENT_LIST_DIR}/cmake/LibXR.CMake)", cmake_text)
+
+    def test_multicore_subproject_resolves_parent_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Middlewares" / "Third_Party" / "LibXR").mkdir(parents=True)
+            (root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+            (root / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+            for core in ("CM7", "CM4"):
+                (root / core / "Core" / "Inc").mkdir(parents=True)
+                (root / core / "CMakeLists.txt").write_text(f"project({core})\n", encoding="utf-8")
+
+            self.assertEqual(
+                os.path.realpath(stm32_cmake.project_root_for(str(root / "CM7"))),
+                os.path.realpath(root),
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(root / "CM7"))
+            cmake_text = (root / "CM7" / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn(
+                'set(LIBXR_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../Middlewares/Third_Party/LibXR")',
+                cmake_text,
+            )
+
+    def test_multicore_xrobot_modules_dir_defaults_to_root_and_heals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Middlewares" / "Third_Party" / "LibXR").mkdir(parents=True)
+            (root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+            (root / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+            cm7 = root / "CM7"
+            (cm7 / "Core" / "Inc").mkdir(parents=True)
+            (cm7 / "User").mkdir()
+            (cm7 / "User" / "app_main.cpp").write_text(
+                '#include "xrobot_main.hpp"\n', encoding="utf-8"
+            )
+            (cm7 / "CMakeLists.txt").write_text("project(CM7)\n", encoding="utf-8")
+            # 1. 全新多核工程根目录尚未生成 Modules/，也应写 ../Modules。
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            cmake_file = cm7 / "cmake" / "LibXR.CMake"
+            self.assertIn(
+                'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                cmake_file.read_text(encoding="utf-8"),
+            )
+            # 2. 旧版误写入单核默认 ${CMAKE_CURRENT_SOURCE_DIR}/Modules 时，重跑 sync/integrate 自动自愈。
+            cmake_file.write_text(
+                cmake_file.read_text(encoding="utf-8").replace(
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            self.assertIn(
+                'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                cmake_file.read_text(encoding="utf-8"),
+            )
+            # 3. 用户自定义路径保持不被覆盖；核自带 Modules/ 时不指向 ../Modules。
+            cmake_file.write_text(
+                cmake_file.read_text(encoding="utf-8").replace(
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/CustomModules")',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            self.assertIn("CustomModules", cmake_file.read_text(encoding="utf-8"))
+            # 4. 核自带 Modules/ 时，即使有单核默认路径也不改写成 ../Modules。
+            (cm7 / "Modules").mkdir()
+            cmake_file.write_text(
+                cmake_file.read_text(encoding="utf-8").replace(
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/CustomModules")',
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            self.assertIn(
+                'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")',
+                cmake_file.read_text(encoding="utf-8"),
+            )
+
+    def test_follow_xrobot_choice_preserves_cache_if_and_multiple_sets(self):
+        multicore_line = 'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")'
+        # 1. 带 CACHE PATH 等额外参数的 set() 必须完整保留，不能被替换掉缓存语义。
+        cached = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules" CACHE PATH "mod dir")\n'
+        )
+        self.assertEqual(stm32_cmake._follow_xrobot_choice(cached, True, multicore_line), cached)
+        # 2. 嵌在 if() 条件块内的 set() 不得删除条件块或同块内的其他设置。
+        conditional = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            "if(USE_BOARD_MODULES)\n"
+            '  set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "  set(MY_BOARD_OPTION ON)\n"
+            "endif()\n"
+        )
+        res_cond = stm32_cmake._follow_xrobot_choice(conditional, True, multicore_line)
+        self.assertIn("if(USE_BOARD_MODULES)", res_cond)
+        self.assertIn("set(MY_BOARD_OPTION ON)", res_cond)
+        self.assertEqual(res_cond, conditional)
+        # 3. 多处出现 set(XROBOT_MODULES_DIR ...) 时不自动改写。
+        multi = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OtherModules")\n'
+        )
+        self.assertEqual(stm32_cmake._follow_xrobot_choice(multi, True, multicore_line), multi)
+        # 4. 唯一的顶层两参数默认 set() 仅替换路径参数。
+        unique_top = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules") # default\n'
+        )
+        with self.assertLogs(level="INFO"):
+            healed = stm32_cmake._follow_xrobot_choice(unique_top, True, multicore_line)
+        self.assertIn(multicore_line, healed)
+        self.assertIn("# default", healed)
 
 
 if __name__ == "__main__":

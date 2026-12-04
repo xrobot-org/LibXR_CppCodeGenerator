@@ -16,7 +16,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixtures import IOC, GeneratorTestCase, TestCase
+from fixtures import (
+    IOC,
+    MULTICORE_IOC,
+    MULTICORE_MXPROJECT,
+    GeneratorTestCase,
+    TestCase,
+)
 
 from libxr import config_cubemx_project as cubemx_cfg
 from libxr import generator_code_stm32 as generator
@@ -688,6 +694,398 @@ class SetupRun(LibXRRemote, GeneratorTestCase):
             .read_text(encoding="utf-8")
             .endswith(stm32_cmake.include_cmake_cmd)
         )
+
+
+class MulticoreSetup(GeneratorTestCase):
+    """多核工程的 setup：每个核各自解析硬件、生成代码和接入 CMake，XRobot 选择逐核判定。
+    The setup of a multicore project: every core parses its hardware, generates its
+    code and integrates CMake on its own, and the XRobot choice is made per core.
+    """
+
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+        (self.root / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+        ld_template = (
+            "SECTIONS\n{\n"
+            "  .fini_array :\n  {\n    *(.fini_array*)\n  } >FLASH\n"
+            "  .data : { *(.data) } >RAM AT> FLASH\n"
+            "}\n"
+        )
+        for core in ("CM7", "CM4"):
+            (self.root / core / "Core" / "Src").mkdir(parents=True)
+            (self.root / core / "Core" / "Inc").mkdir(parents=True)
+            (self.root / core / "CMakeLists.txt").write_text("", encoding="utf-8")
+            (self.root / core / f"{core}_FLASH.ld").write_text(ld_template, encoding="utf-8")
+        checkout = self.root / "Middlewares" / "Third_Party" / "LibXR"
+        (checkout / "cmake").mkdir(parents=True)
+        (checkout / "cmake" / "XRobot.cmake").write_text("", encoding="utf-8")
+
+    def run_setup(self):
+        """带 mock 的 add_libxr 运行 setup_project，其余步骤真实执行。
+        Run setup_project with add_libxr mocked and every other step real.
+        """
+        with mock.patch.object(cubemx_cfg, "add_libxr"):
+            cubemx_cfg.setup_project(str(self.root))
+
+    def test_every_core_gets_its_own_configuration_and_code(self):
+        from libxr.stm32_cubemx_sync import ioc_digest
+
+        with self.assertLogs(level="INFO") as logs:
+            self.run_setup()
+        cm7 = (self.root / "CM7" / ".config.yaml").read_text(encoding="utf-8")
+        cm4 = (self.root / "CM4" / ".config.yaml").read_text(encoding="utf-8")
+        self.assertIn("Source: SysTick", cm7)
+        self.assertIn("Source: TIM6", cm4)
+        self.assertIn("USART3:", cm7)
+        self.assertNotIn("USART3:", cm4)
+        # 根目录安装了生成后脚本并登记到根目录 .ioc，各核均记下更新后的 .ioc 摘要。
+        self.assertTrue((self.root / "cmake" / "libxr_after_cubemx.cmd").is_file())
+        self.assertIn(
+            "ProjectManager.UAScriptAfterPath=cmake/libxr_after_cubemx.cmd",
+            (self.root / "demo.ioc").read_text(encoding="utf-8"),
+        )
+        expected_digest = ioc_digest(str(self.root / "demo.ioc"))
+        for core in ("CM7", "CM4"):
+            app_main = (self.root / core / "User" / "app_main.cpp").read_text(encoding="utf-8")
+            self.assertIn(f" digest: {expected_digest}\n", app_main)
+            self.assertTrue((self.root / core / "cmake" / "LibXR.CMake").exists())
+            cmake_text = (self.root / core / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn("set(LIBXR_SOURCE_DIR", cmake_text)
+            self.assertIn("include(${CMAKE_CURRENT_LIST_DIR}/cmake/LibXR.CMake)", cmake_text)
+            # 每个核子目录的链接脚本也已写入 .got 段。
+            self.assertIn(".got :", (self.root / core / f"{core}_FLASH.ld").read_text())
+        self.assertIn("huart3", (self.root / "CM7" / "User" / "app_main.cpp").read_text())
+        self.assertNotIn("huart3", (self.root / "CM4" / "User" / "app_main.cpp").read_text())
+        # _report_next_steps 为两个核分别提示 Core/Src/main.c。
+        self.assertTrue(
+            any("[CortexM7]" in m and "CM7/Core/Src/main.c" in m for m in logs.output),
+            logs.output,
+        )
+        self.assertTrue(
+            any("[CortexM4]" in m and "CM4/Core/Src/main.c" in m for m in logs.output),
+            logs.output,
+        )
+
+    def test_the_xrobot_choice_is_made_per_core(self):
+        (self.root / "CM7" / "User").mkdir()
+        (self.root / "CM7" / "User" / "app_main.cpp").write_text(
+            self.generate(use_xrobot=True), encoding="utf-8"
+        )
+        self.run_setup()
+        self.assertIn(
+            "XR_REGISTER", (self.root / "CM7" / "User" / "app_main.cpp").read_text(encoding="utf-8")
+        )
+        self.assertNotIn(
+            "XR_REGISTER", (self.root / "CM4" / "User" / "app_main.cpp").read_text(encoding="utf-8")
+        )
+
+    def test_terminal_source_is_written_only_to_the_owning_core(self):
+        with mock.patch.object(cubemx_cfg, "add_libxr"):
+            cubemx_cfg.setup_project(str(self.root), terminal_source="usart3")
+        cm7_cfg = (self.root / "CM7" / "User" / "libxr_config.yaml").read_text(encoding="utf-8")
+        cm4_cfg = (self.root / "CM4" / "User" / "libxr_config.yaml").read_text(encoding="utf-8")
+        self.assertIn("terminal_source: usart3", cm7_cfg)
+        self.assertNotIn("terminal_source: usart3", cm4_cfg)
+
+    def test_config_has_terminal_validates_usb_role_cdc_naming_and_middleware(self):
+        import yaml
+
+        yaml_path = self.root / "usb_term.yaml"
+        user_dir = self.root / "UserTerm"
+        user_dir.mkdir()
+        # Host 角色不能提供 CDC 终端。
+        yaml_path.write_text(
+            yaml.safe_dump({"Peripherals": {"USB": {"USB_OTG_FS": {"Role": "Host"}}}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(cubemx_cfg._config_has_terminal(str(yaml_path), "usb_otg_fs_cdc"))
+        # Device 角色只接受有效的 _cdc 命名，拒绝裸外设名和越界序号。
+        yaml_path.write_text(
+            yaml.safe_dump({"Peripherals": {"USB": {"USB_OTG_FS": {"Role": "Device"}}}}),
+            encoding="utf-8",
+        )
+        self.assertTrue(cubemx_cfg._config_has_terminal(str(yaml_path), "usb_otg_fs_cdc"))
+        self.assertFalse(cubemx_cfg._config_has_terminal(str(yaml_path), "usb_otg_fs"))
+        self.assertFalse(cubemx_cfg._config_has_terminal(str(yaml_path), "usb_otg_fs_cdc1"))
+        self.assertFalse(cubemx_cfg._config_has_terminal(str(yaml_path), "usb_otg_fs_cdc99"))
+        # 多路 CDC 配置在 libxr_config.yaml 中存在时允许 _cdc2。
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_fs": {"cdc": [{}, {}]}}}),
+            encoding="utf-8",
+        )
+        self.assertTrue(
+            cubemx_cfg._config_has_terminal(
+                str(yaml_path), "usb_otg_fs_cdc2", user_path=str(user_dir)
+            )
+        )
+        self.assertFalse(
+            cubemx_cfg._config_has_terminal(
+                str(yaml_path), "usb_otg_fs_cdc3", user_path=str(user_dir)
+            )
+        )
+        # 超过硬件端点上限（H745 USB_OTG_FS 最多 4 路）或显式 cdc: [] 均不可生成，必须拒绝。
+        yaml_h7 = self.root / "usb_term_h7.yaml"
+        yaml_h7.write_text(
+            yaml.safe_dump(
+                {
+                    "Mcu": {"Family": "STM32H7", "Type": "STM32H745ZIT3"},
+                    "Peripherals": {"USB": {"USB_OTG_FS": {"Role": "Device"}}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_fs": {"cdc": [{}, {}, {}, {}, {}]}}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(
+            cubemx_cfg._config_has_terminal(
+                str(yaml_h7), "usb_otg_fs_cdc5", user_path=str(user_dir)
+            )
+        )
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_fs": {"cdc": []}}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(
+            cubemx_cfg._config_has_terminal(str(yaml_h7), "usb_otg_fs_cdc", user_path=str(user_dir))
+        )
+        # cdc: [None] 与超出 F103 FSDEV PMA 容量的配置也必须拒绝。
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_fs": {"cdc": [None]}}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(
+            cubemx_cfg._config_has_terminal(str(yaml_h7), "usb_otg_fs_cdc", user_path=str(user_dir))
+        )
+        yaml_f1 = self.root / "usb_term_f1.yaml"
+        yaml_f1.write_text(
+            yaml.safe_dump(
+                {
+                    "Mcu": {"Family": "STM32F1", "Type": "STM32F103C8T6"},
+                    "Peripherals": {"USB": {"USB": {"Role": "Device"}}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_fs": {"ep0_packet_size": 64, "cdc": [{}, {}, {}]}}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(
+            cubemx_cfg._config_has_terminal(str(yaml_f1), "usb_fs_cdc3", user_path=str(user_dir))
+        )
+        # 存在 CubeMX 设备中间件时不能提供 LibXR CDC 终端。
+        yaml_path.write_text(
+            yaml.safe_dump(
+                {
+                    "Peripherals": {
+                        "USB": {
+                            "USB_OTG_FS": {"Role": "Device"},
+                            "USB_DEVICE_M7": {},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertFalse(cubemx_cfg._config_has_terminal(str(yaml_path), "usb_otg_fs_cdc"))
+        # 关闭 OTG_FS_IRQn 时预检必须拒绝。
+        yaml_no_irq = self.root / "usb_no_irq.yaml"
+        yaml_no_irq.write_text(
+            yaml.safe_dump(
+                {
+                    "Mcu": {"Family": "STM32H7", "Type": "STM32H745ZIT3"},
+                    "Peripherals": {
+                        "USB": {
+                            "USB_OTG_FS": {
+                                "Role": "Device",
+                                "CodeGenRecorded": True,
+                                "Vectors": {"OTG_FS_IRQn": {"Enabled": False, "Handler": False}},
+                            }
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertFalse(cubemx_cfg._config_has_terminal(str(yaml_no_irq), "usb_otg_fs_cdc"))
+        # 同核另一个控制器（USB_OTG_HS）IRQ 关闭时预检整核拒绝。
+        yaml_mixed_irq = self.root / "usb_mixed_irq.yaml"
+        yaml_mixed_irq.write_text(
+            yaml.safe_dump(
+                {
+                    "Mcu": {"Family": "STM32H7", "Type": "STM32H745ZIT3"},
+                    "Peripherals": {
+                        "USB": {
+                            "USB_OTG_FS": {"Role": "Device"},
+                            "USB_OTG_HS": {
+                                "Role": "Device",
+                                "CodeGenRecorded": True,
+                                "Vectors": {"OTG_HS_IRQn": {"Enabled": False, "Handler": False}},
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertFalse(cubemx_cfg._config_has_terminal(str(yaml_mixed_irq), "usb_otg_fs_cdc"))
+        # 同核 FS 合法，但 Host 模式 HS 带着无效配置（enable: true, cdc: [None]）时整核预检必须拒绝。
+        yaml_host_bad = self.root / "usb_host_bad.yaml"
+        yaml_host_bad.write_text(
+            yaml.safe_dump(
+                {
+                    "Mcu": {"Family": "STM32H7", "Type": "STM32H745ZIT3"},
+                    "Peripherals": {
+                        "USB": {
+                            "USB_OTG_FS": {"Role": "Device"},
+                            "USB_OTG_HS": {"Role": "Host"},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_hs": {"enable": True, "cdc": [None]}}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(
+            cubemx_cfg._config_has_terminal(
+                str(yaml_host_bad), "usb_otg_fs_cdc", user_path=str(user_dir)
+            )
+        )
+        # 空 USB: 段合法放行，重复 USB 键、顶层 null/~/!!null 或语法错误拒绝（含 UART 与 USB: []）。
+        (user_dir / "libxr_config.yaml").write_text("USB:\n", encoding="utf-8")
+        self.assertTrue(
+            cubemx_cfg._config_has_terminal(str(yaml_h7), "usb_otg_fs_cdc", user_path=str(user_dir))
+        )
+        for bad_yaml in (
+            "USB:\n  usb_otg_fs:\n    enable: true\nUSB:\n  usb_otg_fs:\n    enable: false\n",
+            "USB: [\n",
+            "null\n",
+            "~\n",
+            "!!null\n",
+        ):
+            (user_dir / "libxr_config.yaml").write_text(bad_yaml, encoding="utf-8")
+            self.assertFalse(
+                cubemx_cfg._config_has_terminal(
+                    str(yaml_h7), "usb_otg_fs_cdc", user_path=str(user_dir)
+                )
+            )
+        yaml_uart = self.root / "uart_term.yaml"
+        yaml_uart.write_text(
+            yaml.safe_dump({"Peripherals": {"USART": {"USART3": {}}}}),
+            encoding="utf-8",
+        )
+        for bad_uart_yaml in ("USB: [\n", "USB: []\n"):
+            (user_dir / "libxr_config.yaml").write_text(bad_uart_yaml, encoding="utf-8")
+            self.assertFalse(
+                cubemx_cfg._config_has_terminal(str(yaml_uart), "usart3", user_path=str(user_dir))
+            )
+        # generatable_usb_cdc_names 不得污染或读取模块全局 libxr_settings["USB"] 与 libxr_config_origin。
+        saved_usb_dict = generator.libxr_settings["USB"]
+        sentinel_usb = {"usb_otg_fs": {"cdc": [{}, {}, {}]}}
+        saved_usb_dict.update(sentinel_usb)
+        saved_origin = generator.libxr_config_origin
+        generator.libxr_config_origin = "stale_other/libxr_config.yaml"
+        try:
+            self.assertEqual(
+                generator.generatable_usb_cdc_names(
+                    {
+                        "Mcu": {"Family": "STM32H7", "Type": "STM32H745ZIT3"},
+                        "Peripherals": {"USB": {"USB_OTG_FS": {"Role": "Device"}}},
+                    },
+                    user_settings={"USB": {"usb_otg_fs": {"cdc_queue_size": 4}}},
+                ),
+                {"usb_otg_fs_cdc"},
+            )
+            self.assertIs(generator.libxr_settings["USB"], saved_usb_dict)
+            self.assertEqual(generator.libxr_settings["USB"], sentinel_usb)
+            self.assertEqual(generator.libxr_config_origin, "stale_other/libxr_config.yaml")
+        finally:
+            saved_usb_dict.clear()
+            generator.libxr_config_origin = saved_origin
+        # _config_has_terminal 预检静默 USB 日志，避免 setup -t <usb_cdc> 与 generate 重复打印。
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_fs": {"cdc_queue_size": 4}}}),
+            encoding="utf-8",
+        )
+        with self.assertNoLogs(level="INFO"):
+            self.assertTrue(
+                cubemx_cfg._config_has_terminal(
+                    str(yaml_h7), "usb_otg_fs_cdc", user_path=str(user_dir)
+                )
+            )
+
+    def test_explicit_context_terminal_still_validates_device_before_writing(self):
+        import textwrap
+
+        import yaml
+
+        (self.root / "demo.ioc").write_text(
+            textwrap.dedent("""\
+                Mcu.Context0=CortexM7
+                Mcu.Context1=CortexM4
+                Mcu.ContextNb=2
+                Mcu.Family=STM32H7
+                Mcu.Name=STM32H745
+                Mcu.CPN=STM32H745ZIT3
+                Mcu.IP0=CORTEX_M7
+                Mcu.IP1=CORTEX_M4
+                Mcu.IP2=NVIC1
+                Mcu.IP3=NVIC2
+                Mcu.IP4=USB_OTG_FS
+                CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_OTG_FS\\:I
+                CortexM4.IPs=RCC\\:I,NVIC2\\:I
+                USB_OTG_FS.VirtualMode=Device_Only
+                """),
+            encoding="utf-8",
+        )
+        (self.root / "CM7" / "User").mkdir(parents=True, exist_ok=True)
+        (self.root / "CM7" / "User" / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_fs": {"cdc": [None]}}}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(cubemx_cfg, "add_libxr"),
+            self.assertLogs(level="WARNING") as logs,
+            self.assertRaises(SystemExit),
+        ):
+            cubemx_cfg.setup_project(str(self.root), terminal_source="CortexM7:usb_otg_fs_cdc")
+        cm7_cfg = (self.root / "CM7" / "User" / "libxr_config.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("terminal_source", cm7_cfg)
+        self.assertTrue(any("usb_otg_fs_cdc" in msg for msg in logs.output))
+        # 未知上下文 CortexM33:usb_otg_fs_cdc 与后续核不存在设备 CortexM4:nonexistent 在首核 generate 退出 1 前均须先警告。
+        for bad_term in ("CortexM33:usb_otg_fs_cdc", "CortexM4:nonexistent"):
+            with (
+                self.subTest(bad_term=bad_term),
+                mock.patch.object(cubemx_cfg, "add_libxr"),
+                self.assertLogs(level="WARNING") as err_logs,
+                self.assertRaises(SystemExit),
+            ):
+                cubemx_cfg.setup_project(str(self.root), terminal_source=bad_term)
+            self.assertTrue(any(bad_term in msg for msg in err_logs.output))
+
+    def test_whitespace_around_terminal_name_is_stripped_before_writing_multicore(self):
+        (self.root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+        for raw_term in ("CortexM7: usart3", " usart3 "):
+            for core in ("CM7", "CM4"):
+                for name in ("libxr_config.yaml", "app_main.cpp"):
+                    path = self.root / core / "User" / name
+                    if path.exists():
+                        path.unlink()
+            with self.subTest(raw_term=raw_term), mock.patch.object(cubemx_cfg, "add_libxr"):
+                cubemx_cfg.setup_project(str(self.root), terminal_source=raw_term)
+            cm7_cfg = (self.root / "CM7" / "User" / "libxr_config.yaml").read_text(encoding="utf-8")
+            cm7_cpp = (self.root / "CM7" / "User" / "app_main.cpp").read_text(encoding="utf-8")
+            self.assertIn("terminal_source: usart3", cm7_cfg)
+            self.assertIn("Terminal<", cm7_cpp)
 
 
 if __name__ == "__main__":

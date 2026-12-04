@@ -1649,7 +1649,7 @@ class PeripheralObjects(GeneratorTestCase):
         self.assertTrue(generator.libxr_settings["USB"]["usb_otg_hs"]["enable"])
         self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code_usbx_host)
 
-        for mw in ("USB_DEVICE", "USBX"):
+        for mw in ("USB_DEVICE", "USB_DEVICE_M7", "USB_DEVICE_M4", "USBX"):
             with self.subTest(mw=mw):
                 self.setUp()
                 generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {"enable": True}
@@ -1664,6 +1664,29 @@ class PeripheralObjects(GeneratorTestCase):
                 with self.assertRaises(LibXRConfigError) as err:
                     self.generate(project, use_xrobot=False)
                 self.assertIn(mw, str(err.exception))
+
+        # 多核 USB_HOST_M4 / USBPD_M4 与硬件设备共存时不报未知实例、也不误禁用设备。
+        self.setUp()
+        multicore_mw = {
+            "USB_OTG_FS": {"Role": "Device"},
+            "USB_HOST_M4": {},
+            "USBPD_M4": {},
+        }
+        code_mc = self.generate(self.project(peripherals={"USB": multicore_mw}), use_xrobot=False)
+        self.assertTrue(generator.libxr_settings["USB"]["usb_otg_fs"]["enable"])
+        self.assertIn("static STM32USBDeviceOtgFS usb_otg_fs(", code_mc)
+
+        # 多核 USB_DEVICE_M7 抑制同核 USB_OTG_FS 默认启用。
+        self.setUp()
+        multicore_dev_mw = {
+            "USB_OTG_FS": {"Role": "Device"},
+            "USB_DEVICE_M7": {},
+        }
+        code_dev_mc = self.generate(
+            self.project(peripherals={"USB": multicore_dev_mw}), use_xrobot=False
+        )
+        self.assertFalse(generator.libxr_settings["USB"]["usb_otg_fs"]["enable"])
+        self.assertNotIn("STM32USBDeviceOtgFS", code_dev_mc)
 
     def test_a_terminal_on_a_port_that_is_not_generated_is_not_initialized(self):
         # 终端串口是未生成的 USB 实例的 CDC 串口时，警告写出要修改的键。
