@@ -20,6 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 
 from xr_syntax.i18n import tr
 
@@ -601,6 +602,26 @@ def _warn_unmatched_terminal(terminal_source: str) -> None:
     )
 
 
+class _SuppressCurrentThreadLogs(logging.Filter):
+    """仅屏蔽当前线程在预检阶段发出的日志，避免多核 USB 终端探测重复刷屏。
+    Suppress log records emitted by the current thread during preflight checks so
+    multicore USB terminal probing does not duplicate generator logs.
+    """
+
+    def __init__(self) -> None:
+        """记录创建过滤器的当前线程标识。
+        Record the identifier of the thread that created this filter.
+        """
+        super().__init__()
+        self._thread_id = threading.get_ident()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """拦截目标线程在预检期间生成的日志记录，放行其他线程日志。
+        Drop log records emitted by the target thread during preflight while keeping other threads' logs.
+        """
+        return record.thread != self._thread_id
+
+
 def _config_has_terminal(
     yaml_path: str, terminal_source: str, user_path: str | None = None
 ) -> bool:
@@ -638,14 +659,15 @@ def _config_has_terminal(
     usarts = peripherals.get("USART") or {}
     if any(str(name).lower() == term_lower for name in usarts):
         return True
-    previous_disable = logging.root.manager.disable
-    logging.disable(logging.CRITICAL)
+    root_logger = logging.getLogger()
+    log_filter = _SuppressCurrentThreadLogs()
+    root_logger.addFilter(log_filter)
     try:
         return term_lower in generatable_usb_cdc_names(
             data, user_settings=user_settings, origin=cfg_origin
         )
     finally:
-        logging.disable(previous_disable)
+        root_logger.removeFilter(log_filter)
 
 
 def _friendly_path_name(path: str) -> str:
