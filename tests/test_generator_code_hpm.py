@@ -562,6 +562,7 @@ class GenerationChecks(TestCase):
         )
         for name, problem in (
             ("timebase", "a name of the HPM SDK or of the generated code"),
+            ("PWM", "a name of the HPM SDK or of the generated code"),
             ("i2c3", "already the name of a I2C object"),
             ("__led", "a reserved C++ identifier"),
             ("1led", "not a valid C++ identifier"),
@@ -572,15 +573,15 @@ class GenerationChecks(TestCase):
                 self.assertGenerationFails(f"GPIO:\n  pa10: '{name}'\n", problem)
 
     def test_sdk_macros_and_generated_names_are_refused_and_plain_names_pass(self):
-        # 审查 C1：类函数宏和生成代码用到的名字（NORMAL 是 PWM 的极性）不能用；gpio_led 可以。
-        # Review C1: function-like macros and names the generated code uses (NORMAL is the
-        # polarity of the PWM) are refused; gpio_led is fine.
+        # 审查 C1：类函数宏和生成代码用到的名字（ACTIVE_HIGH 是 PWM 的极性）不能用；gpio_led 可以。
+        # Review C1: function-like macros and names the generated code uses (ACTIVE_HIGH is
+        # the polarity of the PWM) are refused; gpio_led is fine.
         self.assertGenerationFails("GPIO:\n  pa10: MAX\n", "GPIO.pa10 'MAX'")
         generator.initialize_registry(False)
         generator.reset_settings()
         self.assertGenerationFails(
-            "GPIO:\n  pa10: NORMAL\n",
-            "the generated code uses the names for something else: NORMAL",
+            "GPIO:\n  pa10: ACTIVE_HIGH\n",
+            "the generated code uses the names for something else: ACTIVE_HIGH",
         )
         generator.initialize_registry(False)
         generator.reset_settings()
