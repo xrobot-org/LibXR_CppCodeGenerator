@@ -1015,6 +1015,17 @@ class MulticoreSetup(GeneratorTestCase):
         finally:
             saved_usb_dict.clear()
             generator.libxr_config_origin = saved_origin
+        # _config_has_terminal 预检静默 USB 日志，避免 setup -t <usb_cdc> 与 generate 重复打印。
+        (user_dir / "libxr_config.yaml").write_text(
+            yaml.safe_dump({"USB": {"usb_otg_fs": {"cdc_queue_size": 4}}}),
+            encoding="utf-8",
+        )
+        with self.assertNoLogs(level="INFO"):
+            self.assertTrue(
+                cubemx_cfg._config_has_terminal(
+                    str(yaml_h7), "usb_otg_fs_cdc", user_path=str(user_dir)
+                )
+            )
 
     def test_explicit_context_terminal_still_validates_device_before_writing(self):
         import textwrap

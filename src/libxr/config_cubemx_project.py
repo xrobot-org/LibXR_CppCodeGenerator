@@ -638,9 +638,14 @@ def _config_has_terminal(
     usarts = peripherals.get("USART") or {}
     if any(str(name).lower() == term_lower for name in usarts):
         return True
-    return term_lower in generatable_usb_cdc_names(
-        data, user_settings=user_settings, origin=cfg_origin
-    )
+    previous_disable = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        return term_lower in generatable_usb_cdc_names(
+            data, user_settings=user_settings, origin=cfg_origin
+        )
+    finally:
+        logging.disable(previous_disable)
 
 
 def _friendly_path_name(path: str) -> str:

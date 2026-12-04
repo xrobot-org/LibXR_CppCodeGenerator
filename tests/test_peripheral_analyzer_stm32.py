@@ -525,7 +525,11 @@ class MulticoreContextOwnership(TestCase):
             ],
         )
 
-    def test_multicore_usb_middleware_from_context_ips_and_drop_when_disabled(self):
+    def test_multicore_usb_middleware_requires_mcu_ip_and_ignores_static_context_ips(self):
+        from libxr.generator_code_stm32 import generatable_usb_cdc_names
+
+        # 真实双核 .ioc 始终在 <Core>.IPs 静态列出 USB_DEVICE_M* / USB_HOST_M*；只有出现在 Mcu.IP*
+        # 中的中间件才算启用，未在 Mcu.IP* 启用的不得进入 Peripherals.USB，也不得阻断同核硬件 USB。
         ioc_text = textwrap.dedent("""\
             Mcu.Context0=CortexM7
             Mcu.Context1=CortexM4
@@ -534,19 +538,49 @@ class MulticoreContextOwnership(TestCase):
             Mcu.Name=STM32H745
             Mcu.CPN=STM32H745ZIT3
             Mcu.IP0=USB_OTG_FS
-            CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_OTG_FS\\:I,USBPD_M7\\:I,USB_DEVICE_M7\\:I,USB_HOST_M7\\:I
-            CortexM4.IPs=RCC\\:I,NVIC2\\:I
+            Mcu.IP1=USB_DEVICE_M7
+            Mcu.IP2=USB_OTG_HS
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_OTG_FS\\:I,USB_DEVICE_M7\\:I,USB_HOST_M7\\:I,USBPD_M7\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,USB_OTG_HS\\:I,USB_DEVICE_M4\\:I,USB_HOST_M4\\:I
             USB_OTG_FS.VirtualMode=Device_Only
             USB_DEVICE_M7.VirtualMode=CDC_FS
+            USB_OTG_HS.VirtualMode=Device_Only
+            NVIC2.OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true
             """)
         ioc_path = self.project / "usb_mw_ips.ioc"
         ioc_path.write_text(ioc_text, encoding="utf-8")
         cm7 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM7")
-        self.assertEqual(
-            list(cm7["Peripherals"]["USB"].keys()),
-            ["USB_OTG_FS", "USBPD_M7", "USB_DEVICE_M7", "USB_HOST_M7"],
+        self.assertEqual(list(cm7["Peripherals"]["USB"].keys()), ["USB_OTG_FS", "USB_DEVICE_M7"])
+        # CM4 仅启用了硬件 USB_OTG_HS，静态列出但未启用的 USB_DEVICE_M4 / USB_HOST_M4 不得出现或冲突。
+        cm4 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM4")
+        self.assertEqual(list(cm4["Peripherals"]["USB"].keys()), ["USB_OTG_HS"])
+        self.assertEqual(generatable_usb_cdc_names(cm4), {"usb_otg_hs_cdc"})
+
+        # 空白双核 .ioc 在两核 .IPs 都带有未启用 USB_DEVICE_M* / USB_HOST_M* 时不得产生幽灵 USB 段。
+        blank_ioc = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=CORTEX_M7
+            Mcu.IP1=CORTEX_M4
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_DEVICE_M7\\:I,USB_HOST_M7\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,USB_DEVICE_M4\\:I,USB_HOST_M4\\:I
+            """)
+        blank_path = self.project / "usb_mw_blank.ioc"
+        blank_path.write_text(blank_ioc, encoding="utf-8")
+        self.assertNotIn(
+            "USB",
+            peripheral_analyzer_stm32.parse_ioc_file(str(blank_path), "CortexM7")["Peripherals"],
         )
-        # Generate Code 取消时中间件也应被裁剪并警告。
+        self.assertNotIn(
+            "USB",
+            peripheral_analyzer_stm32.parse_ioc_file(str(blank_path), "CortexM4")["Peripherals"],
+        )
+
+        # Generate Code 取消时已启用的中间件也应被裁剪并警告。
         disabled_ioc = (
             ioc_text
             + "ProjectManager.functionlistsort=false-1-MX_USB_DEVICE_Init-USB_DEVICE_M7-false-HAL-false-CortexM7\n"
