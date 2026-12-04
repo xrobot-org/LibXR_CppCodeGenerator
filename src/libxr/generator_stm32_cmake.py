@@ -507,102 +507,6 @@ def _add_missing(settings: str, name: str, line: str, after: str | None = None) 
     return document.insert_after(target, line).render()
 
 
-_CMAKE_BRACKET_ARG_RE = re.compile(r"^\[(=*)\[(.*)\]\1\]$", re.DOTALL)
-_CMAKE_QUOTED_ESCAPE_RE = re.compile(r"\\(\r?\n|.)")
-
-
-def _decode_cmake_quoted_escape(match: re.Match[str]) -> str:
-    """解码 CMake 双引号参数中的单次转义或反斜杠续行（偶数个反斜杠保留字面反斜杠）。
-    Decode one CMake quoted-argument escape or line continuation in a single pass.
-    """
-    escaped = match.group(1)
-    if escaped in ("\n", "\r\n"):
-        return ""
-    return {"t": "\t", "r": "\r", "n": "\n"}.get(escaped, escaped)
-
-
-def _expand_unquoted_cmake_arg(text: str) -> list[str]:
-    """按 CMake 未加引号参数规则展开列表：解码反斜杠转义，按未转义 `;` 拆项并丢弃空元素。
-    Expand an unquoted CMake argument: decode backslash escapes, split on unescaped `;`, and
-    drop empty elements per CMake list rules (keeping `\\;` as a literal `;`).
-    """
-    items: list[str] = []
-    current: list[str] = []
-    index = 0
-    length = len(text)
-    while index < length:
-        ch = text[index]
-        if ch == ";":
-            if current:
-                items.append("".join(current))
-                current.clear()
-            index += 1
-            continue
-        if ch == "\\" and index + 1 < length:
-            nxt = text[index + 1]
-            current.append({"t": "\t", "r": "\r", "n": "\n"}.get(nxt, nxt))
-            index += 2
-            continue
-        current.append(ch)
-        index += 1
-    if current:
-        items.append("".join(current))
-    return items
-
-
-def _has_cmake_var_ref(raw: str) -> bool:
-    """判断双引号或未加引号参数文本中是否含未转义的 CMake 变量展开（`${...}` / `$ENV{...}` /
-    `$CACHE{...}`）。
-    Return True when quoted or unquoted argument text holds an unescaped CMake variable reference.
-    """
-    index = 0
-    length = len(raw)
-    while index < length:
-        ch = raw[index]
-        if ch == "\\" and index + 1 < length:
-            if raw[index + 1] == "\r" and index + 2 < length and raw[index + 2] == "\n":
-                index += 3
-            else:
-                index += 2
-            continue
-        if ch == "$" and re.match(r"^(?:ENV|CACHE)?\{", raw[index + 1 :]):
-            return True
-        index += 1
-    return False
-
-
-def _cmake_set_target_info(view: CMakeCommandView) -> tuple[str | None, bool]:
-    """按 CMake 参数语义解析 `set(...)` 目标变量名与是否含动态变量展开：
-    跳过未加引号分号列表展开出的空元素并保留引号空串 `""`；遇到未加括号的未转义变量引用时返回
-    `(None, True)`。
-    Return `(target_name, is_dynamic)` for a `set(...)` command per CMake rules.
-    """
-    for argument in view.arguments:
-        text = argument.text
-        if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
-            joined = _CMAKE_QUOTED_ESCAPE_RE.sub(
-                lambda match: "" if match.group(1) in ("\n", "\r\n") else match.group(0),
-                text[1:-1],
-            )
-            if _has_cmake_var_ref(joined):
-                return None, True
-            return _CMAKE_QUOTED_ESCAPE_RE.sub(_decode_cmake_quoted_escape, joined), False
-        bracket_match = _CMAKE_BRACKET_ARG_RE.fullmatch(text)
-        if bracket_match:
-            body = bracket_match.group(2)
-            if body.startswith("\r\n"):
-                return body[2:], False
-            if body.startswith("\n"):
-                return body[1:], False
-            return body, False
-        if _has_cmake_var_ref(text):
-            return None, True
-        expanded = _expand_unquoted_cmake_arg(text)
-        if expanded:
-            return expanded[0], False
-    return None, False
-
-
 def _follow_xrobot_choice(settings: str, use_xrobot: bool, line: str = "") -> str:
     """让设置块中的 XROBOT_MODULES_DIR 与入口源文件的选择一致，返回新内容。
     Make XROBOT_MODULES_DIR in the settings block agree with the choice of the entry source and
@@ -616,11 +520,11 @@ def _follow_xrobot_choice(settings: str, use_xrobot: bool, line: str = "") -> st
     line = line or XROBOT_MODULES_DIR_LINE
     document = CMakeDocument.parse(settings)
     if use_xrobot:
-        target_infos = [
-            (view, *_cmake_set_target_info(view)) for view in document.command_views("set")
+        matches = [
+            view
+            for view in document.command_views("set")
+            if view.arguments and view.arguments[0].text == "XROBOT_MODULES_DIR"
         ]
-        matches = [view for view, name, _ in target_infos if name == "XROBOT_MODULES_DIR"]
-        has_dynamic_set = any(is_dynamic for _, _, is_dynamic in target_infos)
         if not matches:
             logging.info(
                 tr(
@@ -634,10 +538,8 @@ def _follow_xrobot_choice(settings: str, use_xrobot: bool, line: str = "") -> st
         target = matches[0]
         if (
             line != XROBOT_MODULES_DIR_LINE
-            and not has_dynamic_set
             and len(matches) == 1
             and target.node.path in top_level_paths
-            and target.arguments[0].text == "XROBOT_MODULES_DIR"
             and len(target.arguments) == 2
             and target.arguments[1].text in (default_arg, "${CMAKE_CURRENT_SOURCE_DIR}/Modules")
         ):

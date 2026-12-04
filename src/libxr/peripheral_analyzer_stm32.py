@@ -1202,7 +1202,6 @@ class USBParser(PeripheralParser):
     # STM32G0B1), and the latter records hpcd_USB_DRD_FS as well.
     _DRD_FAMILIES = {"STM32C0", "STM32G0", "STM32H5", "STM32U0", "STM32U3", "STM32U5"}
     _OTG_INSTANCES = frozenset({"USB_OTG_FS", "USB_OTG_HS", "USB1_OTG_HS", "USB2_OTG_HS"})
-    _MIDDLEWARE_IPS = frozenset({"USB_DEVICE", "USB_HOST", "USBX", "USBPD"})
 
     def parse(self, p_type: str) -> None:
         """找出 USB 相关实例，并收集每个实例的全部属性。
@@ -1425,7 +1424,7 @@ class USBParser(PeripheralParser):
         )
         if not hw_names:
             return {}
-        excluded_pins = set(usb_names) | self._MIDDLEWARE_IPS
+        excluded_pins = set(usb_names)
         pin_modes: dict[str, list[str]] = defaultdict(list)
         for key, value in self.raw_map.items():
             pin, _, prop = key.rpartition(".")

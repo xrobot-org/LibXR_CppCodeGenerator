@@ -567,7 +567,7 @@ def libxr_config_text() -> str:
     return libxr_config_file.dump(document)
 
 
-def _deep_merge(base: dict, update: dict, path: str = "", origin: str | None = None) -> dict:
+def _deep_merge(base: dict, update: dict, path: str = "") -> dict:
     """把 update 递归合并进 base 并返回 base；base 中的设置段逐键合并，其他值直接覆盖，设置段
     对应的 null 视为空映射。单个值的类型在生成时用到它的地方检查。
     Merge update into base recursively and return base; settings sections of base are merged
@@ -588,11 +588,11 @@ def _deep_merge(base: dict, update: dict, path: str = "", origin: str | None = N
         if not isinstance(section, dict):
             base[key] = value
         elif isinstance(value, dict):
-            _deep_merge(section, value, full_key, origin=origin)
+            _deep_merge(section, value, full_key)
         # 空的段（例如只写了 "I2C:"）等同于空映射。
         # An empty section such as a bare "I2C:" counts as an empty mapping.
         elif value is not None:
-            raise _invalid_setting(full_key, value, "a mapping", "映射", origin=origin)
+            raise _invalid_setting(full_key, value, "a mapping", "映射")
     return base
 
 
@@ -1148,24 +1148,20 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
         )
 
 
-def _invalid_setting(
-    key: str, value, english: str, chinese: str, origin: str | None = None
-) -> LibXRConfigError:
-    """设置 key 的值 value 无效时的错误；信息写出 origin（默认 libxr_config_origin）、key、
-    value 和应有的值。
-    The error for the invalid value of the setting key; the message names origin (or
-    libxr_config_origin), key, value and what the value must be.
+def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfigError:
+    """设置 key 的值 value 无效时的错误；信息写出 libxr_config_origin、key、value 和应有的值。
+    The error for the invalid value of the setting key; the message names
+    libxr_config_origin, key, value and what the value must be.
     """
-    cfg_origin = libxr_config_origin if origin is None else origin
     return LibXRConfigError(
         tr(
-            f"{cfg_origin}: {key} {value!r} is not {english}",
-            f"{cfg_origin}：{key} {value!r} 不是{chinese}",
+            f"{libxr_config_origin}: {key} {value!r} is not {english}",
+            f"{libxr_config_origin}：{key} {value!r} 不是{chinese}",
         )
     )
 
 
-def _settings(*keys: str, settings_store: dict | None = None, origin: str | None = None) -> dict:
+def _settings(*keys: str, settings_store: dict | None = None) -> dict:
     """libxr_settings 中按 keys 逐层找到的设置段；缺少的段和空值（YAML 中只写了键）改为空映射。
     The settings section reached through keys in libxr_settings, level by level; a missing
     section or an empty value (only the key written in YAML) becomes an empty mapping.
@@ -1180,14 +1176,12 @@ def _settings(*keys: str, settings_store: dict | None = None, origin: str | None
         if value is None:
             value = section[key] = {}
         elif not isinstance(value, dict):
-            raise _invalid_setting(
-                ".".join(keys[: depth + 1]), value, "a mapping", "映射", origin=origin
-            )
+            raise _invalid_setting(".".join(keys[: depth + 1]), value, "a mapping", "映射")
         section = value
     return section
 
 
-def _flag(key: str, value, origin: str | None = None) -> bool:
+def _flag(key: str, value) -> bool:
     """设置 key 的开关值：YAML 的 true/false、yes/no 或 on/off。
     The on/off value of the setting key: YAML true/false, yes/no or on/off.
 
@@ -1197,10 +1191,10 @@ def _flag(key: str, value, origin: str | None = None) -> bool:
     """
     if isinstance(value, bool):
         return value
-    raise _invalid_setting(key, value, "true or false", "布尔值（true 或 false）", origin=origin)
+    raise _invalid_setting(key, value, "true or false", "布尔值（true 或 false）")
 
 
-def _text(key: str, value, origin: str | None = None) -> str:
+def _text(key: str, value) -> str:
     """设置 key 的文本值；空值（YAML 中只写了键）为空字符串。
     The text value of the setting key; an empty value (only the key written in YAML) is an
     empty string.
@@ -1215,12 +1209,10 @@ def _text(key: str, value, origin: str | None = None) -> str:
         return ""
     if isinstance(value, str):
         return value
-    raise _invalid_setting(key, value, "a string", "字符串", origin=origin)
+    raise _invalid_setting(key, value, "a string", "字符串")
 
 
-def _integer(
-    key: str, value, minimum: int = 1, maximum: int | None = None, origin: str | None = None
-) -> int:
+def _integer(key: str, value, minimum: int = 1, maximum: int | None = None) -> int:
     """设置 key 的整数值；字符串按 Python 整数字面量解析（如 0x1D50）。
     The integer value of the setting key; a string is read as a Python integer literal, such
     as 0x1D50.
@@ -1253,7 +1245,7 @@ def _integer(
         english, chinese = "a positive integer", "正整数"
     else:
         english, chinese = "a non-negative integer", "非负整数"
-    raise _invalid_setting(key, value, english, chinese, origin=origin)
+    raise _invalid_setting(key, value, english, chinese)
 
 
 def _number(key: str, value) -> float | int:
@@ -1276,35 +1268,20 @@ def _number(key: str, value) -> float | int:
     raise _invalid_setting(key, value, "a number", "数字")
 
 
-# CubeMX 的这些设备中间件自己使用 USB 外设的句柄，与 LibXR 的 USB 设备不能同时使用；
-# USB_HOST 不再阻断另一路 USB 设备控制器的默认启用。
-# These CubeMX device middlewares use the handle of the USB peripheral themselves and cannot be
-# used together with the LibXR USB device; USB_HOST does not block another controller's device.
-_USB_DEVICE_MIDDLEWARE = ("USB_DEVICE", "USBX")
-_USB_MIDDLEWARE = (*_USB_DEVICE_MIDDLEWARE, "USB_HOST")
-# USB 段中不是 USB 外设实例的名字：CubeMX 的中间件和 USB PD（USBPD），不生成 USB 设备也不警告。
-# The names in the USB section that are not USB peripheral instances: the CubeMX middleware and
-# USB PD (USBPD); they get no USB device and no warning.
-_NOT_USB_DEVICES = (*_USB_MIDDLEWARE, "USBPD")
-
-
-def _default_usb_enables(
-    peripherals: dict, settings_store: dict | None = None, origin: str | None = None
-) -> None:
+def _default_usb_enables(peripherals: dict, settings_store: dict | None = None) -> None:
     """为 libxr_config 中还没有 enable 的 USB 实例写入默认值，并检查中间件冲突。
     Write the default enable of the USB instances that have none in libxr_config and check
     middleware conflicts.
 
     CubeMX 中不是主机模式的 USB 实例默认启用；工程启用了 CubeMX 的 USB 设备中间件时都不启用，
     并记录一条说明；若用户在启用设备中间件的同时显式设 enable: true 则报错。既不是 _USB_INSTANCES
-    中的实例、也不是中间件（_NOT_USB_DEVICES）的名字记录一条警告，这样的实例不生成对象。
+    中的实例、也不是中间件（is_usb_middleware_ip()）的名字记录一条警告，这样的实例不生成对象。
     A USB instance that is not in host mode in CubeMX is enabled by default; when the project
     enables a CubeMX USB device middleware, none is, and a notice says why (or setting
     enable: true explicitly raises LibXRConfigError). A name that is neither an instance of
-    _USB_INSTANCES nor a middleware (_NOT_USB_DEVICES) is warned about; no object is generated
-    for it.
+    _USB_INSTANCES nor a middleware (is_usb_middleware_ip()) is warned about; no object is
+    generated for it.
     """
-    cfg_origin = libxr_config_origin if origin is None else origin
     usb = peripherals.get("USB", {})
     device_middleware = sorted(
         name
@@ -1325,20 +1302,20 @@ def _default_usb_enables(
                     )
                 )
             continue
-        settings = _settings("USB", name.lower(), settings_store=settings_store, origin=origin)
+        settings = _settings("USB", name.lower(), settings_store=settings_store)
         if "enable" in settings:
             if (
-                _flag(f"USB.{name.lower()}.enable", settings["enable"], origin=origin)
+                _flag(f"USB.{name.lower()}.enable", settings["enable"])
                 and device_middleware
                 and config.get("Role") != "Host"
             ):
                 raise LibXRConfigError(
                     tr(
-                        f"{cfg_origin}: USB.{name.lower()}.enable is true, but CubeMX "
+                        f"{libxr_config_origin}: USB.{name.lower()}.enable is true, but CubeMX "
                         f"USB middleware {', '.join(device_middleware)} is enabled and conflicts "
                         "with LibXR's --wrap=HAL_PCD_Init USB device runtime; disable the CubeMX "
                         f"USB middleware or set USB.{name.lower()}.enable: false",
-                        f"{cfg_origin}：USB.{name.lower()}.enable 为 true，但工程同时"
+                        f"{libxr_config_origin}：USB.{name.lower()}.enable 为 true，但工程同时"
                         f"启用了 CubeMX 的 USB 中间件 {'、'.join(device_middleware)}，与 LibXR "
                         "通过 --wrap=HAL_PCD_Init 接管 USB 设备冲突；请在 CubeMX 关闭该 USB "
                         f"中间件，或将 USB.{name.lower()}.enable 设为 false",
@@ -1357,25 +1334,19 @@ def _default_usb_enables(
             )
 
 
-def validate_user_settings(user_settings: dict, origin: str = "libxr_config.yaml") -> None:
+def validate_user_settings(user_settings: dict) -> None:
     """用默认配置骨架校验用户 YAML 顶层各设置段的类型（如禁止 `USB: []`）。
     Validate user configuration section types against DEFAULT_SETTINGS (rejecting invalid
     sections such as `USB: []`).
     """
-    _deep_merge(copy.deepcopy(DEFAULT_SETTINGS), copy.deepcopy(user_settings), origin=origin)
+    _deep_merge(copy.deepcopy(DEFAULT_SETTINGS), copy.deepcopy(user_settings))
 
 
-def generatable_usb_cdc_names(
-    data: dict,
-    user_usb_cfg: dict | None = None,
-    *,
-    user_settings: dict | None = None,
-    origin: str = "libxr_config.yaml",
-) -> set[str]:
+def generatable_usb_cdc_names(data: dict, *, user_settings: dict | None = None) -> set[str]:
     """用生成器的完整 USB 校验规则计算当前配置实际可生成的 CDC 串口名（如 usb_otg_fs_cdc）。
     Return the CDC serial names (for example usb_otg_fs_cdc) that can actually be generated
-    for data and user_usb_cfg/user_settings using the generator's full validation pipeline,
-    without mutating module state.
+    for data and user_settings using the generator's full validation pipeline, without mutating
+    module state.
     """
     peripherals = copy.deepcopy(data.get("Peripherals") or {})
     mcu_cfg = data.get("Mcu") or {}
@@ -1387,34 +1358,28 @@ def generatable_usb_cdc_names(
     names: set[str] = set()
     try:
         if user_settings is not None:
-            _deep_merge(local_settings, copy.deepcopy(user_settings), origin=origin)
-        elif user_usb_cfg is not None:
-            _deep_merge(local_settings, {"USB": copy.deepcopy(user_usb_cfg)}, origin=origin)
-        _default_usb_enables(peripherals, settings_store=local_settings, origin=origin)
+            _deep_merge(local_settings, copy.deepcopy(user_settings))
+        _default_usb_enables(peripherals, settings_store=local_settings)
         for instance, config in (peripherals.get("USB") or {}).items():
-            usb = _usb_settings(instance, settings_store=local_settings, origin=origin)
+            usb = _usb_settings(instance, settings_store=local_settings)
             if usb is None:
                 continue
             name, inst_cfg = usb
-            if not _flag(
-                f"USB.{name.lower()}.enable", inst_cfg.get("enable", False), origin=origin
-            ):
+            if not _flag(f"USB.{name.lower()}.enable", inst_cfg.get("enable", False)):
                 continue
             if _pcd_handle(instance, config or {}) is None:
                 continue
-            cdcs = _cdc_items(inst_cfg, origin=origin)
-            ep0_sz = _integer("ep0_packet_size", inst_cfg["ep0_packet_size"], origin=origin)
+            cdcs = _cdc_items(inst_cfg)
+            ep0_sz = _integer("ep0_packet_size", inst_cfg["ep0_packet_size"])
             if _is_otg_instance(name):
                 _check_otg_vectors(name, config or {}, family, instance)
                 hardware = _otg_hardware(name, config or {})
-                ep0_sz = _settle_otg_ep0(name, inst_cfg, hardware, origin=origin)
-                _settle_otg_fifos(
-                    name, inst_cfg, len(cdcs), hardware, ep0_sz, family, mcu, origin=origin
-                )
+                ep0_sz = _settle_otg_ep0(name, inst_cfg, hardware)
+                _settle_otg_fifos(name, inst_cfg, len(cdcs), hardware, ep0_sz, family, mcu)
             else:
                 _check_fsdev_vectors(name, config or {}, family, mcu, instance)
-                tx_buf_sz = _integer("tx_buffer_size", inst_cfg["tx_buffer_size"], 0, origin=origin)
-                rx_buf_sz = _integer("rx_buffer_size", inst_cfg["rx_buffer_size"], 0, origin=origin)
+                tx_buf_sz = _integer("tx_buffer_size", inst_cfg["tx_buffer_size"], 0)
+                rx_buf_sz = _integer("rx_buffer_size", inst_cfg["rx_buffer_size"], 0)
                 _check_fsdev_pma(
                     name,
                     len(cdcs),
@@ -1424,7 +1389,6 @@ def generatable_usb_cdc_names(
                     family,
                     mcu,
                     has_can,
-                    origin=origin,
                 )
             inst_lower = name.lower()
             names.update(
@@ -1547,9 +1511,7 @@ def _check_fsdev_vectors(
     _warn_static_uncalled_init(name, config, instance)
 
 
-def _usb_settings(
-    instance: str, settings_store: dict | None = None, origin: str | None = None
-) -> tuple[str, dict] | None:
+def _usb_settings(instance: str, settings_store: dict | None = None) -> tuple[str, dict] | None:
     """USB 实例的规范名和它在 libxr_settings["USB"] 中的设置；其他实例名（如 USB_DEVICE 中间件）
     为 None。
     The normalized name of a USB instance and its settings in libxr_settings["USB"]; None for
@@ -1592,23 +1554,22 @@ def _usb_settings(
     name = _USB_INSTANCES.get((instance or "").upper())
     if name is None:
         return None
-    cfg_origin = libxr_config_origin if origin is None else origin
     prefix = f"USB.{name.lower()}"
-    cfg = _settings("USB", name.lower(), settings_store=settings_store, origin=origin)
-    if not _flag(f"{prefix}.enable", cfg.setdefault("enable", False), origin=origin):
+    cfg = _settings("USB", name.lower(), settings_store=settings_store)
+    if not _flag(f"{prefix}.enable", cfg.setdefault("enable", False)):
         return name, cfg
     if "cdc_count" in cfg:
         raise LibXRConfigError(
             tr(
-                f"{cfg_origin}: {prefix}.cdc_count is not a generator option; list the "
+                f"{libxr_config_origin}: {prefix}.cdc_count is not a generator option; list the "
                 f"CDCs under {prefix}.cdc",
-                f"{cfg_origin}：{prefix}.cdc_count 不是生成器选项；请在 {prefix}.cdc 中"
+                f"{libxr_config_origin}：{prefix}.cdc_count 不是生成器选项；请在 {prefix}.cdc 中"
                 "列出各路 CDC",
             )
         )
-    _convert_legacy_cdc(prefix, cfg, origin=origin)
+    _convert_legacy_cdc(prefix, cfg)
     try:
-        ep0 = _integer("ep0_packet_size", cfg.get("ep0_packet_size", 8), origin=origin)
+        ep0 = _integer("ep0_packet_size", cfg.get("ep0_packet_size", 8))
     except (ValueError, LibXRConfigError):
         ep0 = None
     if ep0 in (8, 16, 32, 64):
@@ -1647,11 +1608,11 @@ def _usb_settings(
         "rx_fifo_size",
         "tx_fifo_size",
     ):
-        _integer(f"{prefix}.{key}", cfg[key], origin=origin)
-    _check_cdc(prefix, cfg, is_otg, rx_fifo_defaulted, origin=origin)
+        _integer(f"{prefix}.{key}", cfg[key])
+    _check_cdc(prefix, cfg, is_otg, rx_fifo_defaulted)
     for key in ("vid", "pid"):
-        _integer(f"{prefix}.{key}", cfg[key], 0, 0xFFFF, origin=origin)
-    bcd = _integer(f"{prefix}.bcd", cfg["bcd"], 0, 0xFFFF, origin=origin)
+        _integer(f"{prefix}.{key}", cfg[key], 0, 0xFFFF)
+    bcd = _integer(f"{prefix}.bcd", cfg["bcd"], 0, 0xFFFF)
     if not _is_valid_bcd(bcd):
         logging.warning(
             tr(
@@ -1663,7 +1624,7 @@ def _usb_settings(
         )
         cfg["bcd"] = 0x0100
     for key in ("dma_section", "manufacturer", "product", "serial"):
-        cfg[key] = _text(f"{prefix}.{key}", cfg[key], origin=origin)
+        cfg[key] = _text(f"{prefix}.{key}", cfg[key])
     return name, cfg
 
 
@@ -1708,7 +1669,7 @@ def _otg_min_rx_fifo(cdc_count: int, high_speed: bool = False) -> int:
     return max(64 * out_eps, ((min_packet + rx_overhead + 3) // 4) * 4)
 
 
-def _convert_legacy_cdc(prefix: str, cfg: dict, origin: str | None = None) -> None:
+def _convert_legacy_cdc(prefix: str, cfg: dict) -> None:
     """把旧版的 cdc_tx_fifo_size、cdc_rx_fifo_size 和 cdc_queue_size 转换为 cdc 列表的一项。
     Convert the earlier cdc_tx_fifo_size, cdc_rx_fifo_size and cdc_queue_size into one item of
     the cdc list.
@@ -1719,7 +1680,6 @@ def _convert_legacy_cdc(prefix: str, cfg: dict, origin: str | None = None) -> No
     notice is logged; with a cdc already present the old keys are ignored, with a warning. In
     both cases the old keys are removed, so the written libxr_config.yaml has only the new form.
     """
-    cfg_origin = libxr_config_origin if origin is None else origin
     legacy = [key for key in _LEGACY_CDC_KEYS if key in cfg]
     if not legacy:
         return
@@ -1727,8 +1687,8 @@ def _convert_legacy_cdc(prefix: str, cfg: dict, origin: str | None = None) -> No
     if "cdc" in cfg:
         logging.warning(
             tr(
-                f"{cfg_origin}: {names} ignored and removed: {prefix}.cdc lists the CDCs",
-                f"{cfg_origin}：已忽略并删除 {names}：各路 CDC 由 {prefix}.cdc 给出",
+                f"{libxr_config_origin}: {names} ignored and removed: {prefix}.cdc lists the CDCs",
+                f"{libxr_config_origin}：已忽略并删除 {names}：各路 CDC 由 {prefix}.cdc 给出",
             )
         )
         for key in legacy:
@@ -1745,15 +1705,13 @@ def _convert_legacy_cdc(prefix: str, cfg: dict, origin: str | None = None) -> No
             cfg[key] = value
     logging.info(
         tr(
-            f"{cfg_origin}: {names} became one item of {prefix}.cdc",
-            f"{cfg_origin}：{names} 已改为 {prefix}.cdc 的一项",
+            f"{libxr_config_origin}: {names} became one item of {prefix}.cdc",
+            f"{libxr_config_origin}：{names} 已改为 {prefix}.cdc 的一项",
         )
     )
 
 
-def _check_cdc(
-    prefix: str, cfg: dict, is_otg: bool, rx_fifo_defaulted: bool = False, origin: str | None = None
-) -> None:
+def _check_cdc(prefix: str, cfg: dict, is_otg: bool, rx_fifo_defaulted: bool = False) -> None:
     """检查 cdc 列表并给每项补上默认值：非空列表，每项是映射，各值是正整数。
     Check the cdc list and give each item its defaults: a non-empty list whose items are
     mappings with positive integer values.
@@ -1773,42 +1731,41 @@ def _check_cdc(
             cdc is not a non-empty list, an item is not a mapping or a value is invalid, there
             are too many CDCs, or an explicitly configured OTG rx_fifo_size is too small.
     """
-    cfg_origin = libxr_config_origin if origin is None else origin
     cdc = cfg["cdc"]
     key = f"{prefix}.cdc"
     if not isinstance(cdc, list) or not cdc:
         raise _invalid_setting(
-            key, cdc, "a list with one mapping per CDC", "每路 CDC 一个映射的列表", origin=origin
+            key, cdc, "a list with one mapping per CDC", "每路 CDC 一个映射的列表"
         )
     for index, item in enumerate(cdc):
         if not isinstance(item, dict):
-            raise _invalid_setting(f"{key}[{index}]", item, "a mapping", "映射", origin=origin)
+            raise _invalid_setting(f"{key}[{index}]", item, "a mapping", "映射")
         for name, default in _CDC_DEFAULTS.items():
-            _integer(f"{key}[{index}].{name}", item.setdefault(name, default), origin=origin)
+            _integer(f"{key}[{index}].{name}", item.setdefault(name, default))
         if "interface" in item:
-            item["interface"] = _text(f"{key}[{index}].interface", item["interface"], origin=origin)
+            item["interface"] = _text(f"{key}[{index}].interface", item["interface"])
     max_cdc = _MAX_CDC if is_otg else _MAX_CDC_FSDEV
     if len(cdc) > max_cdc:
         raise LibXRConfigError(
             tr(
-                f"{cfg_origin}: {key} lists {len(cdc)} CDCs, but the endpoint numbers "
+                f"{libxr_config_origin}: {key} lists {len(cdc)} CDCs, but the endpoint numbers "
                 f"hold {max_cdc}",
-                f"{cfg_origin}：{key} 列出了 {len(cdc)} 路 CDC，端点号最多容纳 {max_cdc} 路",
+                f"{libxr_config_origin}：{key} 列出了 {len(cdc)} 路 CDC，端点号最多容纳 {max_cdc} 路",
             )
         )
     if is_otg:
         needed = _otg_min_rx_fifo(len(cdc), False)
-        rx_fifo = _integer(f"{prefix}.rx_fifo_size", cfg["rx_fifo_size"], origin=origin)
+        rx_fifo = _integer(f"{prefix}.rx_fifo_size", cfg["rx_fifo_size"])
         if rx_fifo < needed:
             if rx_fifo_defaulted:
                 cfg["rx_fifo_size"] = needed
             else:
                 raise LibXRConfigError(
                     tr(
-                        f"{cfg_origin}: {prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} is "
+                        f"{libxr_config_origin}: {prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} is "
                         f"too small for {len(cdc)} CDCs; the receive FIFO needs {needed} bytes in "
                         "all",
-                        f"{cfg_origin}：{prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} 容不下 "
+                        f"{libxr_config_origin}：{prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} 容不下 "
                         f"{len(cdc)} 路 CDC；接收 FIFO 至少需要 {needed} 字节",
                     )
                 )
@@ -2085,12 +2042,12 @@ def _settle_usb_buffer(name: str, usb_cfg: dict, key: str, hardware: dict) -> in
     return allocated
 
 
-def _settle_otg_ep0(name: str, usb_cfg: dict, hardware: dict, origin: str | None = None) -> int:
+def _settle_otg_ep0(name: str, usb_cfg: dict, hardware: dict) -> int:
     """按 OTG 速度结算 EP0 包大小：高速枚举必须为 64 字节，变化时写回 usb_cfg 并记录提示。
     Settle an OTG instance's EP0 packet size: high-speed USB requires 64 bytes; writes back
     changes to usb_cfg with an INFO log.
     """
-    ep0 = _integer("ep0_packet_size", usb_cfg["ep0_packet_size"], origin=origin)
+    ep0 = _integer("ep0_packet_size", usb_cfg["ep0_packet_size"])
     if hardware.get("high_speed", False) and ep0 != 64:
         logging.info(
             tr(
@@ -2166,20 +2123,18 @@ def _check_fsdev_pma(
     family: str,
     mcu: str,
     has_can: bool = False,
-    origin: str | None = None,
 ) -> tuple[int, int]:
     """计算 FSDEV/DRD 单包数据 PMA 尺寸并校验 F1 CAN 互斥及总 PMA 占用（含 BTABLE 与 EP0）。
     Compute single-packet FSDEV/DRD data PMA sizes, reject STM32F1 FSDEV + CAN coexistence, and
     check total PMA usage (BTABLE + EP0 + CDC bulk/interrupt buffers) against the device PMA
     limit; returns (pma_rx, pma_tx).
     """
-    cfg_origin = libxr_config_origin if origin is None else origin
     if family.upper() == "STM32F1" and has_can:
         raise LibXRConfigError(
             tr(
-                f"{cfg_origin}: USB.{name.lower()} cannot be enabled together with CAN "
+                f"{libxr_config_origin}: USB.{name.lower()} cannot be enabled together with CAN "
                 "on STM32F1 FSDEV parts (shared packet SRAM)",
-                f"{cfg_origin}：STM32F1 的 FSDEV（USB.{name.lower()}）与经典 CAN 共用分组"
+                f"{libxr_config_origin}：STM32F1 的 FSDEV（USB.{name.lower()}）与经典 CAN 共用分组"
                 "缓冲 SRAM，不能同时启用",
             )
         )
@@ -2190,10 +2145,10 @@ def _check_fsdev_pma(
     if limit is not None and total_pma > limit:
         raise LibXRConfigError(
             tr(
-                f"{cfg_origin}: USB.{name.lower()} uses {total_pma} bytes of PMA "
+                f"{libxr_config_origin}: USB.{name.lower()} uses {total_pma} bytes of PMA "
                 f"across BTABLE, EP0 ({ep0_sz}) and {cdc_count} CDC(s), exceeding the "
                 f"{limit}-byte controller limit",
-                f"{cfg_origin}：USB.{name.lower()} 的 BTABLE、EP0（{ep0_sz}）与 "
+                f"{libxr_config_origin}：USB.{name.lower()} 的 BTABLE、EP0（{ep0_sz}）与 "
                 f"{cdc_count} 路 CDC 共需 {total_pma} 字节 PMA，超过了控制器上限 {limit} 字节",
             )
         )
@@ -2218,7 +2173,6 @@ def _settle_otg_fifos(
     ep0_sz: int = 64,
     family: str = "",
     mcu: str = "",
-    origin: str | None = None,
 ) -> tuple[int, int]:
     """根据控制器端点数、高速枚举要求、DWC2 硬件最小深度/4 字节对齐与总 FIFO RAM 上限，
     结算 OTG 的 tx_fifo_size 和 rx_fifo_size；变化时写回 usb_cfg 并记录一条提示，超出端点数
@@ -2228,23 +2182,22 @@ def _settle_otg_fifos(
     writes back changed settings to usb_cfg with an INFO log, raises LibXRConfigError on
     endpoint or FIFO overflow, and returns (tx_fifo_size, rx_fifo_size).
     """
-    cfg_origin = libxr_config_origin if origin is None else origin
     endpoints = _otg_endpoints(name, family, mcu)
     max_cdc = (endpoints - 1) // 2
     if cdc_count > max_cdc:
         raise LibXRConfigError(
             tr(
-                f"{cfg_origin}: USB.{name.lower()}.cdc lists {cdc_count} CDCs, "
+                f"{libxr_config_origin}: USB.{name.lower()}.cdc lists {cdc_count} CDCs, "
                 f"exceeding the {max_cdc}-CDC limit of {name} ({endpoints} endpoints)",
-                f"{cfg_origin}：USB.{name.lower()}.cdc 列出了 {cdc_count} 路 CDC，"
+                f"{libxr_config_origin}：USB.{name.lower()}.cdc 列出了 {cdc_count} 路 CDC，"
                 f"超过了 {name}（{endpoints} 个端点）最多 {max_cdc} 路的上限",
             )
         )
     high_speed = hardware.get("high_speed", False)
     min_tx = 512 if high_speed else _OTG_MIN_TX_FIFO
     min_rx = _otg_min_rx_fifo(cdc_count, high_speed)
-    tx_cfg = _integer("tx_fifo_size", usb_cfg["tx_fifo_size"], origin=origin)
-    rx_cfg = _integer("rx_fifo_size", usb_cfg["rx_fifo_size"], origin=origin)
+    tx_cfg = _integer("tx_fifo_size", usb_cfg["tx_fifo_size"])
+    rx_cfg = _integer("rx_fifo_size", usb_cfg["rx_fifo_size"])
     tx_settled = ((max(tx_cfg, min_tx) + 3) // 4) * 4
     rx_settled = ((max(rx_cfg, min_rx) + 3) // 4) * 4
     total_bytes = (
@@ -2254,10 +2207,10 @@ def _settle_otg_fifos(
     if total_bytes > fifo_limit:
         raise LibXRConfigError(
             tr(
-                f"{cfg_origin}: USB.{name.lower()} uses {total_bytes} bytes of OTG FIFO "
+                f"{libxr_config_origin}: USB.{name.lower()} uses {total_bytes} bytes of OTG FIFO "
                 f"RAM across RX ({rx_settled}), EP0 and {cdc_count} CDC(s), exceeding the "
                 f"{fifo_limit}-byte controller limit",
-                f"{cfg_origin}：USB.{name.lower()} 的 RX（{rx_settled}）、EP0 与 "
+                f"{libxr_config_origin}：USB.{name.lower()} 的 RX（{rx_settled}）、EP0 与 "
                 f"{cdc_count} 路 CDC 共需 {total_bytes} 字节 OTG FIFO RAM，超过了控制器上限 "
                 f"{fifo_limit} 字节",
             )
@@ -2287,7 +2240,7 @@ def _settle_otg_fifos(
     return tx_settled, rx_settled
 
 
-def _cdc_items(cfg: dict, origin: str | None = None) -> list[dict]:
+def _cdc_items(cfg: dict) -> list[dict]:
     """USB 设备的 CDC 串口设置列表：每个 CDC 一个映射，含整数 tx_fifo_size、rx_fifo_size 和
     queue_size，以及接口名 interface（未设置时为空字符串）。
     The list of CDC serial port settings of a USB device: one mapping per CDC with the integers
@@ -2295,8 +2248,8 @@ def _cdc_items(cfg: dict, origin: str | None = None) -> list[dict]:
     when it is not set).
     """
     return [
-        {name: _integer(f"cdc.{name}", item[name], origin=origin) for name in _CDC_DEFAULTS}
-        | {"interface": _text("cdc.interface", item.get("interface"), origin=origin)}
+        {name: _integer(f"cdc.{name}", item[name]) for name in _CDC_DEFAULTS}
+        | {"interface": _text("cdc.interface", item.get("interface"))}
         for item in cfg["cdc"]
     ]
 

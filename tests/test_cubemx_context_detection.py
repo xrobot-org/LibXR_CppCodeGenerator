@@ -10,7 +10,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from fixtures import TestCase
+from fixtures import MULTICORE_MXPROJECT, TestCase
 
 from libxr import peripheral_analyzer_stm32
 from libxr.config_cubemx_project import (
@@ -18,18 +18,6 @@ from libxr.config_cubemx_project import (
     detect_cube_contexts,
     select_cube_contexts,
 )
-
-# 映射到 CM7/CM4 子工程的 .mxproject，CubeMX 写出的分节格式。
-# A .mxproject mapping the CM7/CM4 subprojects, in the section format CubeMX writes.
-MXPROJECT = """\
-[CortexM7:PreviousGenFiles]
-SourcePath#0=..\\CM7\\Core\\Src
-HeaderPath#0=..\\CM7\\Core\\Inc
-
-[CortexM4:PreviousGenFiles]
-SourcePath#0=..\\CM4\\Core\\Src
-HeaderPath#0=..\\CM4\\Core\\Inc
-"""
 
 
 class CubeContextDetection(TestCase):
@@ -58,7 +46,7 @@ class CubeContextDetection(TestCase):
             "Mcu.ContextNb=2\n"
             "CortexM7.IPs=RCC,GPIO\n"
             "CortexM4.IPs=RCC,GPIO\n",
-            MXPROJECT,
+            MULTICORE_MXPROJECT,
             ("CM7", "CM4"),
         )
         contexts = select_cube_contexts(str(ioc_file))
@@ -137,7 +125,7 @@ class CubeContextDetection(TestCase):
             "Mcu.ContextNb=3\n"
             "CortexM7.IPs=RCC\n"
             "CortexM4.IPs=RCC\n",
-            MXPROJECT,
+            MULTICORE_MXPROJECT,
             ("CM7", "CM4"),
         )
         with self.assertRaises(LayoutAmbiguityError) as caught:

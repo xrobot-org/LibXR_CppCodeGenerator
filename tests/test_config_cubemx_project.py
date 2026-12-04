@@ -995,20 +995,16 @@ class MulticoreSetup(GeneratorTestCase):
         saved_origin = generator.libxr_config_origin
         generator.libxr_config_origin = "stale_other/libxr_config.yaml"
         try:
-            with self.assertLogs(level="INFO") as origin_logs:
-                self.assertEqual(
-                    generator.generatable_usb_cdc_names(
-                        {
-                            "Mcu": {"Family": "STM32H7", "Type": "STM32H745ZIT3"},
-                            "Peripherals": {"USB": {"USB_OTG_FS": {"Role": "Device"}}},
-                        },
-                        user_settings={"USB": {"usb_otg_fs": {"cdc_queue_size": 4}}},
-                        origin="custom/libxr_config.yaml",
-                    ),
-                    {"usb_otg_fs_cdc"},
-                )
-            self.assertTrue(any("custom/libxr_config.yaml" in m for m in origin_logs.output))
-            self.assertFalse(any("stale_other/libxr_config.yaml" in m for m in origin_logs.output))
+            self.assertEqual(
+                generator.generatable_usb_cdc_names(
+                    {
+                        "Mcu": {"Family": "STM32H7", "Type": "STM32H745ZIT3"},
+                        "Peripherals": {"USB": {"USB_OTG_FS": {"Role": "Device"}}},
+                    },
+                    user_settings={"USB": {"usb_otg_fs": {"cdc_queue_size": 4}}},
+                ),
+                {"usb_otg_fs_cdc"},
+            )
             self.assertIs(generator.libxr_settings["USB"], saved_usb_dict)
             self.assertEqual(generator.libxr_settings["USB"], sentinel_usb)
             self.assertEqual(generator.libxr_config_origin, "stale_other/libxr_config.yaml")
@@ -1077,8 +1073,6 @@ class MulticoreSetup(GeneratorTestCase):
             self.assertTrue(any(bad_term in msg for msg in err_logs.output))
 
     def test_whitespace_around_terminal_name_is_stripped_before_writing_multicore(self):
-        from tests.fixtures import MULTICORE_IOC
-
         (self.root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
         for raw_term in ("CortexM7: usart3", " usart3 "):
             for core in ("CM7", "CM4"):
