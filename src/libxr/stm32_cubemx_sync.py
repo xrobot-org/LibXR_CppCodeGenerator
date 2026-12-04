@@ -317,7 +317,7 @@ def sync(project_dir: str, after_cubemx: bool = False) -> int:
     result line then tells how to retry by hand.
     """
     from libxr import generator_code_stm32
-    from libxr.config_cubemx_project import check_project
+    from libxr.config_cubemx_project import resolve_project_contexts
     from libxr.generator_stm32_cmake import integrate, project_uses_xrobot
     from libxr.peripheral_analyzer_stm32 import parse_project
 
@@ -337,13 +337,16 @@ def sync(project_dir: str, after_cubemx: bool = False) -> int:
                     "LibXR：在 STM32CubeMX 生成代码之后更新 LibXR 的生成结果",
                 )
             )
-        check_project(project_dir)
-        yaml_path = os.path.join(project_dir, ".config.yaml")
-        cpp_path = os.path.join(project_dir, "User", "app_main.cpp")
-        use_xrobot = project_uses_xrobot(project_dir)
-        parse_project(project_dir, yaml_path, summary=False)
-        generator_code_stm32.generate(yaml_path, cpp_path, use_xrobot)
-        integrate(project_dir)
+        _, contexts, is_multicore = resolve_project_contexts(project_dir)
+        for context in contexts:
+            context_name = context["name"]
+            target_dir = context["project_dir"]
+            yaml_path = os.path.join(target_dir, ".config.yaml")
+            cpp_path = os.path.join(target_dir, "User", "app_main.cpp")
+            use_xrobot = project_uses_xrobot(project_dir) or project_uses_xrobot(target_dir)
+            parse_project(project_dir, yaml_path, summary=False, context=context_name or None)
+            generator_code_stm32.generate(yaml_path, cpp_path, use_xrobot)
+            integrate(target_dir, project_root=project_dir if is_multicore else None)
         if os.path.exists(os.path.join(project_dir, HOOK_CMD)):
             for relative, text in ((HOOK_CMD, HOOK_CMD_TEXT), (HOOK_SH, HOOK_SH_TEXT)):
                 _write_if_changed(os.path.join(project_dir, relative), text)

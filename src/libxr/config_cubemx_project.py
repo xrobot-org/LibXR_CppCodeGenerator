@@ -605,18 +605,20 @@ def _stop(english: str, chinese: str) -> None:
     sys.exit(1)
 
 
-def check_project(project_dir: str) -> str:
+def check_project(project_dir: str, require_ioc: bool = True) -> str:
     """检查 project_dir 是 CMake 形式的 STM32CubeMX 工程，返回其中唯一的 .ioc 文件的路径。
     Check that project_dir is an STM32CubeMX project in CMake form and return the path of its
     only .ioc file.
 
     setup 在改动工程之前调用它。目录不存在、没有 Core/、.ioc 文件不是恰好一个，或者没有
     CMakeLists.txt（CubeMX 生成的不是 CMake 工程）时记录错误并以退出码 1 结束；提示中用目录名
-    代替 '.'。
+    代替 '.'。require_ioc 为假时（多核工程的一个核，它的 .ioc 在工程根目录里）跳过 .ioc 的
+    检查，没有 .ioc 时返回空字符串。
     setup calls it before it changes the project. A missing directory, no Core/, other than
     exactly one .ioc file, or no CMakeLists.txt (CubeMX generated something other than a CMake
     project) logs an error and exits with code 1; the messages show the folder name instead
-    of '.'.
+    of '.'. With require_ioc false (a core of a multicore project, whose .ioc sits in the
+    project root) the .ioc checks are skipped and the empty string is returned without one.
     """
     name = _friendly_path_name(project_dir)
     if not os.path.isdir(project_dir):
@@ -629,14 +631,6 @@ def check_project(project_dir: str) -> str:
             "或运行 `libxr stm32 cubemx-gen`",
         )
     ioc_files = sorted(entry for entry in os.listdir(project_dir) if entry.endswith(".ioc"))
-    if not ioc_files:
-        _stop(f"{name} holds no .ioc file", f"{name} 中没有 .ioc 文件")
-    if len(ioc_files) > 1:
-        _stop(
-            f"{name} holds several .ioc files ({', '.join(ioc_files)}); a directory holds one "
-            "CubeMX project",
-            f"{name} 中有多个 .ioc 文件（{'、'.join(ioc_files)}）；一个目录只放一个 CubeMX 工程",
-        )
     if not os.path.isfile(os.path.join(project_dir, "CMakeLists.txt")):
         _stop(
             f"{name} has no CMakeLists.txt; set Toolchain / IDE to CMake in the Project Manager "
@@ -644,7 +638,410 @@ def check_project(project_dir: str) -> str:
             f"{name} 中没有 CMakeLists.txt；请在 STM32CubeMX 的 Project Manager 中把 "
             "Toolchain / IDE 设为 CMake，然后重新生成工程",
         )
-    return os.path.join(project_dir, ioc_files[0])
+    if require_ioc:
+        if not ioc_files:
+            _stop(f"{name} holds no .ioc file", f"{name} 中没有 .ioc 文件")
+        if len(ioc_files) > 1:
+            _stop(
+                f"{name} holds several .ioc files ({', '.join(ioc_files)}); a directory holds "
+                "one CubeMX project",
+                f"{name} 中有多个 .ioc 文件（{'、'.join(ioc_files)}）；"
+                "一个目录只放一个 CubeMX 工程",
+            )
+        return os.path.join(project_dir, ioc_files[0])
+    if len(ioc_files) > 1:
+        _stop(
+            f"{name} holds several .ioc files ({', '.join(ioc_files)}); a core of a multicore "
+            "project has none, the project root holds the only one",
+            f"{name} 中有多个 .ioc 文件（{'、'.join(ioc_files)}）；"
+            "多核工程的核没有 .ioc，唯一的 .ioc 在工程根目录",
+        )
+    return os.path.join(project_dir, ioc_files[0]) if ioc_files else ""
+
+
+# --------------------------
+# 多核工程 / Multicore Projects
+# --------------------------
+# 无法确定一个无歧义的“简单多核”CubeMX 工程布局时抛出的错误。
+# The error raised when an unambiguous "simple multicore" CubeMX project layout cannot be
+# identified.
+class LayoutAmbiguityError(ValueError):
+    """布局无法判定，错误信息中说明是哪一步不确定。
+    A layout that cannot be told apart; its message names the step that is ambiguous.
+
+    它是 ValueError：调用方（如 setup_project）按 ValueError 记录并退出；
+    select_cube_contexts 的兜底 except 不再改写已经带原因的信息。
+    It is a ValueError, which callers such as setup_project log and exit on;
+    the catch-all except of select_cube_contexts leaves a message that already
+    names its reason alone.
+    """
+
+
+def _layout_error(reason_en: str, reason_zh: str) -> LayoutAmbiguityError:
+    """带原因的布局错误：总体判定加具体是哪一步不确定。
+    The layout error with its reason: the overall verdict plus the ambiguous step.
+    """
+    return LayoutAmbiguityError(
+        tr(
+            "Cannot identify an unambiguous simple multi-core CubeMX project layout: " + reason_en,
+            "无法确定无歧义的“简单多核”CubeMX 工程布局：" + reason_zh,
+        )
+    )
+
+
+_SIMPLE_CORTEX_M_CONTEXT_RE = re.compile(r"^CORTEXM\d+(?:PLUS)?$")
+_MXPROJECT_CONTEXT_SECTION_RE = re.compile(r"^(?P<context>.+):PreviousGenFiles$", re.IGNORECASE)
+
+
+def _read_ioc_map(ioc_file):
+    """把 .ioc 文件读成 key=value 表。
+    Read an .ioc file into a key=value map.
+
+    非 UTF-8 的 .ioc 抛出带保存提示的 ValueError，与解析器的信息一致：多核检测先于解析
+    读取文件，这条路径要保持原来的提示，不退化成原始的 UnicodeDecodeError。
+    A .ioc that is not UTF-8 raises a ValueError carrying the save hint, the same
+    message the parser gives: multicore detection reads the file before parsing,
+    and this path keeps the original hint instead of a raw UnicodeDecodeError.
+    """
+    from libxr.peripheral_analyzer_stm32 import _extract_key_value_pairs
+
+    try:
+        with open(ioc_file, encoding="utf-8") as file:
+            return _extract_key_value_pairs(file)
+    except UnicodeDecodeError as error:
+        raise ValueError(
+            tr(
+                f"{ioc_file} is not UTF-8 text (byte {error.start + 1}); save it as UTF-8",
+                f"{ioc_file} 不是 UTF-8 编码（第 {error.start + 1} 个字节）；请以 UTF-8 保存",
+            )
+        ) from error
+
+
+def detect_cube_contexts(ioc_file):
+    """返回 .ioc 文件中的 CubeMX 上下文元数据。
+    Return the CubeMX context metadata from an IOC file.
+    """
+    from libxr.peripheral_analyzer_stm32 import _IOC_CONTEXT_KEY_RE, _ioc_context_name
+
+    raw_map = _read_ioc_map(ioc_file)
+    indexed_contexts = []
+    for key, value in raw_map.items():
+        match = _IOC_CONTEXT_KEY_RE.fullmatch(key)
+        if match is None:
+            continue
+        name = value.strip()
+        if not name:
+            continue
+        ip_key = f"{name}.IPs"
+        ips = []
+        for item in raw_map.get(ip_key, "").split(","):
+            item = item.strip().replace("\\:", ":")
+            if item:
+                ips.append(item.split(":", 1)[0])
+        indexed_contexts.append(
+            (
+                int(match.group(1)),
+                {"name": name, "normalized": _ioc_context_name(name), "ips": ips},
+            )
+        )
+    return [context for _, context in sorted(indexed_contexts, key=lambda item: item[0])]
+
+
+def _read_mxproject_sections(mxproject_file):
+    """读取 CubeMX 写出的小型 INI 风格分节格式。
+    Read the small INI-like section format emitted by CubeMX.
+    """
+    sections = {}
+    current_section = None
+
+    with open(mxproject_file, "rb") as file:
+        raw_content = file.read()
+    content = None
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            content = raw_content.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if content is None:
+        raise UnicodeDecodeError(
+            ".mxproject", raw_content, 0, len(raw_content), "unsupported encoding"
+        )
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current_section = line[1:-1].strip()
+            sections.setdefault(current_section, {})
+            continue
+        if current_section is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        sections[current_section][key.strip()] = value.strip()
+
+    return sections
+
+
+def _read_mxproject_context_paths(project_dir):
+    """返回按 CubeMX 上下文分组的已生成源码/头文件路径。
+    Return the generated source/header paths grouped by CubeMX context.
+    """
+    from libxr.peripheral_analyzer_stm32 import _ioc_context_name
+
+    mxproject_file = os.path.join(project_dir, ".mxproject")
+    try:
+        sections = _read_mxproject_sections(mxproject_file)
+    except (OSError, UnicodeError) as error:
+        raise _layout_error(
+            f"the .mxproject of {project_dir} cannot be read ({error})",
+            f"读不到 {project_dir} 的 .mxproject（{error}）",
+        ) from error
+
+    context_paths = {}
+    for section_name, values in sections.items():
+        match = _MXPROJECT_CONTEXT_SECTION_RE.fullmatch(section_name)
+        if match is None:
+            continue
+
+        normalized = _ioc_context_name(match.group("context"))
+        paths = context_paths.setdefault(normalized, [])
+        for key, value in values.items():
+            if key.lower().startswith(("sourcepath", "headerpath")):
+                paths.extend(item.strip() for item in value.split(";") if item.strip())
+
+    return context_paths
+
+
+def _is_within_directory(parent, child):
+    """child（含符号链接解析）位于 parent 之内时为 True。
+    True when child, with symlinks resolved, lies inside parent.
+    """
+    try:
+        return os.path.commonpath(
+            [os.path.realpath(parent), os.path.realpath(child)]
+        ) == os.path.realpath(parent)
+    except ValueError:
+        # 不同的 Windows 磁盘不可能共有一个工程根目录。
+        # Different Windows drives cannot share a project root.
+        return False
+
+
+def _find_local_project_dirs(project_dir, directory_name):
+    """在本地查找与 .mxproject 中目录名匹配的已生成子工程。
+    Find local generated projects matching a directory name from .mxproject.
+    """
+    root = os.path.realpath(project_dir)
+    matches = set()
+    for current, directories, _ in os.walk(root):
+        directories[:] = [
+            directory
+            for directory in directories
+            if directory
+            not in {
+                ".git",
+                ".history",
+                "build",
+                "cmake-build-debug",
+                "cmake-build-release",
+            }
+        ]
+        if os.path.basename(current).casefold() != directory_name.casefold():
+            continue
+        if os.path.isdir(os.path.join(current, "Core")):
+            matches.add(os.path.realpath(current))
+    return matches
+
+
+def _project_dirs_from_mxproject_path(project_dir, generated_path):
+    """把 .mxproject 中的一个源码/头文件路径解析成本地子工程目录。
+    Resolve one .mxproject source/header path to local project directories.
+    """
+    path_value = generated_path.strip().strip('"').strip("'")
+    if not path_value:
+        return set()
+
+    local_path = path_value.replace("\\", os.sep).replace("/", os.sep)
+    if os.path.isabs(local_path):
+        resolved_path = os.path.realpath(local_path)
+    else:
+        resolved_path = os.path.realpath(os.path.join(project_dir, local_path))
+    if os.path.basename(os.path.dirname(resolved_path)).casefold() == "core" and os.path.basename(
+        resolved_path
+    ).casefold() in {"src", "inc"}:
+        candidate = os.path.realpath(os.path.join(resolved_path, os.pardir, os.pardir))
+        if _is_within_directory(project_dir, candidate) and os.path.isdir(
+            os.path.join(candidate, "Core")
+        ):
+            return {candidate}
+
+    # 旧 .mxproject 文件常常带着生成它的机器上的绝对路径。这时用 Core 前一级的目录名作为稳定
+    # 的提示，再在当前工程根目录里解析它。
+    # Older .mxproject files often contain absolute paths from the machine on which CubeMX
+    # generated the project. Use the directory immediately before Core as a stable hint, then
+    # resolve it within the current project root.
+    path_parts = [
+        part for part in path_value.replace("\\", "/").split("/") if part not in {"", ".", ".."}
+    ]
+    matches = set()
+    for index, part in enumerate(path_parts[:-1]):
+        if part.casefold() != "core" or path_parts[index + 1].casefold() not in {"src", "inc"}:
+            continue
+        if index == 0:
+            continue
+        matches.update(_find_local_project_dirs(project_dir, path_parts[index - 1]))
+    return matches
+
+
+def _project_dirs_for_context(project_dir, context_info, context_paths):
+    """一个上下文在本地解析出的全部子工程目录。
+    Every subproject directory one context resolves to locally.
+    """
+    paths = context_paths.get(context_info["normalized"], [])
+    project_dirs = set()
+    for generated_path in paths:
+        project_dirs.update(_project_dirs_from_mxproject_path(project_dir, generated_path))
+    return project_dirs
+
+
+def _is_simple_cortex_m_context(context_info):
+    """上下文名是 CortexM 风格（如 CORTEXM7、CORTEXM0PLUS）时为 True。
+    True when the context name is CortexM-style (such as CORTEXM7 or CORTEXM0PLUS).
+    """
+    return bool(_SIMPLE_CORTEX_M_CONTEXT_RE.fullmatch(context_info["normalized"]))
+
+
+def select_cube_contexts(ioc_file):
+    """返回全部 CubeMX 上下文和它们生成的子工程目录。
+    Return all CubeMX contexts and their generated subproject directories.
+
+    只有“简单多核”布局才算数：上下文名是 CortexM 系列，Mcu.ContextNb 与条目一致，每个上下文
+    从 .mxproject 恰好解析出一个本地子工程。任何一步不确定都抛出带原因的 ValueError
+    （_layout_error()），说明是哪一步不确定，避免把别的 CubeMX 布局当成
+    多核工程，也不把原因藏起来。
+    Only a "simple multicore" layout counts: the context names are CortexM-style, Mcu.ContextNb
+    matches the entries, and every context resolves to exactly one local subproject through
+    .mxproject. Any ambiguity raises a ValueError that names its reason
+    (_layout_error()), so other CubeMX layouts are never mistaken for a
+    multicore project and the reason is not hidden.
+    """
+    contexts = detect_cube_contexts(ioc_file)
+    if len(contexts) < 2:
+        return []
+
+    # 上下文条目描述的是生成的目标，所以接受一个上下文或非标准目标会把别的 CubeMX 布局悄悄
+    # 当成普通多核工程。
+    # Context entries describe generated targets, so accepting one or a non-standard target
+    # here would silently treat a different CubeMX layout as a normal multicore project.
+    try:
+        raw_map = _read_ioc_map(ioc_file)
+        declared_count = raw_map.get("Mcu.ContextNb", "").strip()
+        if declared_count and (
+            not declared_count.isdigit() or int(declared_count) != len(contexts)
+        ):
+            raise _layout_error(
+                f"Mcu.ContextNb={declared_count} but the .ioc lists {len(contexts)} contexts",
+                f"Mcu.ContextNb={declared_count}，但 .ioc 中列出了 {len(contexts)} 个上下文",
+            )
+        normalized_names = [context["normalized"] for context in contexts]
+        if len(set(normalized_names)) != len(normalized_names):
+            raise _layout_error(
+                "two contexts normalize to the same core name",
+                "有两个上下文归一化后是同名的核",
+            )
+        for context in contexts:
+            if not _is_simple_cortex_m_context(context):
+                raise _layout_error(
+                    f"context {context['name']} is not a simple Cortex-M core, such as a "
+                    "TrustZone (CortexM33S/CortexM33NS) or Cortex-A layout",
+                    f"上下文 {context['name']} 不是普通 Cortex-M 核，例如 TrustZone"
+                    "（CortexM33S/CortexM33NS）或 Cortex-A 布局",
+                )
+
+        project_dir = os.path.dirname(os.path.abspath(ioc_file))
+        context_paths = _read_mxproject_context_paths(project_dir)
+        resolved_dirs = []
+        for context in contexts:
+            candidates = _project_dirs_for_context(project_dir, context, context_paths)
+            if len(candidates) != 1:
+                raise _layout_error(
+                    (
+                        f"context {context['name']} has no generated subproject in .mxproject "
+                        "or the project tree"
+                        if not candidates
+                        else f"context {context['name']} maps to {len(candidates)} generated "
+                        "subprojects"
+                    ),
+                    (
+                        f"上下文 {context['name']} 在 .mxproject 和工程目录里找不到已生成的子工程"
+                        if not candidates
+                        else f"上下文 {context['name']} 解析出 {len(candidates)} 个已生成的子工程"
+                    ),
+                )
+            context["project_dir"] = next(iter(candidates))
+            resolved_dirs.append(os.path.realpath(context["project_dir"]))
+        if len(set(resolved_dirs)) != len(resolved_dirs):
+            raise _layout_error(
+                f"two contexts map to the same subproject {resolved_dirs[0]}",
+                f"有两个上下文解析出同一个子工程 {resolved_dirs[0]}",
+            )
+    except (KeyError, TypeError, ValueError, OSError, UnicodeError) as error:
+        if isinstance(error, LayoutAmbiguityError):
+            raise
+        raise _layout_error(
+            f"the contexts and their subprojects cannot be told apart ({error})",
+            f"无法区分各上下文及其子工程（{error}）",
+        ) from error
+
+    return contexts
+
+
+def resolve_project_contexts(project_dir: str) -> tuple[str, list[dict], bool]:
+    """检查 project_dir 工程并返回 (ioc_file, contexts, is_multicore)。
+    Validate project_dir and return (ioc_file, contexts, is_multicore).
+
+    多核工程检查每个上下文的子工程（跳过其子目录 .ioc 检查）并按上下文顺序返回；单核工程
+    检查 project_dir 本身，返回单一项 [{"name": "", "project_dir": project_dir}] 与 False。
+    For a multicore project, each context subproject is validated (without requiring an .ioc
+    inside it) and returned in context order; for a single-core project, project_dir itself
+    is validated and returned as [{"name": "", "project_dir": project_dir}] with False.
+    """
+    name = _friendly_path_name(project_dir)
+    if not os.path.isdir(project_dir):
+        _stop(f"Directory {name} does not exist", f"目录 {name} 不存在")
+    ioc_files = sorted(entry for entry in os.listdir(project_dir) if entry.endswith(".ioc"))
+    if not ioc_files:
+        # 没有 .ioc 时走单核 check_project()，保持“先报缺少 Core/”的既有错误顺序。
+        # Without an .ioc file, delegate to check_project() to keep the missing Core/ error order.
+        check_project(project_dir)
+    if len(ioc_files) > 1:
+        _stop(
+            f"{name} holds several .ioc files ({', '.join(ioc_files)}); a directory holds "
+            "one CubeMX project",
+            f"{name} 中有多个 .ioc 文件（{'、'.join(ioc_files)}）；一个目录只放一个 CubeMX 工程",
+        )
+    ioc_file = os.path.join(project_dir, ioc_files[0])
+
+    try:
+        contexts = select_cube_contexts(ioc_file)
+    except ValueError as error:
+        logging.error(str(error))
+        sys.exit(1)
+
+    if contexts:
+        for context in contexts:
+            check_project(context["project_dir"], require_ioc=False)
+        logging.info(
+            tr(
+                "Detected CubeMX contexts: " + ", ".join(c["name"] for c in contexts),
+                "检测到 CubeMX 上下文：" + "、".join(c["name"] for c in contexts),
+            )
+        )
+        return ioc_file, contexts, True
+
+    check_project(project_dir)
+    return ioc_file, [{"name": "", "project_dir": project_dir}], False
 
 
 def setup_project(
@@ -659,17 +1056,24 @@ def setup_project(
     Add the LibXR submodule, write .gitignore and .gitattributes, then generate the
     configuration, the C++ code and the CMake integration.
 
-    改动工程之前先用 check_project() 检查工程。commit 为空时以 libxr_version.py 中锁定的 commit
-    为默认值。需要克隆 LibXR 时，git_source 为 auto 则在 GitHub、内置镜像、XR_GIT_MIRRORS 和
-    git_mirrors（逗号分隔）中选出响应最快的源。xrobot_enable 为 None 时沿用工程现在的选择：
-    User/app_main.cpp 由 --xrobot 生成时继续生成 XRobot 代码。结束时说明还需手动完成的步骤（见
+    改动工程之前先用 resolve_project_contexts() 检查工程。多核 CubeMX 工程（见
+    select_cube_contexts()）的根目录没有 Core/，这时改为检查检测出的每个上下文的子工程，
+    并为每个核生成配置、代码和 CMake 集成；子模块和生成后脚本仍只加入根目录一次。commit 为空时以
+    libxr_version.py 中锁定的 commit 为默认值。需要克隆 LibXR 时，git_source 为 auto 则在
+    GitHub、内置镜像、XR_GIT_MIRRORS 和 git_mirrors（逗号分隔）中选出响应最快的源。xrobot_enable
+    为 None 时逐核沿用工程现在的选择：一个核的 User/app_main.cpp 由 --xrobot 生成时该核继续生成
+    XRobot 代码，其余核不变；显式给出时对全部核生效。结束时说明还需手动完成的步骤（见
     _report_next_steps()）。
-    check_project() checks the project before anything changes. With an empty commit, the
-    commit locked in libxr_version.py is the default. When LibXR has to
-    be cloned, git_source auto picks the fastest of GitHub, the built-in mirror,
-    XR_GIT_MIRRORS and git_mirrors (comma-separated). With xrobot_enable None the project keeps
-    its choice: XRobot code is generated again when User/app_main.cpp was generated with
-    --xrobot. At the end it describes what is left to do by hand (see _report_next_steps()).
+    resolve_project_contexts() checks the project before anything changes. The root of a
+    multicore CubeMX project (see select_cube_contexts()) has no Core/; the subprojects of
+    the detected contexts are checked instead, and the configuration, the code and the CMake
+    integration are then produced once per core, while the submodule and post-generation hook
+    are added to the root only once. With an empty commit, the commit locked in libxr_version.py
+    is the default. When LibXR has to be cloned, git_source auto picks the fastest of GitHub,
+    the built-in mirror, XR_GIT_MIRRORS and git_mirrors (comma-separated). With xrobot_enable
+    None the choice is made per core: a core whose User/app_main.cpp was generated with --xrobot
+    keeps generating XRobot code and the other cores are unchanged; an explicit value applies to
+    every core. At the end it describes what is left to do by hand (see _report_next_steps()).
     """
     from libxr.generator_code_stm32 import generate
     from libxr.generator_stm32_cmake import integrate, project_uses_xrobot
@@ -685,10 +1089,10 @@ def setup_project(
         )
         sys.exit(1)
 
-    project_dir = project_dir.rstrip("/")
-    # 先检查完工程再改动它。
-    # Check the whole project before changing anything.
-    ioc_file = check_project(project_dir)
+    project_dir = project_dir.rstrip("/\\") or project_dir
+    # 先检查完工程再改动它。多核工程检查每个上下文的子工程。
+    # Check the whole project before changing anything. A multicore project checks each core.
+    ioc_file, contexts, is_multicore = resolve_project_contexts(project_dir)
 
     libxr_commit = commit.strip()
     default_libxr_commit = ""
@@ -720,9 +1124,15 @@ def setup_project(
             )
         )
 
+    # --xrobot / --no-xrobot 显式给出时对全部核生效；没有显式选择时逐核判定。
+    # An explicit --xrobot / --no-xrobot applies to every core; without one it is per core.
     if xrobot_enable is None:
-        xrobot_enable = project_uses_xrobot(project_dir)
-        if xrobot_enable:
+        xrobot_by_core = {
+            context["project_dir"]: project_uses_xrobot(project_dir)
+            or project_uses_xrobot(context["project_dir"])
+            for context in contexts
+        }
+        if any(xrobot_by_core.values()):
             logging.info(
                 tr(
                     "User/app_main.cpp uses XRobot; generating with --xrobot "
@@ -730,6 +1140,10 @@ def setup_project(
                     "User/app_main.cpp 使用了 XRobot，继续按 --xrobot 生成（--no-xrobot 可关闭）。",
                 )
             )
+    else:
+        xrobot_by_core = dict.fromkeys(
+            (context["project_dir"] for context in contexts), xrobot_enable
+        )
 
     # 克隆用的源只在需要克隆时选择（auto 时对默认源和镜像测速）。
     # The source for cloning is chosen only when a clone is needed (auto probes the default and
@@ -747,7 +1161,7 @@ def setup_project(
         source=LibXRSource(git_source, all_mirrors),
         default_libxr_commit=default_libxr_commit if default_libxr_commit else None,
     )
-    if xrobot_enable:
+    if any(xrobot_by_core.values()):
         check_xrobot_support(project_dir, default_libxr_commit)
 
     logging.info(tr(f"Found .ioc file: {ioc_file}", f"找到 .ioc 文件：{ioc_file}"))
@@ -755,37 +1169,50 @@ def setup_project(
     create_gitignore_file(project_dir)
     create_gitattributes_file(project_dir)
 
-    # 创建 User 目录。
-    # Create user directory
-    user_path = create_user_directory(project_dir)
-
-    # 确定输出路径。
-    # Define paths
-    yaml_output = os.path.join(project_dir, ".config.yaml")
-    cpp_output = os.path.join(user_path, "app_main.cpp")
-
-    # 为代码生成器记录终端设备。
-    # Record the terminal device for the code generator
-    if terminal_source:
-        set_terminal_source(user_path, terminal_source)
-
-    # 生成后脚本要登记进 .ioc，所以先于解析和生成：app_main.cpp 记下的摘要必须是 setup 结束
-    # 时的 .ioc 的摘要，否则工程在再次运行 STM32CubeMX 之前无法配置。
-    # The post-generation script is registered in the .ioc file, so it comes before parsing
-    # and generating: app_main.cpp has to record the digest of the .ioc file as setup leaves
-    # it, or the project would not configure until STM32CubeMX runs again.
+    # 生成后脚本要登记进 .ioc，所以先于逐核解析和生成：每个核的 app_main.cpp 记下的摘要必须
+    # 是 setup 结束时的 .ioc 摘要，否则工程在再次运行 STM32CubeMX 之前无法配置。
+    # The post-generation script is registered in the .ioc file, so it runs before per-core
+    # parsing and generation: each core's app_main.cpp has to record the digest as setup leaves
+    # the .ioc file, or the project would not configure until STM32CubeMX runs again.
     install_hook(project_dir, ioc_file)
 
-    logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
-    parse_project(project_dir, yaml_output, summary=False)
+    for context in contexts:
+        context_name = context["name"]
+        target_dir = context["project_dir"]
+        if context_name:
+            logging.info(
+                tr(
+                    f"Configuring CubeMX context: {context_name} ({target_dir})",
+                    f"正在配置 CubeMX 上下文：{context_name}（{target_dir}）",
+                )
+            )
 
-    logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))
-    generate(yaml_output, cpp_output, xrobot_enable)
+        # 创建 User 目录。
+        # Create user directory
+        user_path = create_user_directory(target_dir)
 
-    integrate(project_dir)
+        # 确定输出路径。
+        # Define paths
+        yaml_output = os.path.join(target_dir, ".config.yaml")
+        cpp_output = os.path.join(user_path, "app_main.cpp")
+
+        # 为代码生成器记录终端设备。
+        # Record the terminal device for the code generator
+        if terminal_source:
+            set_terminal_source(user_path, terminal_source)
+
+        logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
+        parse_project(project_dir, yaml_output, summary=False, context=context_name or None)
+
+        logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))
+        generate(yaml_output, cpp_output, xrobot_by_core[target_dir])
+
+        integrate(target_dir, project_root=project_dir if is_multicore else None)
 
     logging.info(tr("[Pass] All tasks completed.", "[通过] 全部任务已完成。"))
-    _report_next_steps(project_dir, xrobot_enable)
+    _report_next_steps(
+        project_dir, any(xrobot_by_core.values()), contexts=contexts if is_multicore else None
+    )
 
 
 # LibXR 中 XRobot 工程构建其模块所需的 CMake 文件，相对 LibXR 检出的路径。
@@ -842,7 +1269,9 @@ def check_xrobot_support(project_dir: str, default_libxr_commit: str = "") -> No
     )
 
 
-def _report_next_steps(project_dir: str, xrobot: bool = False) -> None:
+def _report_next_steps(
+    project_dir: str, xrobot: bool = False, contexts: list[dict] | None = None
+) -> None:
     """说明 setup 之后还需手动完成的事：CubeMX 生成的源文件还没有调用 app_main() 时说明在哪里调用，
     XRobot 工程还没有 Modules/modules.yaml 时依次给出 XRobot 的设置命令，工程有 CMake preset 时
     给出构建命令。
@@ -853,55 +1282,97 @@ def _report_next_steps(project_dir: str, xrobot: bool = False) -> None:
     ThreadX 工程在 App_ThreadX_Init() 中创建一个调用它的线程，FreeRTOS 工程在定义
     StartDefaultTask 的源文件中调用，其他工程在 Core/Src/main.c 的 main() 中调用。xrobot 为真
     表示入口源文件按 --xrobot 生成。构建命令使用第一个同时有 configure 和 build preset 的名字。
+    多核工程按 contexts 逐核检查各子工程的 Core/Src 与 CMakePresets.json，XRobot 模块同时检查根
+    目录与核子目录。
     A ThreadX project creates a thread calling it in App_ThreadX_Init(), a FreeRTOS project
     calls it in the source file defining StartDefaultTask, any other project in main() of
     Core/Src/main.c. xrobot true means the entry source was generated with
     --xrobot. The build commands use the first name that has both a configure and a build
-    preset.
+    preset. For a multicore project with contexts, Core/Src and CMakePresets.json are checked
+    per core subproject, and Modules/modules.yaml is checked in both root and core directories.
     """
-    sources = os.path.join(project_dir, "Core", "Src")
-    texts = {}
-    if os.path.isdir(sources):
-        for name in sorted(os.listdir(sources)):
-            if name.endswith(".c"):
-                with open(os.path.join(sources, name), encoding="utf-8", errors="replace") as f:
-                    texts[name] = f.read()
-    if not any(re.search(r"\bapp_main\s*\(\s*\)\s*;", text) for text in texts.values()):
-        threadx = next((name for name, text in texts.items() if "App_ThreadX_Init(" in text), None)
-        task = next((name for name, text in texts.items() if "StartDefaultTask(" in text), None)
-        keep_en = "inside USER CODE sections, which CubeMX keeps when it regenerates the code."
-        keep_zh = "写在 USER CODE 区域中，CubeMX 重新生成代码时保留。"
-        if threadx:
-            # App_ThreadX_Init() 在调度器启动前执行，app_main() 要在线程中运行。
-            # App_ThreadX_Init() runs before the scheduler starts; app_main() runs in a thread.
-            english = (
-                f"Next: in App_ThreadX_Init() (Core/Src/{threadx}), create a thread whose entry "
-                f'function includes "app_main.h" and calls app_main(), {keep_en} '
-                "App_ThreadX_Init() runs before the scheduler starts, so it cannot call "
-                "app_main() directly."
+    targets = contexts if contexts else [{"name": "", "project_dir": project_dir}]
+    for ctx in targets:
+        target_dir = ctx["project_dir"]
+        ctx_name = ctx.get("name", "")
+        prefix_en = f"[{ctx_name}] " if ctx_name else ""
+        prefix_zh = f"[{ctx_name}] " if ctx_name else ""
+        rel_dir = os.path.relpath(target_dir, project_dir).replace(os.sep, "/")
+        sub_prefix = "" if rel_dir == "." else f"{rel_dir}/"
+
+        sources = os.path.join(target_dir, "Core", "Src")
+        texts = {}
+        if os.path.isdir(sources):
+            for name in sorted(os.listdir(sources)):
+                if name.endswith(".c"):
+                    with open(os.path.join(sources, name), encoding="utf-8", errors="replace") as f:
+                        texts[name] = f.read()
+        if not any(re.search(r"\bapp_main\s*\(\s*\)\s*;", text) for text in texts.values()):
+            threadx = next(
+                (name for name, text in texts.items() if "App_ThreadX_Init(" in text), None
             )
-            chinese = (
-                f"下一步：在 App_ThreadX_Init()（Core/Src/{threadx}）中创建一个线程，线程入口函数 "
-                f'#include "app_main.h" 并调用 app_main()，{keep_zh}App_ThreadX_Init() 在调度器'
-                "启动前执行，不能在其中直接调用 app_main()。"
-            )
-        else:
-            if task:
-                where_en = f"in the default task StartDefaultTask (Core/Src/{task})"
-                where_zh = f"在默认任务 StartDefaultTask（Core/Src/{task}）中"
-            else:
-                where_en, where_zh = (
-                    "in main() of Core/Src/main.c",
-                    "在 Core/Src/main.c 的 main() 中",
+            task = next((name for name, text in texts.items() if "StartDefaultTask(" in text), None)
+            keep_en = "inside USER CODE sections, which CubeMX keeps when it regenerates the code."
+            keep_zh = "写在 USER CODE 区域中，CubeMX 重新生成代码时保留。"
+            if threadx:
+                # App_ThreadX_Init() 在调度器启动前执行，app_main() 要在线程中运行。
+                # App_ThreadX_Init() runs before the scheduler starts; app_main() runs in a thread.
+                english = (
+                    f"{prefix_en}Next: in App_ThreadX_Init() ({sub_prefix}Core/Src/{threadx}), "
+                    'create a thread whose entry function includes "app_main.h" and calls '
+                    f"app_main(), {keep_en} App_ThreadX_Init() runs before the scheduler starts, "
+                    "so it cannot call app_main() directly."
                 )
-            english = f'Next: #include "app_main.h" and call app_main() {where_en}, {keep_en}'
-            chinese = f'下一步：{where_zh} #include "app_main.h" 并调用 app_main()，{keep_zh}'
-        logging.info(tr(english, chinese))
-    report_xrobot_steps(project_dir, xrobot)
-    preset = _build_preset(os.path.join(project_dir, "CMakePresets.json"))
-    if preset:
-        command = f"cmake --preset {preset} && cmake --build --preset {preset}"
-        logging.info(tr(f"Build: {command}", f"构建：{command}"))
+                chinese = (
+                    f"{prefix_zh}下一步：在 App_ThreadX_Init()（{sub_prefix}Core/Src/{threadx}）中"
+                    '创建一个线程，线程入口函数 #include "app_main.h" 并调用 app_main()，'
+                    f"{keep_zh}App_ThreadX_Init() 在调度器启动前执行，不能在其中直接调用 app_main()。"
+                )
+            else:
+                if task:
+                    where_en = f"in the default task StartDefaultTask ({sub_prefix}Core/Src/{task})"
+                    where_zh = f"在默认任务 StartDefaultTask（{sub_prefix}Core/Src/{task}）中"
+                else:
+                    where_en, where_zh = (
+                        f"in main() of {sub_prefix}Core/Src/main.c",
+                        f"在 {sub_prefix}Core/Src/main.c 的 main() 中",
+                    )
+                english = (
+                    f'{prefix_en}Next: #include "app_main.h" and call app_main() '
+                    f"{where_en}, {keep_en}"
+                )
+                chinese = (
+                    f'{prefix_zh}下一步：{where_zh} #include "app_main.h" '
+                    f"并调用 app_main()，{keep_zh}"
+                )
+            logging.info(tr(english, chinese))
+
+    xrobot_dir = project_dir
+    if xrobot and not os.path.isfile(os.path.join(project_dir, "Modules", "modules.yaml")):
+        for ctx in targets:
+            if os.path.isfile(os.path.join(ctx["project_dir"], "Modules", "modules.yaml")):
+                xrobot_dir = ctx["project_dir"]
+                break
+    report_xrobot_steps(xrobot_dir, xrobot)
+
+    if len(targets) > 1:
+        for ctx in targets:
+            target_dir = ctx["project_dir"]
+            preset = _build_preset(os.path.join(target_dir, "CMakePresets.json"))
+            if preset:
+                rel_dir = os.path.relpath(target_dir, project_dir)
+                command = f"cmake --preset {preset} && cmake --build --preset {preset}"
+                logging.info(
+                    tr(
+                        f"[{ctx['name']}] Build (in {rel_dir}): {command}",
+                        f"[{ctx['name']}] 构建（在 {rel_dir} 目录）：{command}",
+                    )
+                )
+    else:
+        preset = _build_preset(os.path.join(project_dir, "CMakePresets.json"))
+        if preset:
+            command = f"cmake --preset {preset} && cmake --build --preset {preset}"
+            logging.info(tr(f"Build: {command}", f"构建：{command}"))
 
 
 def report_xrobot_steps(project_dir: str, xrobot: bool) -> None:

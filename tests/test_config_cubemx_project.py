@@ -16,7 +16,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixtures import IOC, GeneratorTestCase, TestCase
+from fixtures import (
+    IOC,
+    MULTICORE_IOC,
+    MULTICORE_MXPROJECT,
+    GeneratorTestCase,
+    TestCase,
+)
 
 from libxr import config_cubemx_project as cubemx_cfg
 from libxr import generator_code_stm32 as generator
@@ -687,6 +693,94 @@ class SetupRun(LibXRRemote, GeneratorTestCase):
             (project / "CMakeLists.txt")
             .read_text(encoding="utf-8")
             .endswith(stm32_cmake.include_cmake_cmd)
+        )
+
+
+class MulticoreSetup(GeneratorTestCase):
+    """多核工程的 setup：每个核各自解析硬件、生成代码和接入 CMake，XRobot 选择逐核判定。
+    The setup of a multicore project: every core parses its hardware, generates its
+    code and integrates CMake on its own, and the XRobot choice is made per core.
+    """
+
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+        (self.root / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+        ld_template = (
+            "SECTIONS\n{\n"
+            "  .fini_array :\n  {\n    *(.fini_array*)\n  } >FLASH\n"
+            "  .data : { *(.data) } >RAM AT> FLASH\n"
+            "}\n"
+        )
+        for core in ("CM7", "CM4"):
+            (self.root / core / "Core" / "Src").mkdir(parents=True)
+            (self.root / core / "Core" / "Inc").mkdir(parents=True)
+            (self.root / core / "CMakeLists.txt").write_text("", encoding="utf-8")
+            (self.root / core / f"{core}_FLASH.ld").write_text(ld_template, encoding="utf-8")
+        checkout = self.root / "Middlewares" / "Third_Party" / "LibXR"
+        (checkout / "cmake").mkdir(parents=True)
+        (checkout / "cmake" / "XRobot.cmake").write_text("", encoding="utf-8")
+
+    def run_setup(self):
+        """带 mock 的 add_libxr 运行 setup_project，其余步骤真实执行。
+        Run setup_project with add_libxr mocked and every other step real.
+        """
+        with mock.patch.object(cubemx_cfg, "add_libxr"):
+            cubemx_cfg.setup_project(str(self.root))
+
+    def test_every_core_gets_its_own_configuration_and_code(self):
+        from libxr.stm32_cubemx_sync import ioc_digest
+
+        with self.assertLogs(level="INFO") as logs:
+            self.run_setup()
+        cm7 = (self.root / "CM7" / ".config.yaml").read_text(encoding="utf-8")
+        cm4 = (self.root / "CM4" / ".config.yaml").read_text(encoding="utf-8")
+        self.assertIn("Source: SysTick", cm7)
+        self.assertIn("Source: TIM6", cm4)
+        self.assertIn("USART3:", cm7)
+        self.assertNotIn("USART3:", cm4)
+        # 根目录安装了生成后脚本并登记到根目录 .ioc，各核均记下更新后的 .ioc 摘要。
+        self.assertTrue((self.root / "cmake" / "libxr_after_cubemx.cmd").is_file())
+        self.assertIn(
+            "ProjectManager.UAScriptAfterPath=cmake/libxr_after_cubemx.cmd",
+            (self.root / "demo.ioc").read_text(encoding="utf-8"),
+        )
+        expected_digest = ioc_digest(str(self.root / "demo.ioc"))
+        for core in ("CM7", "CM4"):
+            app_main = (self.root / core / "User" / "app_main.cpp").read_text(encoding="utf-8")
+            self.assertIn(f" digest: {expected_digest}\n", app_main)
+            self.assertTrue((self.root / core / "cmake" / "LibXR.CMake").exists())
+            cmake_text = (self.root / core / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn("set(LIBXR_SOURCE_DIR", cmake_text)
+            self.assertIn("include(${CMAKE_CURRENT_LIST_DIR}/cmake/LibXR.CMake)", cmake_text)
+            # 每个核子目录的链接脚本也已写入 .got 段。
+            self.assertIn(".got :", (self.root / core / f"{core}_FLASH.ld").read_text())
+        self.assertIn("huart3", (self.root / "CM7" / "User" / "app_main.cpp").read_text())
+        self.assertNotIn("huart3", (self.root / "CM4" / "User" / "app_main.cpp").read_text())
+        # _report_next_steps 为两个核分别提示 Core/Src/main.c。
+        self.assertTrue(
+            any("[CortexM7]" in m and "CM7/Core/Src/main.c" in m for m in logs.output),
+            logs.output,
+        )
+        self.assertTrue(
+            any("[CortexM4]" in m and "CM4/Core/Src/main.c" in m for m in logs.output),
+            logs.output,
+        )
+
+    def test_the_xrobot_choice_is_made_per_core(self):
+        (self.root / "CM7" / "User").mkdir()
+        (self.root / "CM7" / "User" / "app_main.cpp").write_text(
+            self.generate(use_xrobot=True), encoding="utf-8"
+        )
+        self.run_setup()
+        self.assertIn(
+            "XR_REGISTER", (self.root / "CM7" / "User" / "app_main.cpp").read_text(encoding="utf-8")
+        )
+        self.assertNotIn(
+            "XR_REGISTER", (self.root / "CM4" / "User" / "app_main.cpp").read_text(encoding="utf-8")
         )
 
 

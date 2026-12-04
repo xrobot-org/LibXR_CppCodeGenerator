@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixtures import CUBEMX_STARM, GeneratorTestCase, TestCase
+from fixtures import CUBEMX_STARM, MULTICORE_IOC, MULTICORE_MXPROJECT, GeneratorTestCase, TestCase
 from xr_syntax.cmake import CMakeDocument
 
 from libxr import generator_stm32_cmake as stm32_cmake
@@ -1186,6 +1186,54 @@ class InsertedSettings(Integration):
             text, self.settings(text).replace(driver, driver + "\n"), True, newline="\r\n"
         )
         self.assertEqual(written, text.replace(driver, driver + MODULES_DIR_SETTING + "\n\n", 1))
+
+
+class MulticoreProjectRoot(TestCase):
+    """project_root_for() 识别真多核子工程并保护普通单核工程不被父目录 LibXR 误伤。
+    project_root_for() resolves real multicore subprojects without misclassifying a
+    single-core project placed inside a directory that happens to contain LibXR.
+    """
+
+    def test_single_core_project_ignores_parent_libxr_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            (parent / "Middlewares" / "Third_Party" / "LibXR").mkdir(parents=True)
+            single = parent / "single_board"
+            (single / "Core" / "Inc").mkdir(parents=True)
+            (single / "demo.ioc").write_text("Mcu.Name=STM32F103\n", encoding="utf-8")
+            (single / "CMakeLists.txt").write_text("project(single_board)\n", encoding="utf-8")
+
+            self.assertEqual(
+                os.path.realpath(stm32_cmake.project_root_for(str(single))),
+                os.path.realpath(single),
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(single))
+            cmake_text = (single / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertNotIn("LIBXR_SOURCE_DIR", cmake_text)
+            self.assertIn("include(${CMAKE_CURRENT_LIST_DIR}/cmake/LibXR.CMake)", cmake_text)
+
+    def test_multicore_subproject_resolves_parent_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Middlewares" / "Third_Party" / "LibXR").mkdir(parents=True)
+            (root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+            (root / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+            for core in ("CM7", "CM4"):
+                (root / core / "Core" / "Inc").mkdir(parents=True)
+                (root / core / "CMakeLists.txt").write_text(f"project({core})\n", encoding="utf-8")
+
+            self.assertEqual(
+                os.path.realpath(stm32_cmake.project_root_for(str(root / "CM7"))),
+                os.path.realpath(root),
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(root / "CM7"))
+            cmake_text = (root / "CM7" / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn(
+                'set(LIBXR_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../Middlewares/Third_Party/LibXR")',
+                cmake_text,
+            )
 
 
 if __name__ == "__main__":

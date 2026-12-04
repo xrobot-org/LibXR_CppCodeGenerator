@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixtures import IOC, TestCase, run_libxr
+from fixtures import IOC, MULTICORE_IOC, TestCase, run_libxr
 
 from libxr import peripheral_analyzer_stm32
 
@@ -115,6 +115,22 @@ ADC_RANKS_IOC = textwrap.dedent(r"""
     """)
 
 
+# 一个双核 .ioc 的最小片段：CortexM7 拥有 USART3，CortexM4 拥有 USART1。
+# A minimal dual-core .ioc excerpt: CortexM7 owns USART3 and CortexM4 owns USART1.
+DUAL_CORE_IOC = textwrap.dedent("""\
+    Mcu.Context0=CortexM7
+    Mcu.Context1=CortexM4
+    Mcu.ContextNb=2
+    Mcu.Family=STM32H7
+    Mcu.Name=STM32H755BIT6
+    Mcu.UserName=STM32H755BIT6
+    CortexM7.IPs=RCC\\:I,NVIC1\\:I,USART3\\:I
+    CortexM4.IPs=RCC\\:I,NVIC2\\:I,USART1\\:I
+    USART1.BaudRate=115200
+    USART3.BaudRate=115200
+    """)
+
+
 class ParseIoc(TestCase):
     """命令行：读取目录中唯一的 .ioc 文件并写出 YAML。
     The command line: read the one .ioc file of a directory and write the YAML.
@@ -174,6 +190,189 @@ class ParseIoc(TestCase):
             ],
         )
         self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_an_unknown_context_fails_the_command(self):
+        (self.project / "demo.ioc").write_text(DUAL_CORE_IOC, encoding="utf-8")
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(self.parse("--context", "CortexM33"), 1)
+        self.assertEqual(
+            logs.output,
+            [
+                f"ERROR:root:{self.project / 'demo.ioc'}: Unknown CubeMX context: CortexM33; "
+                "a context names one core of a multicore project"
+            ],
+        )
+        self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_a_context_without_an_ip_list_fails_the_command(self):
+        (self.project / "demo.ioc").write_text(
+            "Mcu.Context0=CortexM4\nMcu.ContextNb=1\n", encoding="utf-8"
+        )
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(self.parse("--context", "CortexM4"), 1)
+        self.assertEqual(
+            logs.output,
+            [
+                f"ERROR:root:{self.project / 'demo.ioc'}: CubeMX context CortexM4 has no IP "
+                "list; the .ioc file is incomplete"
+            ],
+        )
+        self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_a_single_core_project_has_no_context_to_parse(self):
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(self.parse("--context", "CortexM7"), 1)
+        self.assertEqual(
+            logs.output,
+            [
+                f"ERROR:root:{self.project / 'demo.ioc'}: Unknown CubeMX context: CortexM7; "
+                "a context names one core of a multicore project"
+            ],
+        )
+        self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_a_known_context_of_a_multicore_project_is_parsed(self):
+        (self.project / "demo.ioc").write_text(DUAL_CORE_IOC, encoding="utf-8")
+        self.assertEqual(self.parse("--context", "CortexM4"), 0)
+        text = (self.project / ".config.yaml").read_text(encoding="utf-8")
+        self.assertIn("USART1", text)
+        self.assertNotIn("USART3", text)
+
+
+class MulticoreContextOwnership(TestCase):
+    """多核 .ioc 的按核解析：共享外设归初始化它的核，时基和引脚归属按上下文分组。
+    The per-core parsing of a multicore .ioc: a shared peripheral belongs to the core
+    initializing it, and timebase and pin ownership follow the context groups.
+    """
+
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.project = Path(temporary.name)
+        (self.project / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+
+    def parse(self, context):
+        """解析一个核的硬件，返回配置结构。
+        Parse the hardware of one core and return the configuration structure.
+        """
+        return peripheral_analyzer_stm32.parse_ioc_file(str(self.project / "demo.ioc"), context)
+
+    def test_a_shared_peripheral_belongs_to_the_core_initializing_it(self):
+        cm7 = self.parse("CortexM7")
+        cm4 = self.parse("CortexM4")
+        self.assertIn("USART3", cm7["Peripherals"]["USART"])
+        self.assertNotIn("USART", cm4["Peripherals"])
+        self.assertTrue(cm7["DMA"])
+        self.assertEqual(cm4["DMA"], {"Requests": {}, "Configurations": {}})
+
+    def test_the_timebase_is_read_from_the_nvic_group_of_the_context(self):
+        self.assertEqual(
+            self.parse("CortexM4")["Timebase"], {"Source": "TIM6", "IRQ": "TIM6_DAC_IRQn"}
+        )
+        self.assertEqual(self.parse("CortexM7")["Timebase"], {"Source": "SysTick", "IRQ": None})
+
+    def test_free_pins_and_ports_after_k_are_kept_for_both_cores(self):
+        for context in ("CortexM7", "CortexM4"):
+            with self.subTest(context=context):
+                pins = self.parse(context)["GPIO"]
+                self.assertIn("PC13", pins)
+                self.assertEqual(pins["PC13"].get("Label"), "USER_BUTTON")
+                self.assertIn("PL7", pins)
+        cm7 = self.parse("CortexM7")["GPIO"]
+        self.assertIn("PE1", cm7)
+        self.assertIn("PL5", cm7)
+        self.assertNotIn("PE1", self.parse("CortexM4")["GPIO"])
+
+    def test_a_single_channel_timer_keeps_its_channel_mode_from_the_shared_entry(self):
+        tim16 = self.parse("CortexM7")["Peripherals"]["TIM"]["TIM16"]
+        self.assertFalse(tim16.get("Channels"))
+
+    def test_the_project_manager_entries_of_the_other_core_are_dropped(self):
+        with self.assertLogs(level="WARNING") as logs:
+            cm7 = self.parse("CortexM7")
+        self.assertNotIn("TIM2", cm7["Peripherals"]["TIM"])
+        self.assertTrue(any("LL driver" in message for message in logs.output), logs.output)
+        cm4 = self.parse("CortexM4")
+        self.assertNotIn("TIM6", cm4["Peripherals"].get("TIM", {}))
+        self.assertEqual(cm7["Timebase"]["Source"], "SysTick")
+
+    def test_the_nvic_group_of_a_context_is_kept_for_it(self):
+        raw_map = peripheral_analyzer_stm32._extract_key_value_pairs(io.StringIO(MULTICORE_IOC))
+        cm7 = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM7")
+        cm4 = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM4")
+        self.assertIn("NVIC1.SysTick_IRQn", cm7)
+        self.assertNotIn("NVIC2.SysTick_IRQn", cm7)
+        self.assertIn("NVIC2.SysTick_IRQn", cm4)
+        self.assertNotIn("NVIC1.SysTick_IRQn", cm4)
+        for kept in (cm7, cm4):
+            self.assertIn("SH.GPXTI7.0", kept)
+            self.assertIn("ProjectManager.functionlistsort", kept)
+        self.assertNotIn("MX_TIM6_Init", cm7["ProjectManager.functionlistsort"])
+        self.assertIn("MX_TIM2_Init", cm7["ProjectManager.functionlistsort"])
+        self.assertNotIn("MX_TIM2_Init", cm4["ProjectManager.functionlistsort"])
+        self.assertIn("MX_TIM6_Init", cm4["ProjectManager.functionlistsort"])
+
+    def test_ip_lists_without_init_markers_belong_to_every_context(self):
+        raw_map = peripheral_analyzer_stm32._extract_key_value_pairs(
+            io.StringIO(
+                "Mcu.Context0=CortexM7\n"
+                "Mcu.Context1=CortexM4\n"
+                "Mcu.ContextNb=2\n"
+                "CortexM7.IPs=RCC,USART3,SYS\n"
+                "CortexM4.IPs=RCC,USART1,SYS_M4\n"
+                "USART3.BaudRate=115200\n"
+                "USART1.BaudRate=115200\n"
+            )
+        )
+        cm7 = peripheral_analyzer_stm32._context_ip_names(raw_map, "CortexM7")
+        cm4 = peripheral_analyzer_stm32._context_ip_names(raw_map, "CortexM4")
+        self.assertIn("USART3", cm7)
+        self.assertIn("RCC", cm4)
+        self.assertIn("USART1", cm4)
+        kept = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM4")
+        self.assertIn("USART1.BaudRate", kept)
+        self.assertNotIn("USART3.BaudRate", kept)
+        kept = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM7")
+        self.assertIn("USART3.BaudRate", kept)
+        self.assertNotIn("USART1.BaudRate", kept)
+
+    def test_usb_vectors_and_dedicated_pins_follow_owning_context(self):
+        usb_dual_ioc = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=CORTEX_M7
+            Mcu.IP1=CORTEX_M4
+            Mcu.IP2=NVIC1
+            Mcu.IP3=NVIC2
+            Mcu.IP4=USB_OTG_HS
+            Mcu.IP5=I2C1
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_OTG_HS\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,I2C1\\:I,USB_OTG_HS
+            USB_OTG_HS.IPParameters=VirtualMode
+            USB_OTG_HS.VirtualMode=Device_Only
+            OTG_HS_DM.Signal=USB_OTG_HS_DM
+            OTG_HS_DM.Mode=Device_Only_FS
+            I2C1.ClockSpeed=100000
+            NVIC1.OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true
+            NVIC2.TimeBaseIP=TIM6
+            NVIC2.TimeBase=TIM6_DAC_IRQn
+            ProjectManager.functionlistsort=1-MX_USB_OTG_HS_PCD_Init-USB_OTG_HS-false-HAL-false-CortexM7,1-MX_I2C1_Init-I2C1-false-HAL-false-CortexM4
+            """)
+        ioc_path = self.project / "usb_dual.ioc"
+        ioc_path.write_text(usb_dual_ioc, encoding="utf-8")
+        cm7 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM7")
+        cm4 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM4")
+        otg_hs = cm7["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(otg_hs["Role"], "Device")
+        self.assertEqual(otg_hs["Vectors"], {"OTG_HS_IRQn": {"Enabled": True, "Handler": True}})
+        self.assertNotIn("I2C", cm7["Peripherals"])
+        self.assertIn("I2C1", cm4["Peripherals"]["I2C"])
+        self.assertNotIn("USB", cm4["Peripherals"])
 
 
 class ParsedConfiguration(TestCase):
