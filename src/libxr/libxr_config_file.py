@@ -97,7 +97,13 @@ def parse(text: str, origin: str):
     except (yaml.YAMLError, RoundTripYAMLError) as error:
         raise _syntax_error(error, origin, text) from error
     if settings is None:
-        return _comment_document(text), {}
+        node = yaml.compose(text)
+        if node is None or (
+            isinstance(node, yaml.ScalarNode)
+            and node.value == ""
+            and node.start_mark.index == node.end_mark.index
+        ):
+            return _comment_document(text), {}
     if not isinstance(settings, dict) or not isinstance(document, CommentedMap):
         raise LibXRConfigError(
             tr(

@@ -587,6 +587,62 @@ def set_terminal_source(user_path, terminal_source):
     )
 
 
+def _warn_unmatched_terminal(terminal_source: str) -> None:
+    """提示多核上下文中没有找到可用的 terminal_source 终端设备。
+    Log a warning when terminal_source matches no usable peripheral in detected CubeMX contexts.
+    """
+    logging.warning(
+        tr(
+            f"Terminal source '{terminal_source}' was not found in any detected CubeMX "
+            "context; skipped writing terminal_source",
+            f"在所有检测到的 CubeMX 上下文中都未找到终端设备 '{terminal_source}'；"
+            "已跳过写入 terminal_source",
+        )
+    )
+
+
+def _config_has_terminal(
+    yaml_path: str, terminal_source: str, user_path: str | None = None
+) -> bool:
+    """判断解析出的 .config.yaml 中是否包含 terminal_source 对应的 UART 或可生成的 USB CDC 设备。
+    Return True when the parsed .config.yaml owns the UART or generatable USB CDC device for
+    terminal_source.
+    """
+    import yaml
+
+    from libxr import libxr_config_file
+    from libxr.generator_code_stm32 import generatable_usb_cdc_names, validate_user_settings
+    from libxr.libxr_config_file import LibXRConfigError
+
+    try:
+        with open(yaml_path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    user_settings: dict | None = None
+    cfg_origin = "libxr_config.yaml"
+    if user_path:
+        cfg_file = os.path.join(user_path, "libxr_config.yaml")
+        if os.path.exists(cfg_file):
+            try:
+                _, loaded_cfg = libxr_config_file.read(cfg_file)
+                validate_user_settings(loaded_cfg, origin=cfg_file)
+            except (LibXRConfigError, OSError, ValueError, TypeError):
+                return False
+            user_settings = loaded_cfg
+            cfg_origin = cfg_file
+    peripherals = data.get("Peripherals") or {}
+    term_lower = terminal_source.strip().lower()
+    if not term_lower:
+        return False
+    usarts = peripherals.get("USART") or {}
+    if any(str(name).lower() == term_lower for name in usarts):
+        return True
+    return term_lower in generatable_usb_cdc_names(
+        data, user_settings=user_settings, origin=cfg_origin
+    )
+
+
 def _friendly_path_name(path: str) -> str:
     """路径的末级名称，用于提示信息（'.' 显示为当前目录名）；没有末级名称（如根目录）时为绝对路径。
     The last component of a path for messages, so '.' shows the current folder name; the
@@ -1176,38 +1232,71 @@ def setup_project(
     # the .ioc file, or the project would not configure until STM32CubeMX runs again.
     install_hook(project_dir, ioc_file)
 
-    for context in contexts:
-        context_name = context["name"]
+    if not is_multicore:
+        context = contexts[0]
         target_dir = context["project_dir"]
-        if context_name:
+        user_path = create_user_directory(target_dir)
+        yaml_output = os.path.join(target_dir, ".config.yaml")
+        cpp_output = os.path.join(user_path, "app_main.cpp")
+        if terminal_source:
+            set_terminal_source(user_path, terminal_source)
+        logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
+        parse_project(project_dir, yaml_output, summary=False, context=None)
+        logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))
+        generate(yaml_output, cpp_output, xrobot_by_core[target_dir])
+        integrate(target_dir, project_root=None)
+    else:
+        parsed_cores: list[tuple[str, str, str, str]] = []
+        for context in contexts:
+            context_name = context["name"]
+            target_dir = context["project_dir"]
             logging.info(
                 tr(
                     f"Configuring CubeMX context: {context_name} ({target_dir})",
                     f"正在配置 CubeMX 上下文：{context_name}（{target_dir}）",
                 )
             )
+            user_path = create_user_directory(target_dir)
+            yaml_output = os.path.join(target_dir, ".config.yaml")
+            logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
+            parse_project(project_dir, yaml_output, summary=False, context=context_name)
+            parsed_cores.append((context_name, target_dir, user_path, yaml_output))
 
-        # 创建 User 目录。
-        # Create user directory
-        user_path = create_user_directory(target_dir)
-
-        # 确定输出路径。
-        # Define paths
-        yaml_output = os.path.join(target_dir, ".config.yaml")
-        cpp_output = os.path.join(user_path, "app_main.cpp")
-
-        # 为代码生成器记录终端设备。
-        # Record the terminal device for the code generator
         if terminal_source:
-            set_terminal_source(user_path, terminal_source)
+            if ":" in terminal_source:
+                from libxr.peripheral_analyzer_stm32 import _ioc_context_name
 
-        logging.info(tr("Parsing .ioc file...", "正在解析 .ioc 文件……"))
-        parse_project(project_dir, yaml_output, summary=False, context=context_name or None)
+                cand_ctx, _, cand_dev = terminal_source.partition(":")
+                cand_dev = cand_dev.strip()
+                norm_cand = _ioc_context_name(cand_ctx)
+                matched_core = next(
+                    (entry for entry in parsed_cores if _ioc_context_name(entry[0]) == norm_cand),
+                    None,
+                )
+                if (
+                    matched_core
+                    and cand_dev
+                    and _config_has_terminal(matched_core[3], cand_dev, user_path=matched_core[2])
+                ):
+                    set_terminal_source(matched_core[2], cand_dev)
+                else:
+                    _warn_unmatched_terminal(terminal_source)
+            else:
+                trimmed_terminal = terminal_source.strip()
+                terminal_matched = False
+                if trimmed_terminal:
+                    for _, _, user_path, yaml_output in parsed_cores:
+                        if _config_has_terminal(yaml_output, trimmed_terminal, user_path=user_path):
+                            set_terminal_source(user_path, trimmed_terminal)
+                            terminal_matched = True
+                if not terminal_matched:
+                    _warn_unmatched_terminal(terminal_source)
 
-        logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))
-        generate(yaml_output, cpp_output, xrobot_by_core[target_dir])
-
-        integrate(target_dir, project_root=project_dir if is_multicore else None)
+        for _, target_dir, user_path, yaml_output in parsed_cores:
+            cpp_output = os.path.join(user_path, "app_main.cpp")
+            logging.info(tr("Generating C++ code...", "正在生成 C++ 代码……"))
+            generate(yaml_output, cpp_output, xrobot_by_core[target_dir])
+            integrate(target_dir, project_root=project_dir)
 
     logging.info(tr("[Pass] All tasks completed.", "[通过] 全部任务已完成。"))
     _report_next_steps(

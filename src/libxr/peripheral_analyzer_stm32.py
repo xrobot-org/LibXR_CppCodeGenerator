@@ -1153,6 +1153,39 @@ class CANParser(PeripheralParser):
                 instance[field] = value
 
 
+_USB_DEVICE_MIDDLEWARE_RE = re.compile(r"^(?:USB_DEVICE(?:_M\w+)?|USBX)$", re.IGNORECASE)
+_USB_MIDDLEWARE_IP_RE = re.compile(
+    r"^(?:USB_(?:DEVICE|HOST)(?:_M\w+)?|USBX|USBPD(?:_M\w+)?)$", re.IGNORECASE
+)
+
+
+_AZRTOS_USBX_VP_RE = re.compile(
+    r"^VP_(STMicroelectronics\.X-CUBE-AZRTOS-[^_]+)_VS_USBJjUSBX[^.]*\.(?:Mode|Signal)$"
+)
+
+
+def _strip_pack_version(name: str) -> str:
+    """去掉第三方扩展包名末尾的版本号（如 .1.0.0），供扩展包与 VP_ 键对齐。
+    Strip trailing dotted version numbers from a third-party pack name for VP_ matching.
+    """
+    return re.sub(r"\.\d+(?:\.\d+)*$", "", str(name).strip())
+
+
+def is_usb_device_middleware(name: str) -> bool:
+    """判断 USB 实例名是否为 CubeMX 设备中间件（含多核 _M7/_M4 后缀与 USBX）。
+    Return True when name is a CubeMX USB device middleware IP (including _M* suffixes and USBX).
+    """
+    return bool(_USB_DEVICE_MIDDLEWARE_RE.fullmatch(str(name).strip()))
+
+
+def is_usb_middleware_ip(name: str) -> bool:
+    """判断 USB 段中的名称是否为非硬件 USB 实例（设备/主机中间件或 USBPD，含多核后缀）。
+    Return True when name in the USB section is middleware or USBPD (including _M* suffixes)
+    rather than a hardware USB controller.
+    """
+    return bool(_USB_MIDDLEWARE_IP_RE.fullmatch(str(name).strip()))
+
+
 # --------------------------
 # USB 解析器 / USB Parser
 # --------------------------
@@ -1202,6 +1235,13 @@ class USBParser(PeripheralParser):
                 usb_names.setdefault(value)
             elif re.match(r"^USB(_DRD_FS|[12]?_OTG_(?:FS|HS))?\.", key):
                 usb_names.setdefault(self._ioc_key_root(key))
+        for context_name_entry, ip_list in _context_ip_lists(self.raw_map).items():
+            del context_name_entry
+            init_marked_only = _ip_lists_use_init_markers(self.raw_map)
+            for item in str(ip_list).split(","):
+                ip, marked = _split_ip_list_entry(item)
+                if ip and (marked or not init_marked_only) and is_usb_middleware_ip(ip):
+                    usb_names.setdefault(ip)
 
         logging.debug(f"[USBParser] Detected USB peripherals: {list(usb_names)}")
 
@@ -1285,7 +1325,7 @@ class USBParser(PeripheralParser):
         init_funcs = _init_functions(self.raw_map)
         usb_pin_modes = self._usb_pin_modes(usb_names)
         for usb_name, cfg in self.config.peripherals["USB"].items():
-            if usb_name in self._MIDDLEWARE_IPS:
+            if is_usb_middleware_ip(usb_name):
                 continue
             pmodes = usb_pin_modes.get(usb_name, [])
             role = self._resolve_usb_role(usb_name, cfg, init_funcs, pmodes)
@@ -1325,12 +1365,16 @@ class USBParser(PeripheralParser):
         """
         packs: dict[str, None] = {}
         for key, value in self.raw_map.items():
-            match = re.match(
-                r"^(STMicroelectronics\.X-CUBE-AZRTOS-[^.]+(?:\.[^.]+)*)\.USBJjUSBX_Checked$",
-                key,
-            ) or re.match(
-                r"^(STMicroelectronics\.X-CUBE-AZRTOS-[^.]+(?:\.[^.]+)*)_SwParameter$",
-                key,
+            match = (
+                re.match(
+                    r"^(STMicroelectronics\.X-CUBE-AZRTOS-[^.]+(?:\.[^.]+)*)\.USBJjUSBX_Checked$",
+                    key,
+                )
+                or re.match(
+                    r"^(STMicroelectronics\.X-CUBE-AZRTOS-[^.]+(?:\.[^.]+)*)_SwParameter$",
+                    key,
+                )
+                or _AZRTOS_USBX_VP_RE.match(key)
             )
             if match:
                 packs.setdefault(match.group(1), None)
@@ -1338,15 +1382,28 @@ class USBParser(PeripheralParser):
                 packs.setdefault(str(value).strip(), None)
 
         for pack in packs:
-            pack_base = re.sub(r"\.\d+(?:\.\d+)*$", "", pack)
+            pack_base = _strip_pack_version(pack)
             has_vp = any(
-                k.startswith(f"VP_{pack_base}_VS_USBJjUSBX") and k.endswith((".Mode", ".Signal"))
+                (vp_match := _AZRTOS_USBX_VP_RE.match(k)) is not None
+                and _strip_pack_version(vp_match.group(1)) == pack_base
                 for k in self.raw_map
             )
-            checked = str(self.raw_map.get(f"{pack}.USBJjUSBX_Checked", "")).strip().lower()
-            if checked != "true" and not (has_vp and checked != "false"):
+            checked_values = [
+                str(v).strip().lower()
+                for k, v in self.raw_map.items()
+                if k.endswith(".USBJjUSBX_Checked")
+                and _strip_pack_version(k[: -len(".USBJjUSBX_Checked")]) == pack_base
+            ]
+            if "false" in checked_values:
                 continue
-            sw_param = str(self.raw_map.get(f"{pack}_SwParameter", "")).replace("\\:", ":")
+            if "true" not in checked_values and not has_vp:
+                continue
+            sw_param = ";".join(
+                str(v).replace("\\:", ":")
+                for k, v in self.raw_map.items()
+                if k.endswith("_SwParameter")
+                and _strip_pack_version(k[: -len("_SwParameter")]) == pack_base
+            )
             enabled_keys: list[str] = []
             for entry in sw_param.split(";"):
                 entry = entry.strip()
@@ -1367,7 +1424,7 @@ class USBParser(PeripheralParser):
         instance.
         """
         hw_names = sorted(
-            (name for name in usb_names if name not in self._MIDDLEWARE_IPS),
+            (name for name in usb_names if not is_usb_middleware_ip(name)),
             key=len,
             reverse=True,
         )
@@ -1377,7 +1434,7 @@ class USBParser(PeripheralParser):
         pin_modes: dict[str, list[str]] = defaultdict(list)
         for key, value in self.raw_map.items():
             pin, _, prop = key.rpartition(".")
-            if prop != "Mode" or pin in excluded_pins:
+            if prop != "Mode" or pin in excluded_pins or is_usb_middleware_ip(pin):
                 continue
             signal = str(self.raw_map.get(f"{pin}.Signal") or "").strip()
             if not signal:
@@ -1769,8 +1826,11 @@ class ThreadXParser(PeripheralParser):
         """
         for key, value in self.raw_map.items():
             if (
-                self._has_ioc_prefix(key, "THREADX")
-                or (self._ioc_key_startswith(key, "Mcu.IP") and value == "THREADX")
+                (self._ioc_root_startswith(key, "THREADX") and len(self._split_ioc_key(key)) > 1)
+                or (
+                    self._ioc_key_startswith(key, "Mcu.IP")
+                    and (value == "THREADX" or value.startswith("THREADX_"))
+                )
                 or key.endswith("AZRTOS_APP_MEM_ALLOCATION_METHOD")
             ):
                 self.config.threadx = True
@@ -1879,7 +1939,10 @@ class FreeRTOSParser(PeripheralParser):
         for key, value in self.raw_map.items():
             if (
                 (self._ioc_key_startswith(key, "Mcu.ThirdParty") and value.startswith(self._PACK))
-                or (self._ioc_key_startswith(key, "Mcu.IP") and value == "FREERTOS")
+                or (
+                    self._ioc_key_startswith(key, "Mcu.IP")
+                    and (value == "FREERTOS" or value.startswith("FREERTOS_"))
+                )
                 or (
                     self._ioc_root_startswith(key, "FREERTOS") and len(self._split_ioc_key(key)) > 1
                 )
@@ -1890,16 +1953,20 @@ class FreeRTOSParser(PeripheralParser):
 # --------------------------
 # 解析主流程 / Core Parsing Workflow
 # --------------------------
-def parse_ioc_file(ioc_path: str, context: str | None = None) -> dict[str, Any] | None:
+def parse_ioc_file(
+    ioc_path: str, context: str | None = None, project_dir: str | None = None
+) -> dict[str, Any] | None:
     """解析一个 .ioc 文件，返回清理后的配置结构；读取或解析失败时记录错误并返回 None。
     Parse one .ioc file and return the cleaned configuration; a read or parse failure is
     logged as an error and gives None.
 
     context 不为空时只保留全局设置和该 CubeMX 上下文（多核工程的一个核，如 CortexM7）拥有的
-    条目（见 filter_ioc_context()）；上下文不存在时记录错误并返回 None。
+    条目（见 filter_ioc_context()）；上下文不存在时记录错误并返回 None。project_dir 可选
+    覆盖 FreeRTOSConfig.h 的查找根目录（多核工程从核子目录而不是根目录 .ioc 所在目录查找）。
     With a non-empty context, only global settings and the entries owned by that CubeMX context
     (one core of a multicore project, such as CortexM7) are kept (see filter_ioc_context());
-    an unknown context is logged as an error and gives None.
+    an unknown context is logged as an error and gives None. project_dir optionally overrides
+    the project root where Core/Inc/FreeRTOSConfig.h is checked (core subproject for multicore).
 
     先读取时基（NVIC.TimeBaseIP、NVIC.TimeBase）和 GPIO，再运行各外设解析器；DMA 解析器最后
     运行，把 DMA 配置和开关挂到对应的外设实例下。之后去掉 CubeMX 不会为其生成 HAL 句柄的实例
@@ -1943,16 +2010,42 @@ def parse_ioc_file(ioc_path: str, context: str | None = None) -> dict[str, Any] 
             return None
 
     # 时基的特殊字段：单核文件写 NVIC.TimeBase*，多核文件按上下文分组写
-    # NVIC1.TimeBase*、NVIC2.TimeBase*；过滤后剩下的 NVIC 分组就是本上下文的。
+    # NVIC1.TimeBase*、NVIC2.TimeBase*；同一分组内成对读取 Source、IRQ 与 nvic_prefixes。
     # Timebase special fields parsing: a single-core file writes NVIC.TimeBase*, a
-    # multicore one writes NVIC1.TimeBase* and NVIC2.TimeBase* per context group;
-    # after filtering, the NVIC groups left are this context's.
+    # multicore one writes NVIC1.TimeBase* and NVIC2.TimeBase* per context group; read
+    # Source, IRQ and nvic_prefixes consistently from the selected group.
+    timebase_by_prefix: dict[str, dict[str, str]] = {}
     for key, value in raw_map.items():
-        if re.fullmatch(r"NVIC\d*\.TimeBaseIP", key):
-            config.timebase["Source"] = value
-        elif re.fullmatch(r"NVIC\d*\.TimeBase", key):
-            config.timebase["IRQ"] = value
-    nvic_prefixes = _context_nvic_groups(raw_map, context) if context else ["NVIC"]
+        if match_ip := re.fullmatch(r"(NVIC\d*)\.TimeBaseIP", key):
+            timebase_by_prefix.setdefault(match_ip.group(1), {})["Source"] = value
+        elif match_irq := re.fullmatch(r"(NVIC\d*)\.TimeBase", key):
+            timebase_by_prefix.setdefault(match_irq.group(1), {})["IRQ"] = value
+
+    if context:
+        context_groups = _context_nvic_groups(raw_map, context)
+        selected_prefix = next(
+            (prefix for prefix in context_groups if prefix in timebase_by_prefix),
+            next(reversed(timebase_by_prefix), None),
+        )
+        nvic_prefixes = context_groups
+    else:
+        complete_prefixes = [
+            prefix
+            for prefix, fields in timebase_by_prefix.items()
+            if "Source" in fields and "IRQ" in fields
+        ]
+        selected_prefix = (
+            complete_prefixes[-1] if complete_prefixes else next(reversed(timebase_by_prefix), None)
+        )
+        nvic_prefixes = [selected_prefix] if selected_prefix else ["NVIC"]
+
+    if selected_prefix:
+        selected_fields = timebase_by_prefix[selected_prefix]
+        if "Source" in selected_fields:
+            config.timebase["Source"] = selected_fields["Source"]
+        if "IRQ" in selected_fields:
+            config.timebase["IRQ"] = selected_fields["IRQ"]
+
     _check_timebase(raw_map, config.timebase, nvic_prefixes)
 
     # 创建全部解析器。
@@ -1994,7 +2087,7 @@ def parse_ioc_file(ioc_path: str, context: str | None = None) -> dict[str, Any] 
         _check_exti_nvic(raw_map, config.pin_registry, config.mcu_config.get("Family") or "")
         _check_peripheral_nvic(raw_map, config)
         _check_peripheral_modes(raw_map, config)
-        _check_os2_event_flags(raw_map, os.path.dirname(ioc_path))
+        _check_os2_event_flags(raw_map, project_dir or os.path.dirname(ioc_path))
         return config.clean_structure()
     except Exception as e:
         logging.error(tr(f"Parsing failed: {str(e)}", f"解析失败：{str(e)}"))
@@ -2099,10 +2192,30 @@ def _drop_ungenerated_instances(config: ConfigurationManager, raw_map: dict[str,
     is not generated by default).
     """
     enabled = {str(v).strip() for k, v in raw_map.items() if re.fullmatch(r"Mcu\.IP\d+", k)}
+    context_owned_ips = {ip for ips in _context_ip_names_by_context(raw_map).values() for ip in ips}
     functions = _init_functions(raw_map)
     for p_type, group in config.peripherals.items():
         for name in list(group):
-            if p_type == "USB" and name == "USBX" and group[name].get("Pack"):
+            if p_type == "USB" and is_usb_middleware_ip(name):
+                if name == "USBX" and group[name].get("Pack"):
+                    continue
+                entries = [e for e in functions.get(name, []) if e["generate"]]
+                if enabled and name not in enabled and name not in context_owned_ips:
+                    reason = tr(
+                        "it is not enabled in CubeMX (no Mcu.IP entry)",
+                        "CubeMX 中没有启用它（Mcu.IP 中没有它）",
+                    )
+                elif functions.get(name) and not entries:
+                    reason = tr(
+                        "Generate Code is off for it in the CubeMX Project Manager",
+                        "CubeMX 的 Project Manager 中取消了它的代码生成（Generate Code）",
+                    )
+                else:
+                    continue
+                del group[name]
+                logging.warning(
+                    tr(f"{name} is not generated: {reason}", f"{name} 不会生成：{reason}")
+                )
                 continue
             entries = [e for e in functions.get(name, []) if e["generate"]]
             if enabled and name not in enabled:
@@ -2215,9 +2328,15 @@ def _check_os2_event_flags(raw_map: dict[str, str], directory: str) -> None:
     directory is the project directory holding the .ioc file; a FreeRTOSConfig.h that does not
     exist yet, before CubeMX generated the code, gets the warning too.
     """
-    if raw_map.get("VP_FREERTOS_VS_CMSIS_V2.Mode") != "CMSIS_V2":
-        return
-    if raw_map.get("FREERTOS.INCLUDE_xTimerPendFunctionCall") != "0":
+    cmsis_v2_instances = {
+        match.group(1)
+        for k, v in raw_map.items()
+        if (match := re.fullmatch(r"VP_(FREERTOS(?:_\w+)?)_VS_CMSIS_V2\.Mode", k))
+        and v == "CMSIS_V2"
+    }
+    if not any(
+        raw_map.get(f"{inst}.INCLUDE_xTimerPendFunctionCall") == "0" for inst in cmsis_v2_instances
+    ):
         return
     config = "Core/Inc/FreeRTOSConfig.h"
     try:
@@ -2870,6 +2989,27 @@ def _filter_functionlistsort(value: str, context_name: str, all_contexts: set[st
     return ",".join(kept)
 
 
+_NON_EXCLUSIVE_PIN_IPS = frozenset(
+    {
+        "GPIO",
+        "RCC",
+        "SYS",
+        "DEBUG",
+        "PWR",
+        "RTC",
+        "DMA",
+        "BDMA",
+        "MDMA",
+        "GPDMA",
+        "HPDMA",
+        "LPDMA",
+        "NVIC",
+        "NVIC1",
+        "NVIC2",
+    }
+)
+
+
 def filter_ioc_context(raw_map: dict[str, str], context: str) -> dict[str, str]:
     """保留全局的 .ioc 设置和一个 CubeMX 上下文拥有的条目。
     Keep the global .ioc settings and the entries owned by one CubeMX context.
@@ -2908,7 +3048,27 @@ def filter_ioc_context(raw_map: dict[str, str], context: str) -> dict[str, str]:
     all_context_upper_ips = {
         owner: {name.upper() for name in names} for owner, names in all_context_ip_names.items()
     }
-    dotted_ips = sorted((name for name in ip_names if "." in name), key=len, reverse=True)
+    exclusive_pin_ips_by_ctx = {
+        owner: {
+            ip
+            for ip in owner_ips
+            if ip not in _NON_EXCLUSIVE_PIN_IPS
+            and not ip.startswith(("CORTEX", "SYS_"))
+            and "." not in ip
+        }
+        for owner, owner_ips in all_context_upper_ips.items()
+    }
+    dotted_prefixes = sorted(
+        {
+            candidate
+            for name in ip_names
+            if "." in name
+            for candidate in (name, _strip_pack_version(name))
+            if candidate
+        },
+        key=len,
+        reverse=True,
+    )
     nvic_groups = _context_nvic_groups(raw_map, context_name)
     all_contexts = {
         _ioc_context_name(value)
@@ -2933,8 +3093,18 @@ def filter_ioc_context(raw_map: dict[str, str], context: str) -> dict[str, str]:
                 continue
             if re.fullmatch(r"Mcu\.ThirdParty\d+", key):
                 pack_upper = str(value).strip().upper()
-                owned_by_any = any(pack_upper in names for names in all_context_upper_ips.values())
-                if not owned_by_any or pack_upper in upper_ip_names:
+                pack_base_upper = _strip_pack_version(str(value)).upper()
+                owned_by_any = any(
+                    pack_upper in names
+                    or pack_base_upper in {_strip_pack_version(n).upper() for n in names}
+                    for names in all_context_upper_ips.values()
+                )
+                context_base_ips = {_strip_pack_version(n).upper() for n in upper_ip_names}
+                if (
+                    not owned_by_any
+                    or pack_upper in upper_ip_names
+                    or pack_base_upper in context_base_ips
+                ):
                     kept[key] = value
                 continue
             kept[key] = value
@@ -2955,12 +3125,17 @@ def filter_ioc_context(raw_map: dict[str, str], context: str) -> dict[str, str]:
             kept[key] = value
             continue
 
-        # 共享外设条目（SH.*）两个核的解析器都要读：TIM 通道模式、DAC 组和共享的 GPIO
-        # 外部中断线都写在这里，丢掉会把 TIM 输入捕获通道误判成 PWM 通道。
-        # The shared entries (SH.*) are read by both cores' parsers: the TIM channel
-        # modes, the DAC groups and the shared GPIO external interrupt lines live
-        # here, and dropping them misjudges a TIM input capture channel as PWM.
+        # 共享外设条目（SH.*）保留 TIM 通道模式和共享 EXTI 线等，但 SH.COMP_DAC* 按核拥有的 DAC 过滤，
+        # 避免跨核凭空推导 DAC1 并触发假警告或代码泄漏。
+        # Shared entries (SH.*) keep TIM channel modes and shared EXTI lines, while SH.COMP_DAC*
+        # follows DAC ownership so another core does not synthesize DAC1 or warn falsely.
         if prefix == "SH":
+            dac_match = re.match(r"^SH\.COMP_DAC(\d{1,2})_group\.(?:\d+|ConfNb)$", key)
+            if dac_match:
+                digits = dac_match.group(1)
+                dac_name = "DAC" if len(digits) == 1 else f"DAC{digits[0]}"
+                if dac_name not in upper_ip_names:
+                    continue
             kept[key] = value
             continue
 
@@ -2982,41 +3157,77 @@ def filter_ioc_context(raw_map: dict[str, str], context: str) -> dict[str, str]:
             if _ioc_context_name(value) in aliases or value.strip().lower() == "free":
                 kept[key] = value
             continue
-        # 端口号到 Z：Nucleo 板上有 L 以后的端口（如 PL0），丢掉会少引脚配置。
+        # 端口号到 Z：Nucleo 板上有 L 以后的端口（如 PL0），丢掉会少引脚配置。没有
+        # PinAttribute/ContextOwner 时保留 GPIO/EXTI，但如果 Signal 明确属于另一核独有的具体外设
+        # IP（如 PD12.Signal=I2C4_SCL 且 I2C4 归另一核），则不泄漏给非归属核。
         # Port letters up to Z: Nucleo boards carry ports beyond L (PL0 for one),
-        # and dropping them loses pin configuration.
+        # and dropping them loses pin configuration. Pins without PinAttribute/ContextOwner keep
+        # GPIO/EXTI, while alternate-function signals owned exclusively by another core's
+        # peripheral IP are excluded from this context.
         if "." in key and re.match(r"^P[A-Z]\d+", prefix):
             owner = raw_map.get(f"{prefix}.PinAttribute") or raw_map.get(f"{prefix}.ContextOwner")
+            if owner is not None:
+                if _ioc_context_name(owner) in aliases or owner.strip().lower() == "free":
+                    kept[key] = value
+                continue
+            pin_signal = str(raw_map.get(f"{prefix}.Signal") or "").strip().upper()
             if (
-                owner is None
-                or _ioc_context_name(owner) in aliases
-                or owner.strip().lower() == "free"
+                pin_signal
+                and not pin_signal.startswith(("GPIO_", "GPXTI"))
+                and pin_signal != "EVENTOUT"
             ):
-                kept[key] = value
+                sig_owners = [
+                    (len(ip), owner_ctx)
+                    for owner_ctx, owner_ips in exclusive_pin_ips_by_ctx.items()
+                    for ip in owner_ips
+                    if pin_signal == ip or pin_signal.startswith(f"{ip}_")
+                ]
+                if sig_owners:
+                    longest = max(length for length, _ in sig_owners)
+                    if normalized_context not in {
+                        owner_ctx for length, owner_ctx in sig_owners if length == longest
+                    }:
+                        continue
+            kept[key] = value
             continue
 
-        # 虚拟引脚归给 IP 列表拥有最长匹配信号前缀的上下文（如 SYS 与 SYS_M4）。
+        # 虚拟引脚归给 IP 列表拥有最长匹配信号前缀的上下文（如 SYS 与 SYS_M4），
+        # 使用完整包前缀以支持带点号的第三方扩展包（如 VP_STMicroelectronics.X-CUBE-AZRTOS-*）。
         # Virtual pins go to the context whose IP list owns the longest matching signal
-        # prefix (for example SYS versus SYS_M4).
-        if upper_prefix.startswith("VP_"):
-            signal = upper_prefix[3:].replace("_", "").replace("-", "")
+        # prefix (for example SYS versus SYS_M4), preserving dots for third-party pack prefixes.
+        if key.upper().startswith("VP_") and "." in key:
+            vp_name = key.rpartition(".")[0].upper()
+            signal = vp_name[3:].replace("_", "").replace("-", "").replace(".", "")
             owners = []
             for owner, owner_ip_names in all_context_ip_names.items():
                 for ip_name in owner_ip_names:
-                    normalized_ip = (
-                        str(ip_name).replace("_", "").replace("-", "").replace("+", "PLUS").upper()
-                    )
-                    if normalized_ip and signal.startswith(normalized_ip):
-                        owners.append((len(normalized_ip), owner))
+                    candidates = [ip_name]
+                    if "." in ip_name:
+                        base_ip = _strip_pack_version(ip_name)
+                        if base_ip and base_ip != ip_name:
+                            candidates.append(base_ip)
+                    for candidate in candidates:
+                        normalized_ip = (
+                            str(candidate)
+                            .replace("_", "")
+                            .replace("-", "")
+                            .replace(".", "")
+                            .replace("+", "PLUS")
+                            .upper()
+                        )
+                        if normalized_ip and signal.startswith(normalized_ip):
+                            owners.append((len(normalized_ip), owner))
             if owners:
                 longest = max(length for length, _ in owners)
                 if normalized_context in {owner for length, owner in owners if length == longest}:
                     kept[key] = value
-            elif any(alias.replace("_", "") in upper_prefix.replace("_", "") for alias in aliases):
+            elif any(alias.replace("_", "") in vp_name.replace("_", "") for alias in aliases):
                 kept[key] = value
             continue
 
-        if dotted_ips and any(key.startswith((f"{dip}.", f"{dip}_")) for dip in dotted_ips):
+        if dotted_prefixes and any(
+            key.startswith((f"{dip}.", f"{dip}_")) for dip in dotted_prefixes
+        ):
             kept[key] = value
             continue
 
@@ -3187,6 +3398,46 @@ def _format_peripheral_config(p_type: str, config: dict) -> str:
 # --------------------------
 # 工程入口 / Project Entry
 # --------------------------
+def _resolve_context_project_dir(directory: str, context: str) -> str | None:
+    """按上下文名定位多核工程的核子目录（优先读 .mxproject 映射，再退回根目录别名；须含 Core/）。
+    Locate a multicore context subproject directory (via .mxproject first, then root aliases;
+    must contain Core/), or return None if absent.
+    """
+    normalized = _ioc_context_name(context)
+    try:
+        from libxr.config_cubemx_project import (
+            LayoutAmbiguityError,
+            _project_dirs_for_context,
+            _read_mxproject_context_paths,
+        )
+
+        context_paths = _read_mxproject_context_paths(directory)
+        candidates_mx = _project_dirs_for_context(
+            directory, {"name": context, "normalized": normalized}, context_paths
+        )
+        if len(candidates_mx) == 1:
+            return next(iter(candidates_mx))
+    except (LayoutAmbiguityError, OSError, ValueError):
+        pass
+
+    candidates: list[str] = [str(context).strip()]
+    if normalized.startswith("CORTEXM"):
+        core = normalized[len("CORTEXM") :]
+        candidates.extend([f"CM{core}", f"CortexM{core}", f"Cortex_M{core}", f"M{core}"])
+    else:
+        candidates.append(normalized)
+    candidate_lowers = {c.lower() for c in candidates if c}
+    try:
+        entries = sorted(os.listdir(directory))
+    except OSError:
+        return None
+    for entry in entries:
+        sub = os.path.join(directory, entry)
+        if entry.lower() in candidate_lowers and os.path.isdir(os.path.join(sub, "Core")):
+            return sub
+    return None
+
+
 def parse_project(
     directory: str, output: str | None = None, summary: bool = True, context: str | None = None
 ) -> None:
@@ -3222,7 +3473,10 @@ def parse_project(
 
     ioc_file = ioc_files[0]
     logging.info(tr(f"Processing {ioc_file}...", f"正在处理 {ioc_file}……"))
-    config_data = parse_ioc_file(os.path.join(directory, ioc_file), context)
+    target_project_dir = _resolve_context_project_dir(directory, context) if context else None
+    config_data = parse_ioc_file(
+        os.path.join(directory, ioc_file), context, project_dir=target_project_dir
+    )
     if config_data:
         # libxr gen 在生成文件的说明中写出 .ioc 文件名和摘要；LibXR.CMake 比对摘要。
         # libxr gen names the .ioc file and its digest in the notice of the files it generates;

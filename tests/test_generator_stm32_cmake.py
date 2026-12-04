@@ -1235,6 +1235,276 @@ class MulticoreProjectRoot(TestCase):
                 cmake_text,
             )
 
+    def test_multicore_xrobot_modules_dir_defaults_to_root_and_heals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Middlewares" / "Third_Party" / "LibXR").mkdir(parents=True)
+            (root / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+            (root / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+            cm7 = root / "CM7"
+            (cm7 / "Core" / "Inc").mkdir(parents=True)
+            (cm7 / "User").mkdir()
+            (cm7 / "User" / "app_main.cpp").write_text(
+                '#include "xrobot_main.hpp"\n', encoding="utf-8"
+            )
+            (cm7 / "CMakeLists.txt").write_text("project(CM7)\n", encoding="utf-8")
+            # 1. 全新多核工程根目录尚未生成 Modules/，也应写 ../Modules。
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            cmake_file = cm7 / "cmake" / "LibXR.CMake"
+            self.assertIn(
+                'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                cmake_file.read_text(encoding="utf-8"),
+            )
+            # 2. 旧版误写入单核默认 ${CMAKE_CURRENT_SOURCE_DIR}/Modules 时，重跑 sync/integrate 自动自愈。
+            cmake_file.write_text(
+                cmake_file.read_text(encoding="utf-8").replace(
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            self.assertIn(
+                'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                cmake_file.read_text(encoding="utf-8"),
+            )
+            # 3. 用户自定义路径保持不被覆盖；核自带 Modules/ 时不指向 ../Modules。
+            cmake_file.write_text(
+                cmake_file.read_text(encoding="utf-8").replace(
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")',
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/CustomModules")',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            self.assertIn("CustomModules", cmake_file.read_text(encoding="utf-8"))
+            # 4. 核自带 Modules/ 时，即使有单核默认路径也不改写成 ../Modules。
+            (cm7 / "Modules").mkdir()
+            cmake_file.write_text(
+                cmake_file.read_text(encoding="utf-8").replace(
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/CustomModules")',
+                    'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="INFO"):
+                stm32_cmake.integrate(str(cm7), project_root=str(root))
+            self.assertIn(
+                'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")',
+                cmake_file.read_text(encoding="utf-8"),
+            )
+
+    def test_follow_xrobot_choice_preserves_cache_if_and_multiple_sets(self):
+        multicore_line = 'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Modules")'
+        # 1. 带 CACHE PATH 等额外参数的 set() 必须完整保留，不能被替换掉缓存语义。
+        cached = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules" CACHE PATH "mod dir")\n'
+        )
+        self.assertEqual(stm32_cmake._follow_xrobot_choice(cached, True, multicore_line), cached)
+        # 2. 嵌在 if() 条件块内的 set() 不得删除条件块或同块内的其他设置。
+        conditional = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            "if(USE_BOARD_MODULES)\n"
+            '  set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "  set(MY_BOARD_OPTION ON)\n"
+            "endif()\n"
+        )
+        res_cond = stm32_cmake._follow_xrobot_choice(conditional, True, multicore_line)
+        self.assertIn("if(USE_BOARD_MODULES)", res_cond)
+        self.assertIn("set(MY_BOARD_OPTION ON)", res_cond)
+        self.assertEqual(res_cond, conditional)
+        # 3. 多处出现 set(XROBOT_MODULES_DIR ...) 时不自动改写。
+        multi = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OtherModules")\n'
+        )
+        self.assertEqual(stm32_cmake._follow_xrobot_choice(multi, True, multicore_line), multi)
+        # 4. 唯一的顶层两参数默认 set() 仅替换路径参数。
+        unique_top = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules") # default\n'
+        )
+        with self.assertLogs(level="INFO"):
+            healed = stm32_cmake._follow_xrobot_choice(unique_top, True, multicore_line)
+        self.assertIn(multicore_line, healed)
+        self.assertIn("# default", healed)
+        # 5. 条件块中带引号或方括号的变量名（"XROBOT_MODULES_DIR" / [[XROBOT_MODULES_DIR]]）同样计入唯一性。
+        quoted_conflict = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set("XROBOT_MODULES_DIR" "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        self.assertEqual(
+            stm32_cmake._follow_xrobot_choice(quoted_conflict, True, multicore_line),
+            quoted_conflict,
+        )
+        bracket_conflict = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set([[XROBOT_MODULES_DIR]] "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        self.assertEqual(
+            stm32_cmake._follow_xrobot_choice(bracket_conflict, True, multicore_line),
+            bracket_conflict,
+        )
+        # 6. 多行方括号参数（[=[\n...]=]）与双引号反斜杠续行（"...\n..."）同样计入唯一性。
+        multiline_bracket = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set([=[\nXROBOT_MODULES_DIR]=] "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        self.assertEqual(
+            stm32_cmake._follow_xrobot_choice(multiline_bracket, True, multicore_line),
+            multiline_bracket,
+        )
+        multiline_quoted = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set("XROBOT_\\\nMODULES_DIR" "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        self.assertEqual(
+            stm32_cmake._follow_xrobot_choice(multiline_quoted, True, multicore_line),
+            multiline_quoted,
+        )
+        # 7. 行尾偶数个反斜杠是字面反斜杠 + 换行而非续行，不误判成 XROBOT_MODULES_DIR（LF 与 CRLF）。
+        for nl in ("\n", "\r\n"):
+            even_backslash = (
+                f"set(LIBXR_SYSTEM FreeRTOS){nl}"
+                f"set(LIBXR_DRIVER st){nl}"
+                f'set(XROBOT_MODULES_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/Modules"){nl}'
+                f"if(BOARD_EXTRA){nl}"
+                f'  set("XROBOT_\\\\{nl}MODULES_DIR" "${{CMAKE_CURRENT_SOURCE_DIR}}/BoardModules"){nl}'
+                f"endif(){nl}"
+            )
+            with self.assertLogs(level="INFO"):
+                healed_even = stm32_cmake._follow_xrobot_choice(
+                    even_backslash, True, multicore_line
+                )
+            self.assertIn(multicore_line, healed_even)
+        # 8. 未加引号参数中的 CMake 转义（如 XROBOT\_MODULES_DIR）同样计入唯一性。
+        unquoted_escape = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set(XROBOT\\_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        self.assertEqual(
+            stm32_cmake._follow_xrobot_choice(unquoted_escape, True, multicore_line),
+            unquoted_escape,
+        )
+        # 9. 未加引号分号列表展开（XROBOT_MODULES_DIR;BoardModules）同样设置该变量，保留\; 字面语义。
+        semicolon_list = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set(XROBOT_MODULES_DIR;BoardModules "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        self.assertEqual(
+            stm32_cmake._follow_xrobot_choice(semicolon_list, True, multicore_line),
+            semicolon_list,
+        )
+        escaped_semicolon = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set(XROBOT_MODULES_DIR\\;BoardModules "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        with self.assertLogs(level="INFO"):
+            healed_esc_semi = stm32_cmake._follow_xrobot_choice(
+                escaped_semicolon, True, multicore_line
+            )
+        self.assertIn(multicore_line, healed_esc_semi)
+        # 10. 前导空列表项（;XROBOT_MODULES_DIR 或 ; XROBOT_MODULES_DIR）会设置该变量，引号空串 "" 不会。
+        for leading_semi in (
+            '  set(;XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n',
+            '  set(; XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n',
+        ):
+            semi_block = (
+                "set(LIBXR_SYSTEM FreeRTOS)\n"
+                "set(LIBXR_DRIVER st)\n"
+                'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+                "if(BOARD_EXTRA)\n"
+                f"{leading_semi}"
+                "endif()\n"
+            )
+            self.assertEqual(
+                stm32_cmake._follow_xrobot_choice(semi_block, True, multicore_line),
+                semi_block,
+            )
+        quoted_empty = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set("" XROBOT_MODULES_DIR)\n'
+            "endif()\n"
+        )
+        with self.assertLogs(level="INFO"):
+            healed_quoted_empty = stm32_cmake._follow_xrobot_choice(
+                quoted_empty, True, multicore_line
+            )
+        self.assertIn(multicore_line, healed_quoted_empty)
+        # 11. set(${MODULES_VAR} ...) 这类含动态变量展开的 set() 存在时跳过自动迁移。
+        dynamic_target = (
+            "set(LIBXR_SYSTEM FreeRTOS)\n"
+            "set(LIBXR_DRIVER st)\n"
+            "set(MODULES_VAR XROBOT_MODULES_DIR)\n"
+            'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+            "if(BOARD_EXTRA)\n"
+            '  set(${MODULES_VAR} "${CMAKE_CURRENT_SOURCE_DIR}/BoardModules")\n'
+            "endif()\n"
+        )
+        self.assertEqual(
+            stm32_cmake._follow_xrobot_choice(dynamic_target, True, multicore_line),
+            dynamic_target,
+        )
+        # 12. 双引号反斜杠续行拆开 ${...} / $ENV{...} / $CACHE{...} 时也须按动态变量拦截（LF 与 CRLF）。
+        for nl in ("\n", "\r\n"):
+            for expr in (
+                f'"$\\{nl}{{MODULES_VAR}}"',
+                f'"$E\\{nl}NV{{MODULES_VAR}}"',
+                f'"$C\\{nl}ACHE{{MODULES_VAR}}"',
+            ):
+                with self.subTest(nl=repr(nl), expr=expr):
+                    continued_dynamic = (
+                        "set(LIBXR_SYSTEM FreeRTOS)\n"
+                        "set(LIBXR_DRIVER st)\n"
+                        'set(XROBOT_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Modules")\n'
+                        "if(BOARD_EXTRA)\n"
+                        f'  set({expr} "${{CMAKE_CURRENT_SOURCE_DIR}}/BoardModules")\n'
+                        "endif()\n"
+                    )
+                    self.assertEqual(
+                        stm32_cmake._follow_xrobot_choice(continued_dynamic, True, multicore_line),
+                        continued_dynamic,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

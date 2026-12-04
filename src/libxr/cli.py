@@ -129,6 +129,14 @@ def _mspm0_parse(args: argparse.Namespace) -> None:
     """
     from libxr.peripheral_analyzer_mspm0 import parse_project
 
+    if getattr(args, "context", ""):
+        logging.error(
+            tr(
+                "--context is only supported for STM32 CubeMX projects",
+                "--context 仅支持 STM32 CubeMX 工程",
+            )
+        )
+        sys.exit(1)
     parse_project(args.directory, args.output)
 
 
@@ -163,6 +171,14 @@ def _hpm_parse(args: argparse.Namespace) -> None:
     """
     from libxr.peripheral_analyzer_hpm import parse_project
 
+    if getattr(args, "context", ""):
+        logging.error(
+            tr(
+                "--context is only supported for STM32 CubeMX projects",
+                "--context 仅支持 STM32 CubeMX 工程",
+            )
+        )
+        sys.exit(1)
     parse_project(args.directory, args.output)
 
 
