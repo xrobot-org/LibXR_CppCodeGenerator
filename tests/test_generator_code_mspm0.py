@@ -717,9 +717,46 @@ class Generation(MSPM0TestCase):
             root, lambda data: data["GPIO"].update(timebase=data["GPIO"].pop("USER_LED_1"))
         )
         self.assertIn(
-            "The generated code uses these GPIO names for something else: timebase",
+            "GPIO name timebase collides with a name the generated code uses",
             self.failure(root),
         )
+
+    def test_driverlib_and_sysconfig_macros_are_rejected(self):
+        root, _code = self.generate("g3507")
+        for bad in (
+            "DL_GPIO_PIN_0",
+            "SYSCFG_DL_init",
+            "IOMUX_PINCM1",
+            "CPUCLK_FREQ",
+            "UART_0_INST",
+            "POWER_STARTUP_DELAY",
+        ):
+            with self.subTest(name=bad):
+                generator.initialize_registry(False)
+                generator.reset_settings()
+                self.project_yaml(
+                    root,
+                    lambda data, target=bad: data["GPIO"].update({target: data["GPIO"]["LED1"]}),
+                )
+                msg = self.failure(root)
+                self.assertIn(f"GPIO name {bad}", msg)
+                # 还原测试键，以免后续 subTest 带入上一个坏名字
+                # Restore the original YAML state before the next subtest.
+                self.project_yaml(root, lambda data, target=bad: data["GPIO"].pop(target))
+
+    def test_long_syscfg_path_notice_wraps_within_90_columns(self):
+        root, _code = self.generate("g3507")
+        long_syscfg = "very/deep/nested/configuration/folder/board_v2_controller_rev3.syscfg"
+        self.project_yaml(root, lambda data: data.update(Syscfg=long_syscfg))
+        code = self.regenerate(root)
+        notice_lines = []
+        for line in code.splitlines():
+            if not line.startswith("//"):
+                break
+            notice_lines.append(line)
+        self.assertGreaterEqual(len(notice_lines), 3)
+        for line in notice_lines[1:]:
+            self.assertLessEqual(len(line), 90, msg=f"Notice line too long: {line!r}")
 
     def test_power_manager_is_generated_always_and_registered_only_with_xrobot(self):
         # power_manager 对象总是生成，登记只在使用 XRobot 时；GPIO 不能再叫 power_manager。

@@ -23,8 +23,10 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import re
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -499,50 +501,70 @@ def main() -> None:
         parser.error(
             "give --st-data, --sysconfig with --mspm0-sdk, or --hpm-datasheet with --hpm-sdk"
         )
-    if args.st_data is not None:
-        # 先清掉旧的分片，不留下已经不存在的系列。
-        # Remove the old shards first, so no series that no longer exists stays.
-        for old in args.output.glob("stm32*.json.gz"):
-            old.unlink()
-        index, shards = build_stm32(args.st_data)
-        write_gzip_json(args.output / "stm32.json.gz", index)
-        for shard, sets in shards.items():
-            write_gzip_json(args.output / f"stm32-{shard}.json.gz", sets)
-        (args.output / "LICENSE-ST.txt").write_bytes((args.st_data / "LICENSE").read_bytes())
-    if args.sysconfig is not None:
-        for old in ("mspm0.json.gz", "mspm0_boards.json", "LICENSE-TI-BOARDS.txt"):
-            (args.output / old).unlink(missing_ok=True)
-        write_gzip_json(args.output / "mspm0.json.gz", build_mspm0(args.sysconfig))
-        boards = {
-            "source": {
-                "vendor": "Texas Instruments",
-                "dataset": "MSPM0 SDK source/ti/boards/.meta",
-                "commit": git_commit(args.mspm0_sdk),
-                "license": "BSD-3-Clause",
-            },
-            "boards": read_boards(args.mspm0_sdk),
-        }
-        (args.output / "mspm0_boards.json").write_text(
-            json.dumps(boards, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
-        )
-        (args.output / "LICENSE-TI-BOARDS.txt").write_text(
-            board_license(args.mspm0_sdk), encoding="utf-8", newline="\n"
-        )
-        # 许可证原文随数据分发。TI 的文件不是 UTF-8，转成 UTF-8 写出。
-        # The license texts are distributed with the data. TI's file is not UTF-8; it is written
-        # as UTF-8.
-        ti_bytes = (args.sysconfig / "dist" / "license.txt").read_bytes()
-        ti_text = ti_bytes.decode("cp1252").replace("\r\n", "\n")
-        (args.output / "LICENSE-TI.txt").write_text(ti_text, encoding="utf-8", newline="\n")
-    if args.hpm_sdk is not None:
-        (args.output / "hpm.json.gz").unlink(missing_ok=True)
-        write_gzip_json(
-            args.output / "hpm.json.gz",
-            build_hpm(args.hpm_sdk, args.hpm_datasheet, args.hpm_series),
-        )
-        # SDK 的许可证原文随数据分发。
-        # The SDK's license text is distributed with the data.
-        (args.output / "LICENSE-HPM.txt").write_bytes((args.hpm_sdk / "LICENSE").read_bytes())
+    obsolete_paths: list[Path] = []
+    with tempfile.TemporaryDirectory(dir=args.output) as tmp_dir:
+        staging = Path(tmp_dir)
+        written_names: set[str] = set()
+        if args.st_data is not None:
+            obsolete_paths.extend(args.output.glob("stm32*.json.gz"))
+            obsolete_paths.append(args.output / "LICENSE-ST.txt")
+            index, shards = build_stm32(args.st_data)
+            write_gzip_json(staging / "stm32.json.gz", index)
+            written_names.add("stm32.json.gz")
+            for shard, sets in shards.items():
+                name = f"stm32-{shard}.json.gz"
+                write_gzip_json(staging / name, sets)
+                written_names.add(name)
+            (staging / "LICENSE-ST.txt").write_bytes((args.st_data / "LICENSE").read_bytes())
+            written_names.add("LICENSE-ST.txt")
+        if args.sysconfig is not None:
+            mspm0_files = (
+                "mspm0.json.gz",
+                "mspm0_boards.json",
+                "LICENSE-TI-BOARDS.txt",
+                "LICENSE-TI.txt",
+            )
+            obsolete_paths.extend(args.output / name for name in mspm0_files)
+            write_gzip_json(staging / "mspm0.json.gz", build_mspm0(args.sysconfig))
+            boards = {
+                "source": {
+                    "vendor": "Texas Instruments",
+                    "dataset": "MSPM0 SDK source/ti/boards/.meta",
+                    "commit": git_commit(args.mspm0_sdk),
+                    "license": "BSD-3-Clause",
+                },
+                "boards": read_boards(args.mspm0_sdk),
+            }
+            (staging / "mspm0_boards.json").write_text(
+                json.dumps(boards, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+            )
+            (staging / "LICENSE-TI-BOARDS.txt").write_text(
+                board_license(args.mspm0_sdk), encoding="utf-8", newline="\n"
+            )
+            # 许可证原文随数据分发。TI 的文件不是 UTF-8，转成 UTF-8 写出。
+            # The license texts are distributed with the data. TI's file is not UTF-8; it is written
+            # as UTF-8.
+            ti_bytes = (args.sysconfig / "dist" / "license.txt").read_bytes()
+            ti_text = ti_bytes.decode("cp1252").replace("\r\n", "\n")
+            (staging / "LICENSE-TI.txt").write_text(ti_text, encoding="utf-8", newline="\n")
+            written_names.update(mspm0_files)
+        if args.hpm_sdk is not None:
+            hpm_files = ("hpm.json.gz", "LICENSE-HPM.txt")
+            obsolete_paths.extend(args.output / name for name in hpm_files)
+            write_gzip_json(
+                staging / "hpm.json.gz",
+                build_hpm(args.hpm_sdk, args.hpm_datasheet, args.hpm_series),
+            )
+            # SDK 的许可证原文随数据分发。
+            # The SDK's license text is distributed with the data.
+            (staging / "LICENSE-HPM.txt").write_bytes((args.hpm_sdk / "LICENSE").read_bytes())
+            written_names.update(hpm_files)
+
+        for staged in sorted(staging.iterdir()):
+            os.replace(staged, args.output / staged.name)
+        for old in obsolete_paths:
+            if old.name not in written_names:
+                old.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import yaml
@@ -706,6 +707,7 @@ CPP_KEYWORDS = frozenset(
 
 # CMSIS/HAL 的对象式宏；与之同名的 GPIO 对象名会被预处理器展开。
 # Object-like CMSIS/HAL macros a GPIO object name would be expanded into.
+CPP_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 _CMSIS_INSTANCE_MACRO = re.compile(
     r"GPIO[A-Z]|(?:ADC|DAC|TIM|LPTIM|HRTIM|SPI|I2S|I2C|I3C|USART|UART|LPUART|"
     r"CAN|FDCAN|DMA|BDMA|GPDMA|HPDMA|LPDMA|MDMA|DMAMUX|DMA2D|SAI|SDMMC|SDIO|"
@@ -716,6 +718,23 @@ _CMSIS_INSTANCE_MACRO = re.compile(
     r"ICACHE|DCACHE|GTZC|VREFBUF|CORDIC|FMAC|JPEG|RAMCFG|OTFDEC|IPCC|HSEM)\d*"
 )
 _HAL_MACROS = frozenset({"NULL", "UNUSED", "UID_BASE"})
+_CPP_SIMPLE_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _escape_cpp_string(value: str) -> str:
+    """把 Python 字符串完整转义为 C++ 双引号字符串字面量正文，控制字符写八进制避免与后续十六进制字母粘连。
+    Escape a Python string for C++ double-quoted literal output using fixed-width octal escapes
+    for other control characters so trailing hex digits stay separate.
+    """
+    out: list[str] = []
+    for ch in value:
+        if ch in _CPP_SIMPLE_ESCAPES:
+            out.append(_CPP_SIMPLE_ESCAPES[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\{ord(ch):03o}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _gpio_object_name(port: str, gpio_data: dict) -> str:
@@ -727,18 +746,55 @@ def _gpio_object_name(port: str, gpio_data: dict) -> str:
     return _sanitize_cpp_identifier(gpio_data.get("Label", "") or port)
 
 
-def overused_names(names, generated_code: str, use_xrobot: bool) -> list[str]:
-    """names 中在生成代码里出现次数超过声明（加 --xrobot 时的 XR_REGISTER 行）的名字：它们与
-    生成代码用到的其他名字相同。注释和字符串里的不算；各平台的 GPIO 名字检查共用。
-    The names among names that occur in the generated code more often than their declaration
-    (plus the XR_REGISTER line with --xrobot): they equal another name the generated code uses.
-    Comments and strings do not count; the GPIO name checks of every platform share this.
+def cpp_name_problem(name: str) -> str:
+    """C++ 对象名因语法、关键字或保留标识符规则而不能用的原因；可用时为空串。
+    Why a C++ object name cannot be used by language rules (invalid identifier, keyword, or
+    reserved identifier); empty when usable.
+    """
+    if not CPP_IDENTIFIER.fullmatch(name):
+        return tr("is not a valid C++ identifier", "不是合法的 C++ 标识符")
+    if name in CPP_KEYWORDS:
+        return tr("is a C++ keyword", "是 C++ 关键字")
+    if "__" in name or re.match(r"_[A-Z]", name) or name == "main":
+        return tr("is a reserved C++ identifier", "是 C++ 保留标识符")
+    return ""
+
+
+def gpio_name_problems(
+    entries: list[tuple[str, str]],
+    generated_code: str,
+    use_xrobot: bool,
+    *,
+    vendor_problem: Callable[[str], str] | None = None,
+    existing_objects: dict[str, str] | None = None,
+) -> list[str]:
+    """统一检查各平台 GPIO 对象名是否非法、冲突于语言/SDK 宏、已有对象或生成代码中的其他名字。
+    Check across platforms whether any GPIO object name breaks C++ identifier rules or collides
+    with vendor macros, an existing object, or another name the generated code uses.
     """
     counts: dict[str, int] = {}
     for occurrence in identifier_occurrences(generated_code):
         counts[occurrence.text] = counts.get(occurrence.text, 0) + 1
     expected_uses = 2 if use_xrobot else 1
-    return [name for name in names if counts.get(name, 0) > expected_uses]
+    problems: list[str] = []
+    for name, where in entries:
+        problem = cpp_name_problem(name)
+        if not problem and vendor_problem is not None:
+            problem = vendor_problem(name)
+        if not problem and existing_objects and name in existing_objects:
+            kind = existing_objects[name]
+            problem = tr(
+                f"is already used by the {kind} object",
+                f"已被 {kind} 对象使用",
+            )
+        if not problem and counts.get(name, 0) > expected_uses:
+            problem = tr(
+                "collides with a name the generated code uses",
+                "与生成代码使用的名字冲突",
+            )
+        if problem:
+            problems.append(f"{where} {problem}")
+    return problems
 
 
 def check_gpio_names(project_data: dict, generated_code: str, use_xrobot: bool) -> None:
@@ -759,47 +815,38 @@ def check_gpio_names(project_data: dict, generated_code: str, use_xrobot: bool) 
     """
     gpio = project_data.get("GPIO", {})
     label_macros = {}
-    for data in gpio.values():
+    entries = []
+    for port, data in gpio.items():
         label = data.get("Label", "")
         if label:
             for suffix in ("_Pin", "_GPIO_Port", "_EXTI_IRQn"):
                 label_macros[f"{label}{suffix}"] = label
-    counts = {}
-    for occurrence in identifier_occurrences(generated_code):
-        counts[occurrence.text] = counts.get(occurrence.text, 0) + 1
-    # 声明处出现一次，启用 --xrobot 时 XR_REGISTER 行再出现一次。
-    # Declaration, plus the XR_REGISTER line with --xrobot.
-    expected_uses = 2 if use_xrobot else 1
-    problems = []
-    for port, data in gpio.items():
         name = _gpio_object_name(port, data)
         pin = port.split("-")[0]
-        where = tr(f"GPIO object '{name}' (pin {pin})", f"GPIO 对象 '{name}'（引脚 {pin}）")
-        if name in CPP_KEYWORDS:
-            problems.append(tr(f"{where} is a C++ keyword", f"{where}是 C++ 关键字"))
-        elif "__" in name or re.match(r"_[A-Z]", name):
-            problems.append(
-                tr(f"{where} is a reserved C++ identifier", f"{where}是 C++ 保留标识符")
-            )
-        elif name in label_macros:
+        entries.append(
+            (name, tr(f"GPIO object '{name}' (pin {pin})", f"GPIO 对象 '{name}'（引脚 {pin}）"))
+        )
+
+    def _stm32_vendor_problem(name: str) -> str:
+        """STM32 厂商宏、中断名及由其他引脚标签派生宏的重名检查；可用时返回空串。
+        Check whether a GPIO name collides with a CubeMX label macro or STM32 CMSIS/HAL macro.
+        """
+        if name in label_macros:
             label = label_macros[name]
-            problems.append(
-                tr(
-                    f"{where} is the CubeMX macro of GPIO label '{label}'",
-                    f"{where}是 GPIO 标签 '{label}' 的 CubeMX 宏",
-                )
+            return tr(
+                f"is the CubeMX macro of GPIO label '{label}'",
+                f"是 GPIO 标签 '{label}' 的 CubeMX 宏",
             )
-        elif name in _HAL_MACROS or name.endswith("_IRQn") or _CMSIS_INSTANCE_MACRO.fullmatch(name):
-            problems.append(
-                tr(f"{where} is a CMSIS/HAL macro or IRQ name", f"{where}是 CMSIS/HAL 宏或 IRQ 名")
-            )
-        elif counts.get(name, 0) > expected_uses:
-            problems.append(
-                tr(
-                    f"{where} collides with a name the generated code uses",
-                    f"{where}与生成代码使用的名字冲突",
-                )
-            )
+        if name in _HAL_MACROS or name.endswith("_IRQn") or _CMSIS_INSTANCE_MACRO.fullmatch(name):
+            return tr("is a CMSIS/HAL macro or IRQ name", "是 CMSIS/HAL 宏或 IRQ 名")
+        return ""
+
+    problems = gpio_name_problems(
+        entries,
+        generated_code,
+        use_xrobot,
+        vendor_problem=_stm32_vendor_problem,
+    )
     if problems:
         raise ValueError(
             tr(
@@ -3053,7 +3100,7 @@ class PeripheralFactory:
             # 各路 CDC。
             # A set interface names both the control and the data interface; the host tells the
             # CDCs that share VID:PID apart by it.
-            interface = cdc["interface"].replace('"', '\\"')
+            interface = _escape_cpp_string(cdc["interface"])
             lines += layout_statement(
                 f"static USB::CDCUart {cdc_name}",
                 [

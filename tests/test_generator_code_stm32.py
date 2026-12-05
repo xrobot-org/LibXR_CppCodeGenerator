@@ -849,6 +849,13 @@ class PeripheralObjects(GeneratorTestCase):
             self.generate(project)
         self.assertIn("USB.usb_otg_hs.cdc[0].interface", str(raised.exception))
 
+    def test_a_cdc_interface_escapes_backslashes_and_control_characters(self):
+        raw = 'A\\B\nC\rD\t"E"\x00a\x070'
+        project = self.usb_otg_hs(cdc=[{"interface": raw}])
+        code = self.generate(project)
+        expected = '"A\\\\B\\nC\\rD\\t\\"E\\"\\000a\\0070"'
+        self.assertIn(f"128, 128, 3, {expected},\n      {expected});", code)
+
     def test_on_fsdev_each_cdc_has_a_data_endpoint_and_a_notification_endpoint(
         self,
     ):
