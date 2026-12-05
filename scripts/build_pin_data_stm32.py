@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -70,9 +71,12 @@ def build_stm32(st_data: Path, commit: str | None = None) -> tuple[dict, dict[st
     the index and its shard.
     """
     if commit is None:
-        from build_pin_data import git_commit
-
-        commit = git_commit(st_data)
+        commit = subprocess.run(
+            ["git", "-C", str(st_data), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
     parts: dict[str, list[str]] = {}
     shards: dict[str, dict] = {}
     holder: dict[str, str] = {}

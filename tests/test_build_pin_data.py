@@ -89,6 +89,13 @@ class HpmPinDataTests(TestCase):
         self.assertEqual(mod._split_hpm_balls("-"), [])
         self.assertEqual(mod._split_hpm_balls(None), [])
 
+    def test_parse_hpm_analog_joins_wrapped_names_and_keeps_new_signals(self):
+        mod = load_script("build_pin_data_hpm")
+        self.assertEqual(
+            mod._parse_hpm_analog("ADC0_IN1\nACMP_CMP0_I\nNN6\nOPA0\n_INP2\nTSNS0_IN\n-"),
+            ["ADC0_IN1", "ACMP_CMP0_INN6", "OPA0_INP2", "TSNS0_IN"],
+        )
+
 
 class AtomicPinDataBuildTests(TestCase):
     """验证 build_pin_data.py 失败时保留旧数据、成功后原子替换并清理过期分片。

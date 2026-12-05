@@ -5,6 +5,7 @@ Build HPM pin data from HPM SDK and series datasheets.
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 HPM_IOMUX = re.compile(
@@ -21,7 +22,7 @@ HPM_SOC_IP = re.compile(r"^#define\s+HPM_(\w+?)_BASE\b", re.M)
 # Peripherals whose signal name differs from the instance of hpm_soc_ip.h: the peripheral of
 # OPA0_INN0 is OPAMP0.
 HPM_IP_ALIASES = {"OPA": "OPAMP"}
-HPM_ANALOG_PREFIX = re.compile(r"^(ADC|DAC|ACMP|OPA)")
+HPM_ANALOG_SIGNAL = re.compile(r"^[A-Z]{2,}\d*_[A-Z]")
 
 
 def hpm_pin_type(name: str) -> str:
@@ -88,15 +89,18 @@ def _split_hpm_balls(raw_ball: str | None) -> list[str]:
 
 
 def _parse_hpm_analog(raw_analog: str | None) -> list[str]:
-    """解析模拟功能单元格中的信号名，将折行的名字拼回（如 _INP6、NP6）。
+    """解析模拟功能单元格中的信号名，将折行的名字拼回（如 _INP2、NN6）。
     Parse analog signal names from a cell, joining wrapped continuations back together.
     """
+    parts = [part.strip() for part in str(raw_analog or "").split("\n")]
+    parts = [part for part in parts if part not in ("", "-")]
     names: list[str] = []
-    for part in str(raw_analog or "").split("\n"):
-        part = part.strip()
-        if part in ("", "-"):
-            continue
-        if (part.startswith("_") or not HPM_ANALOG_PREFIX.match(part)) and names:
+    for index, part in enumerate(parts):
+        next_starts_underscore = index + 1 < len(parts) and parts[index + 1].startswith("_")
+        starts_signal = HPM_ANALOG_SIGNAL.match(part) or (
+            next_starts_underscore and re.fullmatch(r"[A-Z]{2,}\d*", part)
+        )
+        if (part.startswith("_") or not starts_signal) and names:
             names[-1] += part
         else:
             names.append(part)
@@ -201,9 +205,12 @@ def build_hpm(sdk: Path, datasheet: Path, series: str, commit: str | None = None
     list stays out of the data.
     """
     if commit is None:
-        from build_pin_data import git_commit
-
-        commit = git_commit(sdk)
+        commit = subprocess.run(
+            ["git", "-C", str(sdk), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
     balls, analog = read_hpm_balls(datasheet)
     ordered = read_hpm_packages(datasheet)
     soc_dirs = [
@@ -237,8 +244,9 @@ def build_hpm(sdk: Path, datasheet: Path, series: str, commit: str | None = None
                 if hpm_signal_instance(entry[0]) in ip
                 or hpm_signal_instance(entry[0]) not in series_ip
             ]
+        all_packages = dict.fromkeys(pkg for pkg_balls in balls.values() for pkg in pkg_balls)
         packages = {}
-        for package in balls[next(iter(balls))]:
+        for package in all_packages:
             if package not in ordered[soc_dir.name]:
                 continue
             pins = []

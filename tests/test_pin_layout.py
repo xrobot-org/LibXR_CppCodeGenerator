@@ -248,7 +248,7 @@ class Dispatch(TestCase):
         )
 
     def test_the_output_fields_are_the_same_for_every_platform(self):
-        for model in ("STM32F103C8T6", "MSPM0G3507SPMR"):
+        for model in ("STM32F103C8T6", "MSPM0G3507SPMR", "HPM5301"):
             with self.subTest(model=model):
                 info = layout_to_dict(layout_pins(model))
                 self.assertEqual(
@@ -378,6 +378,12 @@ class Recognition(TestCase):
                     for signal, _ in signals:
                         if not re.fullmatch(r"P[A-C]\d+(/P[A-C]\d+)*", signal):
                             self.assertIsNotNone(pin_layout.recognize_mspm0(signal), signal)
+        for soc in pin_layout.load_data("hpm")["socs"].values():
+            for pins in soc["packages"].values():
+                for _, _, _, _, signals in pins:
+                    for signal, _ in signals:
+                        if not signal.startswith("GPIO_"):
+                            self.assertIsNotNone(pin_layout.recognize_hpm(signal), signal)
 
 
 class DataFiles(TestCase):
@@ -386,21 +392,29 @@ class DataFiles(TestCase):
     """
 
     def test_every_data_set_records_its_source_and_license(self):
-        for platform, vendor in (("stm32", "STMicroelectronics"), ("mspm0", "Texas Instruments")):
+        for platform, vendor in (
+            ("stm32", "STMicroelectronics"),
+            ("mspm0", "Texas Instruments"),
+            ("hpm", "HPMicro"),
+        ):
             with self.subTest(platform=platform):
                 source = pin_layout.load_data(platform)["source"]
                 self.assertEqual(source["vendor"], vendor)
                 self.assertTrue(source["license"])
         self.assertRegex(pin_layout.load_data("stm32")["source"]["commit"], r"^[0-9a-f]{40}$")
         self.assertRegex(pin_layout.load_data("mspm0")["source"]["version"], r"^\d+\.\d+\.\d+")
+        self.assertRegex(pin_layout.load_data("hpm")["source"]["commit"], r"^[0-9a-f]{40}$")
 
     def test_the_license_texts_are_next_to_the_data(self):
         st = (pin_layout.DATA / "LICENSE-ST.txt").read_text(encoding="utf-8")
         ti = (pin_layout.DATA / "LICENSE-TI.txt").read_text(encoding="utf-8")
+        hpm = (pin_layout.DATA / "LICENSE-HPM.txt").read_text(encoding="utf-8")
         self.assertIn("BSD 3-Clause License", st)
         self.assertIn("STMicroelectronics", st)
         self.assertIn("Texas Instruments Incorporated", ti)
         self.assertIn("TI Devices", ti)
+        self.assertIn("BSD 3-Clause", hpm)
+        self.assertIn("HPMicro", hpm)
 
     def test_every_part_points_to_a_pin_set_in_an_existing_shard(self):
         parts = pin_layout.load_data("stm32")["parts"]
