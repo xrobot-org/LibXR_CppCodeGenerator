@@ -42,7 +42,7 @@ extern "C" void app_main(void)
   // fallback path; the duty comparator is fixed at 0 and SetConfig is called when
   // libxr_config sets a frequency.
   static HPMPWM pwm_gptmr0_ch1(reinterpret_cast<LibXRHpmPwmType*>(HPM_GPTMR0),
-                               clock_gptmr0, 1, 0, HPMPWM::Polarity::NORMAL);
+                               clock_gptmr0, 1, 0, PWM::Polarity::ACTIVE_HIGH);
 
   // Hardware registration
   XR_REGISTER(power_manager, LibXR::PowerManager);

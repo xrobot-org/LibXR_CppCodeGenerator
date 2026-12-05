@@ -103,6 +103,7 @@ GENERATED_NAMES = frozenset(
         "HPMGPIO",
         "HPMI2C",
         "HPMPWM",
+        "PWM",
         "LibXRHpmPwmType",
         "XR_REGISTER",
         "XROBOT_MAIN",
@@ -474,7 +475,7 @@ def _pwm_section(pwms: list) -> list[str]:
                 f"clock_{instance.lower()}",
                 str(channel),
                 str(PWM_DUTY_CMP),
-                "HPMPWM::Polarity::NORMAL",
+                "PWM::Polarity::ACTIVE_HIGH",
             ],
         )
         # null 不调用 SetConfig；给出的频率必须是正整数（赫兹）。
