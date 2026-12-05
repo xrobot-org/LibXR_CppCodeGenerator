@@ -579,28 +579,27 @@ def _publish_staged(staging: Path, output: Path, obsolete_paths: list[Path]) -> 
 
     with tempfile.TemporaryDirectory(dir=output) as backup_dir:
         backup = Path(backup_dir)
-        backed_up: list[tuple[Path, Path]] = []
-        created: list[Path] = []
+        undo_log: list[tuple[Path, Path | None]] = []
         try:
             for staged in staged_files:
                 dst = output / staged.name
                 if dst.exists():
                     bkp = backup / staged.name
                     os.replace(dst, bkp)
-                    backed_up.append((dst, bkp))
+                    undo_log.append((dst, bkp))
                 else:
-                    created.append(dst)
+                    undo_log.append((dst, None))
                 os.replace(staged, dst)
             for old in unique_obsolete:
                 if old.exists():
                     bkp = backup / old.name
                     os.replace(old, bkp)
-                    backed_up.append((old, bkp))
+                    undo_log.append((old, bkp))
         except BaseException:
-            for dst in created:
-                dst.unlink(missing_ok=True)
-            for dst, bkp in reversed(backed_up):
-                if bkp.exists():
+            for dst, bkp in reversed(undo_log):
+                if bkp is None:
+                    dst.unlink(missing_ok=True)
+                elif bkp.exists():
                     os.replace(bkp, dst)
             raise
 
