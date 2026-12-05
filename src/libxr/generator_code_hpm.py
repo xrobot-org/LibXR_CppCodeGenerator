@@ -50,7 +50,7 @@ from xr_syntax.i18n import tr
 
 from libxr import generator_code_stm32 as stm32
 from libxr import pin_layout
-from libxr.generator_code_stm32 import CPP_KEYWORDS, GENERATED_NOTICE, INDENT
+from libxr.generator_code_stm32 import GENERATED_NOTICE, INDENT
 
 # generator_code_stm32 的其余接口（登记表、设置、写入助手）经模块属性访问：测试会用
 # importlib.reload 重载它，直接导入的名字会指向重载前的旧全局对象。
@@ -85,30 +85,6 @@ I2C_SPEEDS = (100000, 400000, 1000000)
 # one for the reload comparator (hpm_pwm.cpp).
 PWM_DUTY_CMP = 0
 
-IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
-# 生成的 app_main 里用到的名字：GPIO 对象不能叫这些。
-# The names the generated app_main uses: a GPIO object must not be called any of them.
-GENERATED_NAMES = frozenset(
-    {
-        "app_main",
-        "main",
-        "timebase",
-        "power_manager",
-        "PlatformInit",
-        "LibXR",
-        "Thread",
-        "UINT32_MAX",
-        "HPMTimebase",
-        "HPMPowerManager",
-        "HPMGPIO",
-        "HPMI2C",
-        "HPMPWM",
-        "PWM",
-        "LibXRHpmPwmType",
-        "XR_REGISTER",
-        "XROBOT_MAIN",
-    }
-)
 # HPM SDK 的宏和枚举值的前缀（HPM_GPIO0、GPIO_DI_GPIOA、IRQn_GPIO0_A、clock_i2c3、
 # ATTR_ALIGN……）。gpio_led、board_led 这样的普通名字不在其中。
 # The prefixes of the HPM SDK macros and enumerators (HPM_GPIO0, GPIO_DI_GPIOA, IRQn_GPIO0_A,
@@ -157,23 +133,6 @@ SDK_MACROS = frozenset(
 )
 
 
-def _comment(text: str, indent: str = "") -> list[str]:
-    """一段注释折行成不超过 90 列的行，每行带 indent 缩进和 "// " 前缀。
-    Wrap a comment into lines of at most 90 columns; every line carries the indent and the
-    "// " prefix.
-    """
-    words, lines, line = text.split(), [], ""
-    for word in words:
-        if line and len(line) + 1 + len(word) > 85:
-            lines.append(f"{indent}// {line}")
-            line = word
-        else:
-            line = f"{line} {word}".strip()
-    if line:
-        lines.append(f"{indent}// {line}")
-    return lines
-
-
 def _fail(message: str):
     """记录错误并以状态 1 退出。
     Log an error and exit with status 1.
@@ -218,7 +177,7 @@ def _object_name(name: str, kind: str) -> str:
     otherwise an error is logged and generation exits.
     """
     name = name.lower()
-    if not IDENTIFIER.fullmatch(name):
+    if not stm32.CPP_IDENTIFIER.fullmatch(name):
         _fail(
             tr(
                 f"{name} is not a valid C++ identifier; rename the instance in the Pinmux Tool",
@@ -279,13 +238,23 @@ def _peripherals(project_data: dict) -> dict[str, list]:
     return result
 
 
-def _gpio_names(project_data: dict) -> dict[str, dict]:
+def _hpm_vendor_problem(name: str) -> str:
+    """HPM GPIO 对象名与 HPM SDK 宏/名字重名时返回原因；不冲突返回空串。
+    Why an HPM GPIO object name collides with an HPM SDK macro or symbol; empty when free.
+    """
+    if name in SDK_MACROS or SDK_NAME.fullmatch(name):
+        return tr("is a name of the HPM SDK", "是 HPM SDK 使用的名字")
+    return ""
+
+
+def _gpio_names(
+    project_data: dict,
+) -> tuple[dict[str, dict], list[tuple[str, str]], dict[str, str], list[str]]:
     """GPIO 对象的名字：默认按引脚（pb11），libxr_config 的 GPIO 段把它映射到新名字，值为
-    null 的改名保留默认名；名字必须合法且唯一，不满足时报错退出，改名单里没有的引脚给出警告。
+    null 的改名保留默认名；收集统一名检查所需的条目、已用对象及类型错误。
     The names of the GPIO objects: the pin name (pb11) by default, which the GPIO section of
-    libxr_config maps to a new one while a null rename keeps the default; a name that is not a
-    valid unique identifier logs an error and generation exits, and a rename that names no pin is
-    warned about.
+    libxr_config maps to a new one while a null rename keeps the default; collects entries for
+    post-generation unified name collision checks along with type errors.
     """
     gpio = project_data.get("GPIO", {})
     if not isinstance(stm32.libxr_settings.get("GPIO") or {}, dict):
@@ -316,11 +285,13 @@ def _gpio_names(project_data: dict) -> dict[str, dict]:
                 )
             )
     names: dict[str, dict] = {}
-    problems = []
+    entries: list[tuple[str, str]] = []
+    existing_objects: dict[int, str] = {}
+    type_errors: list[str] = []
     for label, pin in gpio.items():
         rename = renames.setdefault(keys[label], None)
         if rename is not None and not isinstance(rename, str):
-            problems.append(
+            type_errors.append(
                 tr(
                     f"GPIO.{keys[label]} {rename!r} is not a name",
                     f"GPIO.{keys[label]} {rename!r} 不是名字",
@@ -328,47 +299,14 @@ def _gpio_names(project_data: dict) -> dict[str, dict]:
             )
             continue
         name = rename or label
-        problem = _gpio_name_problem(name)
-        if problem:
-            problems.append(f"GPIO.{keys[label]} {name!r}: {problem}")
-            continue
-        stm32._register_device(name, "GPIO")
-        names[name] = pin
-    if problems:
-        _fail(
-            tr(
-                f"{stm32.libxr_config_origin}: rename these GPIO objects:\n  ",
-                f"{stm32.libxr_config_origin}：请重命名以下 GPIO 对象：\n  ",
-            )
-            + "\n  ".join(problems)
-        )
-    return names
-
-
-def _gpio_name_problem(name: str) -> str:
-    """GPIO 对象名不能用的原因；能用时为空串。名字必须是合法的 C++ 标识符，不是关键字或保留
-    标识符，不与 SDK 的宏和函数、生成代码用到的名字或其他对象重名。
-    Why a GPIO object name cannot be used; empty when it can. The name must be a valid C++
-    identifier that is no keyword or reserved identifier and does not collide with an SDK macro
-    or function, a name the generated code uses or another object.
-    """
-    if not IDENTIFIER.fullmatch(name):
-        return tr("not a valid C++ identifier", "不是合法的 C++ 标识符")
-    if name in CPP_KEYWORDS:
-        return tr("a C++ keyword", "是 C++ 关键字")
-    if "__" in name or re.match(r"_[A-Z]", name):
-        return tr("a reserved C++ identifier", "是 C++ 保留标识符")
-    if name in GENERATED_NAMES or name in SDK_MACROS or SDK_NAME.fullmatch(name):
-        return tr(
-            "a name of the HPM SDK or of the generated code",
-            "是 HPM SDK 或生成代码使用的名字",
-        )
-    if name in stm32.registered_devices:
-        return tr(
-            f"already the name of a {stm32.registered_devices[name]} object",
-            f"已是一个 {stm32.registered_devices[name]} 对象的名字",
-        )
-    return ""
+        idx = len(entries)
+        entries.append((name, f"GPIO.{keys[label]} {name!r}:"))
+        if name in stm32.registered_devices:
+            existing_objects[idx] = stm32.registered_devices[name]
+        elif stm32.CPP_IDENTIFIER.fullmatch(name):
+            stm32._register_device(name, "GPIO")
+            names[name] = pin
+    return names, entries, existing_objects, type_errors
 
 
 def _pull_text(pad_ctls: dict) -> str:
@@ -405,7 +343,7 @@ def _gpio_section(project_data: dict, gpio: dict[str, dict]) -> list[str]:
     functions = _functions_text(project_data)
     summary = ", ".join(_gpio_description(label, pin) for label, pin in gpio.items())
     verb = "configured" if _main_calls(project_data) else "defines (main.c does not call it)"
-    lines = _comment(
+    lines = stm32.wrap_comment(
         f"GPIO: {functions} {verb} {summary}. The interrupt edge comes from the pinmux "
         "and every object carries its port IRQ; RegisterCallback and EnableInterrupt belong "
         "to the consumer (a Module or the User Code).",
@@ -461,7 +399,7 @@ def _pwm_section(pwms: list) -> list[str]:
     """
     if not pwms:
         return []
-    lines = _comment(
+    lines = stm32.wrap_comment(
         "PWM on a GPTMR comparator: the SoC has no PWM peripheral, so HPMPWM takes its GPTMR "
         "fallback path; the duty comparator is fixed at 0 and SetConfig is called when "
         "libxr_config sets a frequency.",
@@ -548,7 +486,7 @@ def _notice(project_data: dict) -> list[str]:
         pins = f"configures the pins via {functions} in main.c"
     else:
         pins = f"defines the pins in {functions}, which main.c does not call,"
-    return [GENERATED_NOTICE] + _comment(
+    return [GENERATED_NOTICE] + stm32.wrap_comment(
         f"Generated from {project_data.get('Hpmpc', 'the HPM Pinmux Tool project')}"
         f" ({project_data.get('Mcu', {}).get('Type', '')}); the Pinmux Tool {pins} and main.c"
         ' stays BSP-owned. Put application code between the "User Code Begin" and "User Code'
@@ -606,7 +544,7 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
     the existing code.
     """
     peripherals = _peripherals(project_data)
-    gpio = _gpio_names(project_data)
+    gpio, gpio_entries, existing_objects, type_errors = _gpio_names(project_data)
     default_3 = (
         []
         if use_xrobot
@@ -629,18 +567,20 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
         lines.append(f"{INDENT}XROBOT_MAIN();")
     lines.append("}")
     generated = stm32._assemble_source(lines)
-    # 与生成代码里其他名字相同的 GPIO 名字（固定名单之外的）：数一数出现次数。
-    # GPIO names equal to another name of the generated code (beyond the fixed list): count
-    # the occurrences.
-    clashes = stm32.overused_names(gpio, generated, use_xrobot)
-    if clashes:
+    problems = type_errors + stm32.gpio_name_problems(
+        gpio_entries,
+        generated,
+        use_xrobot,
+        vendor_problem=_hpm_vendor_problem,
+        existing_objects=existing_objects,
+    )
+    if problems:
         _fail(
             tr(
-                f"{stm32.libxr_config_origin}: rename these GPIO objects; the generated code "
-                f"uses the names for something else: {', '.join(clashes)}",
-                f"{stm32.libxr_config_origin}：请重命名以下 GPIO 对象，生成代码把这些名字用于"
-                f"别处：{'、'.join(clashes)}",
+                f"{stm32.libxr_config_origin}: rename these GPIO objects:\n  ",
+                f"{stm32.libxr_config_origin}：请重命名以下 GPIO 对象：\n  ",
             )
+            + "\n  ".join(problems)
         )
     return stm32._preserve_generated_regions(existing_code, generated)
 

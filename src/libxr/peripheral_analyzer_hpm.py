@@ -335,7 +335,8 @@ def parse_project(directory: str, output: str | None = None, summary: bool = Tru
                 "活动的 pinmux 函数没有选择任何 GPIO 或外设引脚",
             )
         )
-    _save_to_yaml(data, str(output_path))
+    if not _save_to_yaml(data, str(output_path)):
+        sys.exit(1)
     if summary:
         _print_summary(data)
 

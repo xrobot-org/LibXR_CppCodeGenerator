@@ -114,25 +114,38 @@ UART_TX_MAX = 0xFFFF // UART_TX_ALIGN * UART_TX_ALIGN
 MFCLK_FREQ = 4000000
 LFCLK_FREQ = 32768
 
-IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 DIVIDER_NUMBER = re.compile(r"(?:DIVIDE|RATIO)_(\d+)$")
-
-
-def _comment(text: str, indent: str = "") -> list[str]:
-    """一段注释折行成不超过 90 列的行，每行带 indent 缩进和 "// " 前缀。
-    Wrap a comment into lines of at most 90 columns; every line carries the indent and the
-    "// " prefix.
-    """
-    words, lines, line = text.split(), [], ""
-    for word in words:
-        if line and len(line) + 1 + len(word) > 85:
-            lines.append(f"{indent}// {line}")
-            line = word
-        else:
-            line = f"{line} {word}".strip()
-    if line:
-        lines.append(f"{indent}// {line}")
-    return lines
+MSPM0_SDK_MACROS = frozenset(
+    {
+        "UNUSED",
+        "SYSCONFIG_WEAK",
+        "CPUCLK_FREQ",
+        "ULPCLK_FREQ",
+        "MFCLK_FREQ",
+        "LFCLK_FREQ",
+        "POWER_STARTUP_DELAY",
+    }
+)
+MSPM0_SDK_NAME = re.compile(
+    r"(?:DL_|SYSCFG_|IOMUX_|CONFIG_)\w*"
+    r"|GPIO_[A-Z0-9_]+_(?:PORT|PIN|IOMUX(?:_FUNC)?|II?DX)"
+    r"|.*_INST_DMA_TRIGGER(?:_\d+)?"
+    r"|GPIO[A-Z]"
+    r"|(?:UART|SPI|I2C|TIM[AG]|ADC|DAC|COMP|OPA|WWDT|RTC|CRC|TRNG|AES(?:ADV)?|"
+    r"MATHACL|SYSCTL|FLASHCTL|VREF|DMA|SCB|NVIC|SysTick|MPU|ITM|DWT|CoreDebug)\d*"
+)
+MSPM0_SDK_SUFFIXES = (
+    "_IRQn",
+    "_INT_IRQN",
+    "_INST",
+    "_INST_IRQHandler",
+    "_INST_FREQUENCY",
+    "_INST_CLK_FREQ",
+    "_INST_LOAD_VALUE",
+    "_CHAN_ID",
+    "_BUS_SPEED_HZ",
+    "_BAUD_RATE",
+)
 
 
 def _fail(message: str):
@@ -215,7 +228,7 @@ def _object_name(name: str, kind: str) -> str:
     otherwise an error is logged and generation exits.
     """
     name = name.lower()
-    if not IDENTIFIER.fullmatch(name):
+    if not stm32.CPP_IDENTIFIER.fullmatch(name):
         _fail(
             tr(
                 f"{name} is not a valid C++ identifier; rename the instance in SysConfig",
@@ -359,7 +372,7 @@ def _clocks(project_data: dict) -> tuple[list[str], dict[str, str]]:
             arguments[instance] = base
             continue
         constant = f"{instance}_CLK_FREQ"
-        spi_lines += _comment(
+        spi_lines += stm32.wrap_comment(
             f"{instance} runs from {text} divided by {div}, as SysConfig configured it; the SPI "
             "driver keeps that clock configuration."
         )
@@ -372,7 +385,7 @@ def _clocks(project_data: dict) -> tuple[list[str], dict[str, str]]:
             f"PD{domain} from {'MCLK (CPUCLK_FREQ)' if domain == 1 else _ulpclk_text(divider)}"
             for domain in sorted(domains)
         )
-        lines = _comment(
+        lines = stm32.wrap_comment(
             f"Input clocks: the BUSCLK of the power domain. {domains_text}. The I2C driver "
             "resets the clock configuration of its peripherals, so the BUSCLK of the domain is "
             "the right argument."
@@ -521,17 +534,17 @@ def _buffers(peripherals: dict, extend: set[str]) -> list[str]:
 
 
 def _notice(project_data: dict) -> list[str]:
-    """文件开头的说明：由哪个 SysConfig 工程生成、SysConfig 负责什么、只改 User Code 区域。
+    """文件开头的说明：由哪个 SysConfig 工程生成、SysConfig 负责什么、只改 User Code 区域；
+    第二行按 90 列折行。
     The notice at the start of the file: which SysConfig project it was generated from, what
-    SysConfig owns and that only the User Code regions are for editing.
+    SysConfig owns and that only the User Code regions are for editing; wraps at 90 columns.
     """
-    return [
-        GENERATED_NOTICE,
-        f"// Generated from {project_data.get('Syscfg', 'the SysConfig project')}"
-        f" ({project_data.get('Mcu', {}).get('Type', '')}); SysConfig configures the",
-        "// clocks, pins, DMA channels and peripherals (SYSCFG_DL_init() in main.c). Put",
-        '// application code between the "User Code Begin" and "User Code End" markers.',
-    ]
+    return [GENERATED_NOTICE] + stm32.wrap_comment(
+        f"Generated from {project_data.get('Syscfg', 'the SysConfig project')}"
+        f" ({project_data.get('Mcu', {}).get('Type', '')}); SysConfig configures the"
+        " clocks, pins, DMA channels and peripherals (SYSCFG_DL_init() in main.c). Put"
+        ' application code between the "User Code Begin" and "User Code End" markers.'
+    )
 
 
 def _includes(project_data: dict, use_xrobot: bool) -> list[str]:
@@ -575,7 +588,7 @@ def _gpio_section(gpio: dict) -> list[str]:
     summary = " and ".join(
         f"{', '.join(pins)} as {direction} pins" for direction, pins in by_direction.items()
     )
-    lines = _comment(
+    lines = stm32.wrap_comment(
         f"GPIO: SysConfig configured {summary}. The interrupt edge comes from SysConfig; "
         "RegisterCallback and EnableInterrupt belong to the consumer (a Module or the "
         "User Code).",
@@ -602,7 +615,7 @@ def _uart_section(uarts: list, extend: set[str]) -> list[str]:
         heading += "on byte interrupts."
     else:
         heading = "TX with DMA; the receive side runs on byte interrupts."
-    lines = _comment(f"UART: {heading}", INDENT)
+    lines = stm32.wrap_comment(f"UART: {heading}", INDENT)
     for name, instance, record, _channel in uarts:
         if not record.get("DMA_TX"):
             _fail(
@@ -874,35 +887,6 @@ def _sections(
     return stm32.join_blocks([block for block in blocks if block])
 
 
-def _check_gpio_name(label: str) -> None:
-    """GPIO 对象名（SysConfig 的引脚名）必须是合法、唯一、非关键字且非保留的 C++ 标识符；不满足
-    时报错退出，说明在 SysConfig 中改名。
-    A GPIO object name (the pin name of SysConfig) must be a valid, unique C++ identifier that
-    is neither a keyword nor reserved; otherwise generation exits with an error that says to
-    rename the pin in SysConfig.
-    """
-    if (
-        not IDENTIFIER.fullmatch(label)
-        or label in stm32.CPP_KEYWORDS
-        or "__" in label
-        or re.match(r"_[A-Z]", label)
-    ):
-        problem = ("is not a valid C++ identifier", "不是可用的 C++ 标识符")
-    elif label in stm32.registered_devices:
-        problem = (
-            f"is already used by the {stm32.registered_devices[label]} object",
-            f"已被 {stm32.registered_devices[label]} 对象使用",
-        )
-    else:
-        return
-    _fail(
-        tr(
-            f"GPIO name {label} {problem[0]}; rename the pin in SysConfig",
-            f"GPIO 名字 {label} {problem[1]}；请在 SysConfig 中给引脚改名",
-        )
-    )
-
-
 def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str) -> str:
     """生成 app_main 源文件的完整内容，并填回已有代码中 User Code 区域的内容。
     Generate the full content of the app_main source file and put back the User Code bodies of
@@ -910,9 +894,18 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
     """
     peripherals = _peripherals(project_data)
     gpio = project_data.get("GPIO", {})
-    for label in gpio:
-        _check_gpio_name(str(label))
-        stm32._register_device(label, "GPIO")
+    entries: list[tuple[str, str]] = []
+    existing_objects: dict[int, str] = {}
+    valid_gpio: dict[str, dict] = {}
+    for raw_label, pin in gpio.items():
+        label = str(raw_label)
+        idx = len(entries)
+        entries.append((label, f"GPIO name {label}"))
+        if label in stm32.registered_devices:
+            existing_objects[idx] = stm32.registered_devices[label]
+        elif stm32.CPP_IDENTIFIER.fullmatch(label):
+            stm32._register_device(label, "GPIO")
+            valid_gpio[label] = pin
     uarts = peripherals.get("UART", [])
     extend = _extend_uarts(project_data, uarts)
     default_3 = (
@@ -939,25 +932,55 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
         lines += [""] + buffers
     lines += ["", 'extern "C" void app_main(void)', "{"]
     lines += [f"{INDENT}/* User Code Begin 2 */", f"{INDENT}/* User Code End 2 */", ""]
-    lines += _sections(peripherals, gpio, use_xrobot, clocks, extend)
+    lines += _sections(peripherals, valid_gpio, use_xrobot, clocks, extend)
     lines += ["", f"{INDENT}/* User Code Begin 3 */"] + default_3
     lines.append(f"{INDENT}/* User Code End 3 */")
     if use_xrobot:
         lines.append(f"{INDENT}XROBOT_MAIN();")
     lines.append("}")
     generated = stm32._assemble_source(lines)
-    # 与生成代码里其他名字（timebase、ramfs、terminal、时钟常量……）相同的 GPIO 名字。
-    # GPIO names equal to another name of the generated code (timebase, ramfs, terminal, the
-    # clock constants, ...).
-    clashes = stm32.overused_names(gpio, generated, use_xrobot)
-    if clashes:
+    generated_macros = {
+        macro
+        for pin in gpio.values()
+        if isinstance(pin, dict)
+        for macro in (pin.get("Port"), pin.get("PinMacro"), pin.get("IOMUX"))
+        if macro
+    } | {
+        match.group(1)
+        for define_line in defines
+        if (match := re.match(r"#define\s+([A-Za-z_]\w*)", define_line))
+    }
+
+    def _mspm0_vendor_problem(name: str) -> str:
+        """MSPM0 DriverLib/CMSIS 及 SysConfig 生成宏的重名检查；不冲突返回空串。
+        Check whether a GPIO name collides with an MSPM0 DriverLib/CMSIS or SysConfig macro.
+        """
+        if (
+            name in MSPM0_SDK_MACROS
+            or name in generated_macros
+            or name.endswith(MSPM0_SDK_SUFFIXES)
+            or MSPM0_SDK_NAME.fullmatch(name)
+        ):
+            return tr(
+                "is a macro of MSPM0 DriverLib/CMSIS or SysConfig output",
+                "是 MSPM0 DriverLib/CMSIS 或 SysConfig 输出中的宏",
+            )
+        return ""
+
+    problems = stm32.gpio_name_problems(
+        entries,
+        generated,
+        use_xrobot,
+        vendor_problem=_mspm0_vendor_problem,
+        existing_objects=existing_objects,
+    )
+    if problems:
         _fail(
             tr(
-                f"The generated code uses these GPIO names for something else: "
-                f"{', '.join(clashes)}; rename the pins in SysConfig",
-                f"生成代码把这些 GPIO 名字用于别处：{'、'.join(clashes)}；请在 SysConfig 中给"
-                "引脚改名",
+                "rename these pins in SysConfig:\n  ",
+                "请在 SysConfig 中重命名以下引脚：\n  ",
             )
+            + "\n  ".join(problems)
         )
     return stm32._preserve_generated_regions(existing_code, generated)
 

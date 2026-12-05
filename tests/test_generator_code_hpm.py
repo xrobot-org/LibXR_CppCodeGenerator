@@ -19,6 +19,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 from fixtures import DATA, TestCase
@@ -252,7 +253,7 @@ class Generation(TestCase):
         )
         with self.assertLogs(level="ERROR") as logs, self.assertRaises(SystemExit):
             generator.generate(str(root / ".config.yaml"), str(output), True, "")
-        self.assertIn("a name of the HPM SDK or of the generated code", "\n".join(logs.output))
+        self.assertIn("is already used by the PowerManager object", "\n".join(logs.output))
 
 
 class Notices(TestCase):
@@ -557,15 +558,17 @@ class GenerationChecks(TestCase):
     def test_unusable_gpio_names_are_listed_together(self):
         self.assertGenerationFails(
             "GPIO:\n  pa10: int\n  pa3: HPM_GPIO0\n",
-            "GPIO.pa10 'int': a C++ keyword",
-            "GPIO.pa3 'HPM_GPIO0': a name of the HPM SDK or of the generated code",
+            "GPIO.pa10 'int': is a C++ keyword",
+            "GPIO.pa3 'HPM_GPIO0': is a name of the HPM SDK",
         )
         for name, problem in (
-            ("timebase", "a name of the HPM SDK or of the generated code"),
-            ("PWM", "a name of the HPM SDK or of the generated code"),
-            ("i2c3", "already the name of a I2C object"),
-            ("__led", "a reserved C++ identifier"),
-            ("1led", "not a valid C++ identifier"),
+            ("timebase", "collides with a name the generated code uses"),
+            ("PWM", "collides with a name the generated code uses"),
+            ("i2c3", "is already used by the I2C object"),
+            ("__led", "is a reserved C++ identifier"),
+            ("1led", "is not a valid C++ identifier"),
+            ("UINT32_MAX", "is a standard library macro"),
+            ("NULL", "is a standard library macro"),
         ):
             with self.subTest(name=name):
                 generator.initialize_registry(False)
@@ -581,7 +584,7 @@ class GenerationChecks(TestCase):
         generator.reset_settings()
         self.assertGenerationFails(
             "GPIO:\n  pa10: ACTIVE_HIGH\n",
-            "the generated code uses the names for something else: ACTIVE_HIGH",
+            "GPIO.pa10 'ACTIVE_HIGH': collides with a name the generated code uses",
         )
         generator.initialize_registry(False)
         generator.reset_settings()
@@ -651,6 +654,52 @@ class GenerationChecks(TestCase):
             _root, code = self.generate(root=root)
         notice = " ".join(line.removeprefix("//").strip() for line in code.splitlines()[:6])
         self.assertIn("defines the pins in init_bsp_pins(), which main.c does not call", notice)
+
+        with self.assertRaises(SystemExit), self.assertLogs(level="ERROR") as logs:
+            self.generate("GPIO:\n  pa10: 'foo /*'\n  pa3: timebase\n")
+        error_text = "\n".join(logs.output)
+        self.assertIn("GPIO.pa10 'foo /*': is not a valid C++ identifier", error_text)
+        self.assertIn(
+            "GPIO.pa3 'timebase': collides with a name the generated code uses", error_text
+        )
+
+        generator.initialize_registry(False)
+        generator.reset_settings()
+        with self.assertRaises(SystemExit), self.assertLogs(level="ERROR") as dup_logs:
+            self.generate("GPIO:\n  pa10: same_led\n  pa3: same_led\n")
+        dup_text = "\n".join(dup_logs.output)
+        self.assertNotIn("GPIO.pa10 'same_led'", dup_text)
+        self.assertIn("GPIO.pa3 'same_led': is already used by the GPIO object", dup_text)
+
+    def test_long_hpmpc_path_notice_wraps_within_90_columns(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        config = root / ".config.yaml"
+        loaded = yaml.safe_load(config.read_text(encoding="utf-8"))
+        loaded["Hpmpc"] = "/".join(["nested_board_dir"] * 8) + "/tool_config.hpmpc"
+        config.write_text(yaml.dump(loaded), encoding="utf-8")
+        (root / "User").mkdir()
+        output = root / "User" / "app_main.cpp"
+        generator.generate(str(config), str(output), True, "")
+        notice_lines = []
+        for line in output.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("//"):
+                break
+            notice_lines.append(line)
+        self.assertGreaterEqual(len(notice_lines), 3)
+        for line in notice_lines[1:]:
+            self.assertLessEqual(len(line), 90, msg=f"HPM notice line too long: {line!r}")
+
+    def test_parse_project_exits_when_save_to_yaml_fails(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with (
+            mock.patch("libxr.peripheral_analyzer_hpm._save_to_yaml", return_value=False),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            parse_project(str(root), summary=False)
+        self.assertEqual(raised.exception.code, 1)
 
 
 if __name__ == "__main__":

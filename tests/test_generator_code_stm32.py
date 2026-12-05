@@ -849,6 +849,21 @@ class PeripheralObjects(GeneratorTestCase):
             self.generate(project)
         self.assertIn("USB.usb_otg_hs.cdc[0].interface", str(raised.exception))
 
+    def test_a_cdc_interface_escapes_backslashes_and_control_characters(self):
+        raw = 'A\\B\nC\rD\t"E"\x00a\x070'
+        project = self.usb_otg_hs(
+            manufacturer='X\\Robot"Inc\n',
+            product="Prod\t\\Name\\",
+            serial="SER\r\x01a",
+            cdc=[{"interface": raw}],
+        )
+        code = self.generate(project)
+        expected = '"A\\\\B\\nC\\rD\\t\\"E\\"\\000a\\0070"'
+        self.assertIn('"X\\\\Robot\\"Inc\\n"', code)
+        self.assertIn('"Prod\\t\\\\Name\\\\"', code)
+        self.assertIn('"SER\\r\\001a"', code)
+        self.assertIn(f"128, 128, 3, {expected},\n      {expected});", code)
+
     def test_on_fsdev_each_cdc_has_a_data_endpoint_and_a_notification_endpoint(
         self,
     ):
@@ -2528,6 +2543,14 @@ class GpioObjectNames(GeneratorTestCase):
                     {"PA0": {"Label": label}},
                     f"GPIO object '{label}' (pin PA0) is a CMSIS/HAL macro or IRQ name",
                 )
+        for use_xrobot in (True, False):
+            for label in ("NULL", "UINT32_MAX"):
+                with self.subTest(label=label, use_xrobot=use_xrobot):
+                    self.assertRenameAsked(
+                        {"PA0": {"Label": label}},
+                        f"GPIO object '{label}' (pin PA0) is a standard library macro",
+                        use_xrobot=use_xrobot,
+                    )
 
     def test_label_macro_of_another_label_is_rejected(self):
         self.assertRenameAsked(
