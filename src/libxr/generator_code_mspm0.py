@@ -117,8 +117,8 @@ LFCLK_FREQ = 32768
 DIVIDER_NUMBER = re.compile(r"(?:DIVIDE|RATIO)_(\d+)$")
 MSPM0_SDK_MACROS = frozenset(
     {
-        "NULL",
         "UNUSED",
+        "SYSCONFIG_WEAK",
         "CPUCLK_FREQ",
         "ULPCLK_FREQ",
         "MFCLK_FREQ",
@@ -127,8 +127,11 @@ MSPM0_SDK_MACROS = frozenset(
     }
 )
 MSPM0_SDK_NAME = re.compile(
-    r"(?:DL_|SYSCFG_|IOMUX_)\w*|GPIO[A-Z]|"
-    r"(?:UART|SPI|I2C|TIM[AG]|ADC|DAC|COMP|OPA|WWDT|RTC|CRC|TRNG|AES(?:ADV)?|"
+    r"(?:DL_|SYSCFG_|IOMUX_|CONFIG_)\w*"
+    r"|GPIO_[A-Z0-9_]+_(?:PORT|PIN|IOMUX(?:_FUNC)?|II?DX)"
+    r"|.*_INST_DMA_TRIGGER(?:_\d+)?"
+    r"|GPIO[A-Z]"
+    r"|(?:UART|SPI|I2C|TIM[AG]|ADC|DAC|COMP|OPA|WWDT|RTC|CRC|TRNG|AES(?:ADV)?|"
     r"MATHACL|SYSCTL|FLASHCTL|VREF|DMA|SCB|NVIC|SysTick|MPU|ITM|DWT|CoreDebug)\d*"
 )
 MSPM0_SDK_SUFFIXES = (
@@ -140,35 +143,9 @@ MSPM0_SDK_SUFFIXES = (
     "_INST_CLK_FREQ",
     "_INST_LOAD_VALUE",
     "_CHAN_ID",
+    "_BUS_SPEED_HZ",
+    "_BAUD_RATE",
 )
-
-
-def _comment(text: str, indent: str = "") -> list[str]:
-    """一段注释折行成不超过 90 列的行，每行带 indent 缩进和 "// " 前缀。
-    Wrap a comment into lines of at most 90 columns; every line carries the indent and the
-    "// " prefix.
-    """
-    limit = 85
-    words, lines, line = text.split(), [], ""
-    for word in words:
-        if len(word) > limit:
-            if line:
-                lines.append(f"{indent}// {line}")
-                line = ""
-            while len(word) > limit:
-                slash = word.rfind("/", 0, limit)
-                cut = slash + 1 if slash > 0 else limit
-                lines.append(f"{indent}// {word[:cut]}")
-                word = word[cut:]
-            line = word
-        elif line and len(line) + 1 + len(word) > limit:
-            lines.append(f"{indent}// {line}")
-            line = word
-        else:
-            line = f"{line} {word}".strip()
-    if line:
-        lines.append(f"{indent}// {line}")
-    return lines
 
 
 def _fail(message: str):
@@ -395,7 +372,7 @@ def _clocks(project_data: dict) -> tuple[list[str], dict[str, str]]:
             arguments[instance] = base
             continue
         constant = f"{instance}_CLK_FREQ"
-        spi_lines += _comment(
+        spi_lines += stm32.wrap_comment(
             f"{instance} runs from {text} divided by {div}, as SysConfig configured it; the SPI "
             "driver keeps that clock configuration."
         )
@@ -408,7 +385,7 @@ def _clocks(project_data: dict) -> tuple[list[str], dict[str, str]]:
             f"PD{domain} from {'MCLK (CPUCLK_FREQ)' if domain == 1 else _ulpclk_text(divider)}"
             for domain in sorted(domains)
         )
-        lines = _comment(
+        lines = stm32.wrap_comment(
             f"Input clocks: the BUSCLK of the power domain. {domains_text}. The I2C driver "
             "resets the clock configuration of its peripherals, so the BUSCLK of the domain is "
             "the right argument."
@@ -562,7 +539,7 @@ def _notice(project_data: dict) -> list[str]:
     The notice at the start of the file: which SysConfig project it was generated from, what
     SysConfig owns and that only the User Code regions are for editing; wraps at 90 columns.
     """
-    return [GENERATED_NOTICE] + _comment(
+    return [GENERATED_NOTICE] + stm32.wrap_comment(
         f"Generated from {project_data.get('Syscfg', 'the SysConfig project')}"
         f" ({project_data.get('Mcu', {}).get('Type', '')}); SysConfig configures the"
         " clocks, pins, DMA channels and peripherals (SYSCFG_DL_init() in main.c). Put"
@@ -611,7 +588,7 @@ def _gpio_section(gpio: dict) -> list[str]:
     summary = " and ".join(
         f"{', '.join(pins)} as {direction} pins" for direction, pins in by_direction.items()
     )
-    lines = _comment(
+    lines = stm32.wrap_comment(
         f"GPIO: SysConfig configured {summary}. The interrupt edge comes from SysConfig; "
         "RegisterCallback and EnableInterrupt belong to the consumer (a Module or the "
         "User Code).",
@@ -638,7 +615,7 @@ def _uart_section(uarts: list, extend: set[str]) -> list[str]:
         heading += "on byte interrupts."
     else:
         heading = "TX with DMA; the receive side runs on byte interrupts."
-    lines = _comment(f"UART: {heading}", INDENT)
+    lines = stm32.wrap_comment(f"UART: {heading}", INDENT)
     for name, instance, record, _channel in uarts:
         if not record.get("DMA_TX"):
             _fail(
@@ -918,14 +895,17 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
     peripherals = _peripherals(project_data)
     gpio = project_data.get("GPIO", {})
     entries: list[tuple[str, str]] = []
-    existing_objects: dict[str, str] = {}
-    for raw_label in gpio:
+    existing_objects: dict[int, str] = {}
+    valid_gpio: dict[str, dict] = {}
+    for raw_label, pin in gpio.items():
         label = str(raw_label)
+        idx = len(entries)
         entries.append((label, f"GPIO name {label}"))
         if label in stm32.registered_devices:
-            existing_objects[label] = stm32.registered_devices[label]
+            existing_objects[idx] = stm32.registered_devices[label]
         elif stm32.CPP_IDENTIFIER.fullmatch(label):
             stm32._register_device(label, "GPIO")
+            valid_gpio[label] = pin
     uarts = peripherals.get("UART", [])
     extend = _extend_uarts(project_data, uarts)
     default_3 = (
@@ -952,7 +932,7 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
         lines += [""] + buffers
     lines += ["", 'extern "C" void app_main(void)', "{"]
     lines += [f"{INDENT}/* User Code Begin 2 */", f"{INDENT}/* User Code End 2 */", ""]
-    lines += _sections(peripherals, gpio, use_xrobot, clocks, extend)
+    lines += _sections(peripherals, valid_gpio, use_xrobot, clocks, extend)
     lines += ["", f"{INDENT}/* User Code Begin 3 */"] + default_3
     lines.append(f"{INDENT}/* User Code End 3 */")
     if use_xrobot:
@@ -966,11 +946,9 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
         for macro in (pin.get("Port"), pin.get("PinMacro"), pin.get("IOMUX"))
         if macro
     } | {
-        record["DMA_RX_TRIGGER"]
-        for records in peripherals.values()
-        if isinstance(records, dict)
-        for record in records.values()
-        if isinstance(record, dict) and record.get("DMA_RX_TRIGGER")
+        match.group(1)
+        for define_line in defines
+        if (match := re.match(r"#define\s+([A-Za-z_]\w*)", define_line))
     }
 
     def _mspm0_vendor_problem(name: str) -> str:

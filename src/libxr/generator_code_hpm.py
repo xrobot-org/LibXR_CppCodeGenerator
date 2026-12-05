@@ -133,23 +133,6 @@ SDK_MACROS = frozenset(
 )
 
 
-def _comment(text: str, indent: str = "") -> list[str]:
-    """一段注释折行成不超过 90 列的行，每行带 indent 缩进和 "// " 前缀。
-    Wrap a comment into lines of at most 90 columns; every line carries the indent and the
-    "// " prefix.
-    """
-    words, lines, line = text.split(), [], ""
-    for word in words:
-        if line and len(line) + 1 + len(word) > 85:
-            lines.append(f"{indent}// {line}")
-            line = word
-        else:
-            line = f"{line} {word}".strip()
-    if line:
-        lines.append(f"{indent}// {line}")
-    return lines
-
-
 def _fail(message: str):
     """记录错误并以状态 1 退出。
     Log an error and exit with status 1.
@@ -303,7 +286,7 @@ def _gpio_names(
             )
     names: dict[str, dict] = {}
     entries: list[tuple[str, str]] = []
-    existing_objects: dict[str, str] = {}
+    existing_objects: dict[int, str] = {}
     type_errors: list[str] = []
     for label, pin in gpio.items():
         rename = renames.setdefault(keys[label], None)
@@ -316,12 +299,12 @@ def _gpio_names(
             )
             continue
         name = rename or label
+        idx = len(entries)
         entries.append((name, f"GPIO.{keys[label]} {name!r}:"))
         if name in stm32.registered_devices:
-            existing_objects[name] = stm32.registered_devices[name]
-        else:
-            if stm32.CPP_IDENTIFIER.fullmatch(name):
-                stm32._register_device(name, "GPIO")
+            existing_objects[idx] = stm32.registered_devices[name]
+        elif stm32.CPP_IDENTIFIER.fullmatch(name):
+            stm32._register_device(name, "GPIO")
             names[name] = pin
     return names, entries, existing_objects, type_errors
 
@@ -360,7 +343,7 @@ def _gpio_section(project_data: dict, gpio: dict[str, dict]) -> list[str]:
     functions = _functions_text(project_data)
     summary = ", ".join(_gpio_description(label, pin) for label, pin in gpio.items())
     verb = "configured" if _main_calls(project_data) else "defines (main.c does not call it)"
-    lines = _comment(
+    lines = stm32.wrap_comment(
         f"GPIO: {functions} {verb} {summary}. The interrupt edge comes from the pinmux "
         "and every object carries its port IRQ; RegisterCallback and EnableInterrupt belong "
         "to the consumer (a Module or the User Code).",
@@ -416,7 +399,7 @@ def _pwm_section(pwms: list) -> list[str]:
     """
     if not pwms:
         return []
-    lines = _comment(
+    lines = stm32.wrap_comment(
         "PWM on a GPTMR comparator: the SoC has no PWM peripheral, so HPMPWM takes its GPTMR "
         "fallback path; the duty comparator is fixed at 0 and SetConfig is called when "
         "libxr_config sets a frequency.",
@@ -503,7 +486,7 @@ def _notice(project_data: dict) -> list[str]:
         pins = f"configures the pins via {functions} in main.c"
     else:
         pins = f"defines the pins in {functions}, which main.c does not call,"
-    return [GENERATED_NOTICE] + _comment(
+    return [GENERATED_NOTICE] + stm32.wrap_comment(
         f"Generated from {project_data.get('Hpmpc', 'the HPM Pinmux Tool project')}"
         f" ({project_data.get('Mcu', {}).get('Type', '')}); the Pinmux Tool {pins} and main.c"
         ' stays BSP-owned. Put application code between the "User Code Begin" and "User Code'

@@ -730,6 +730,16 @@ class Generation(MSPM0TestCase):
             "CPUCLK_FREQ",
             "UART_0_INST",
             "POWER_STARTUP_DELAY",
+            "UART_0_INST_DMA_TRIGGER",
+            "UART_0_INST_DMA_TRIGGER_0",
+            "I2C_0_BUS_SPEED_HZ",
+            "UART_0_BAUD_RATE",
+            "SYSCONFIG_WEAK",
+            "CONFIG_MSPM0G3507",
+            "GPIO_UART_0_TX_IOMUX_FUNC",
+            "DMA_CH_UART0_TX_LIBXR_UART_TX",
+            "NULL",
+            "UINT32_MAX",
         ):
             with self.subTest(name=bad):
                 generator.initialize_registry(False)
@@ -738,11 +748,11 @@ class Generation(MSPM0TestCase):
                     root,
                     lambda data, target=bad: data["GPIO"].update({target: data["GPIO"]["LED1"]}),
                 )
-                msg = self.failure(root)
-                self.assertIn(f"GPIO name {bad}", msg)
-                # 还原测试键，以免后续 subTest 带入上一个坏名字
-                # Restore the original YAML state before the next subtest.
-                self.project_yaml(root, lambda data, target=bad: data["GPIO"].pop(target))
+                try:
+                    msg = self.failure(root)
+                    self.assertIn(f"GPIO name {bad}", msg)
+                finally:
+                    self.project_yaml(root, lambda data, target=bad: data["GPIO"].pop(target, None))
 
     def test_long_syscfg_path_notice_wraps_within_90_columns(self):
         root, _code = self.generate("g3507")

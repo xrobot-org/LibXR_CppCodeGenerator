@@ -717,8 +717,55 @@ _CMSIS_INSTANCE_MACRO = re.compile(
     r"FLASH|EXTI|SYSCFG|DBGMCU|SCB|NVIC|SysTick|MPU|FPU|ITM|DWT|CoreDebug|TPI|"
     r"ICACHE|DCACHE|GTZC|VREFBUF|CORDIC|FMAC|JPEG|RAMCFG|OTFDEC|IPCC|HSEM)\d*"
 )
-_HAL_MACROS = frozenset({"NULL", "UNUSED", "UID_BASE"})
+_HAL_MACROS = frozenset({"UNUSED", "UID_BASE"})
+_STD_HEADER_MACROS = frozenset(
+    {
+        "NULL",
+        "EOF",
+        "SIZE_MAX",
+        "INT8_MIN",
+        "INT8_MAX",
+        "UINT8_MAX",
+        "INT16_MIN",
+        "INT16_MAX",
+        "UINT16_MAX",
+        "INT32_MIN",
+        "INT32_MAX",
+        "UINT32_MAX",
+        "INT64_MIN",
+        "INT64_MAX",
+        "UINT64_MAX",
+    }
+)
 _CPP_SIMPLE_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def wrap_comment(text: str, indent: str = "") -> list[str]:
+    """一段注释折行成不超过 90 列的行，超长单词/路径词元按斜杠或列宽切分，每行带 indent 和 "// " 前缀。
+    Wrap a comment into lines of at most 90 columns (splitting long path tokens cleanly), with
+    indent and "// " on every line.
+    """
+    limit = 85
+    words, lines, line = text.split(), [], ""
+    for word in words:
+        if len(word) > limit:
+            if line:
+                lines.append(f"{indent}// {line}")
+                line = ""
+            while len(word) > limit:
+                slash = word.rfind("/", 0, limit)
+                cut = slash + 1 if slash > 0 else limit
+                lines.append(f"{indent}// {word[:cut]}")
+                word = word[cut:]
+            line = word
+        elif line and len(line) + 1 + len(word) > limit:
+            lines.append(f"{indent}// {line}")
+            line = word
+        else:
+            line = f"{line} {word}".strip()
+    if line:
+        lines.append(f"{indent}// {line}")
+    return lines
 
 
 def _escape_cpp_string(value: str) -> str:
@@ -747,9 +794,9 @@ def _gpio_object_name(port: str, gpio_data: dict) -> str:
 
 
 def cpp_name_problem(name: str) -> str:
-    """C++ 对象名因语法、关键字或保留标识符规则而不能用的原因；可用时为空串。
-    Why a C++ object name cannot be used by language rules (invalid identifier, keyword, or
-    reserved identifier); empty when usable.
+    """C++ 对象名因语法、关键字、保留标识符或标准库宏而不能用的原因；可用时为空串。
+    Why a C++ object name cannot be used by language rules (invalid identifier, keyword,
+    reserved identifier, or standard library macro); empty when usable.
     """
     if not CPP_IDENTIFIER.fullmatch(name):
         return tr("is not a valid C++ identifier", "不是合法的 C++ 标识符")
@@ -757,6 +804,8 @@ def cpp_name_problem(name: str) -> str:
         return tr("is a C++ keyword", "是 C++ 关键字")
     if "__" in name or re.match(r"_[A-Z]", name) or name == "main":
         return tr("is a reserved C++ identifier", "是 C++ 保留标识符")
+    if name in _STD_HEADER_MACROS:
+        return tr("is a standard library macro", "是标准库宏")
     return ""
 
 
@@ -766,7 +815,7 @@ def gpio_name_problems(
     use_xrobot: bool,
     *,
     vendor_problem: Callable[[str], str] | None = None,
-    existing_objects: dict[str, str] | None = None,
+    existing_objects: dict[int, str] | None = None,
 ) -> list[str]:
     """统一检查各平台 GPIO 对象名是否非法、冲突于语言/SDK 宏、已有对象或生成代码中的其他名字。
     Check across platforms whether any GPIO object name breaks C++ identifier rules or collides
@@ -777,12 +826,12 @@ def gpio_name_problems(
         counts[occurrence.text] = counts.get(occurrence.text, 0) + 1
     expected_uses = 2 if use_xrobot else 1
     problems: list[str] = []
-    for name, where in entries:
+    for idx, (name, where) in enumerate(entries):
         problem = cpp_name_problem(name)
         if not problem and vendor_problem is not None:
             problem = vendor_problem(name)
-        if not problem and existing_objects and name in existing_objects:
-            kind = existing_objects[name]
+        if not problem and existing_objects and idx in existing_objects:
+            kind = existing_objects[idx]
             problem = tr(
                 f"is already used by the {kind} object",
                 f"已被 {kind} 对象使用",
@@ -3047,9 +3096,9 @@ class PeripheralFactory:
         vid = number["vid"]
         pid = number["pid"]
         bcd = number["bcd"]
-        manufacturer = inst_cfg["manufacturer"].replace('"', '\\"')
-        product = inst_cfg["product"].replace('"', '\\"')
-        serial = inst_cfg["serial"].replace('"', '\\"')
+        manufacturer = _escape_cpp_string(inst_cfg["manufacturer"])
+        product = _escape_cpp_string(inst_cfg["product"])
+        serial = _escape_cpp_string(inst_cfg["serial"])
         cdcs = _cdc_items(inst_cfg)
 
         _use_header("stm32_usb_otg.hpp" if is_otg else "stm32_usb_fsdev.hpp")

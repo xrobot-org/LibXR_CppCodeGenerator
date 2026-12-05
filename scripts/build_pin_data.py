@@ -502,21 +502,16 @@ def main() -> None:
             "give --st-data, --sysconfig with --mspm0-sdk, or --hpm-datasheet with --hpm-sdk"
         )
     obsolete_paths: list[Path] = []
-    with tempfile.TemporaryDirectory(dir=args.output) as tmp_dir:
+    with tempfile.TemporaryDirectory(dir=args.output, prefix=".staging-") as tmp_dir:
         staging = Path(tmp_dir)
-        written_names: set[str] = set()
         if args.st_data is not None:
             obsolete_paths.extend(args.output.glob("stm32*.json.gz"))
             obsolete_paths.append(args.output / "LICENSE-ST.txt")
             index, shards = build_stm32(args.st_data)
             write_gzip_json(staging / "stm32.json.gz", index)
-            written_names.add("stm32.json.gz")
             for shard, sets in shards.items():
-                name = f"stm32-{shard}.json.gz"
-                write_gzip_json(staging / name, sets)
-                written_names.add(name)
+                write_gzip_json(staging / f"stm32-{shard}.json.gz", sets)
             (staging / "LICENSE-ST.txt").write_bytes((args.st_data / "LICENSE").read_bytes())
-            written_names.add("LICENSE-ST.txt")
         if args.sysconfig is not None:
             mspm0_files = (
                 "mspm0.json.gz",
@@ -547,7 +542,6 @@ def main() -> None:
             ti_bytes = (args.sysconfig / "dist" / "license.txt").read_bytes()
             ti_text = ti_bytes.decode("cp1252").replace("\r\n", "\n")
             (staging / "LICENSE-TI.txt").write_text(ti_text, encoding="utf-8", newline="\n")
-            written_names.update(mspm0_files)
         if args.hpm_sdk is not None:
             hpm_files = ("hpm.json.gz", "LICENSE-HPM.txt")
             obsolete_paths.extend(args.output / name for name in hpm_files)
@@ -558,7 +552,6 @@ def main() -> None:
             # SDK 的许可证原文随数据分发。
             # The SDK's license text is distributed with the data.
             (staging / "LICENSE-HPM.txt").write_bytes((args.hpm_sdk / "LICENSE").read_bytes())
-            written_names.update(hpm_files)
 
         _publish_staged(staging, args.output, obsolete_paths)
 
@@ -577,7 +570,7 @@ def _publish_staged(staging: Path, output: Path, obsolete_paths: list[Path]) -> 
             seen_obsolete.add(old)
             unique_obsolete.append(old)
 
-    with tempfile.TemporaryDirectory(dir=output) as backup_dir:
+    with tempfile.TemporaryDirectory(dir=output, prefix=".backup-") as backup_dir:
         backup = Path(backup_dir)
         undo_log: list[tuple[Path, Path | None]] = []
         try:

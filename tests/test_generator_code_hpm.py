@@ -567,6 +567,8 @@ class GenerationChecks(TestCase):
             ("i2c3", "is already used by the I2C object"),
             ("__led", "is a reserved C++ identifier"),
             ("1led", "is not a valid C++ identifier"),
+            ("UINT32_MAX", "is a standard library macro"),
+            ("NULL", "is a standard library macro"),
         ):
             with self.subTest(name=name):
                 generator.initialize_registry(False)
@@ -652,6 +654,42 @@ class GenerationChecks(TestCase):
             _root, code = self.generate(root=root)
         notice = " ".join(line.removeprefix("//").strip() for line in code.splitlines()[:6])
         self.assertIn("defines the pins in init_bsp_pins(), which main.c does not call", notice)
+
+        with self.assertRaises(SystemExit), self.assertLogs(level="ERROR") as logs:
+            self.generate("GPIO:\n  pa10: 'foo /*'\n  pa3: timebase\n")
+        error_text = "\n".join(logs.output)
+        self.assertIn("GPIO.pa10 'foo /*': is not a valid C++ identifier", error_text)
+        self.assertIn(
+            "GPIO.pa3 'timebase': collides with a name the generated code uses", error_text
+        )
+
+        generator.initialize_registry(False)
+        generator.reset_settings()
+        with self.assertRaises(SystemExit), self.assertLogs(level="ERROR") as dup_logs:
+            self.generate("GPIO:\n  pa10: same_led\n  pa3: same_led\n")
+        dup_text = "\n".join(dup_logs.output)
+        self.assertNotIn("GPIO.pa10 'same_led'", dup_text)
+        self.assertIn("GPIO.pa3 'same_led': is already used by the GPIO object", dup_text)
+
+    def test_long_hpmpc_path_notice_wraps_within_90_columns(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        config = root / ".config.yaml"
+        loaded = yaml.safe_load(config.read_text(encoding="utf-8"))
+        loaded["Hpmpc"] = "/".join(["nested_board_dir"] * 8) + "/tool_config.hpmpc"
+        config.write_text(yaml.dump(loaded), encoding="utf-8")
+        (root / "User").mkdir()
+        output = root / "User" / "app_main.cpp"
+        generator.generate(str(config), str(output), True, "")
+        notice_lines = []
+        for line in output.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("//"):
+                break
+            notice_lines.append(line)
+        self.assertGreaterEqual(len(notice_lines), 3)
+        for line in notice_lines[1:]:
+            self.assertLessEqual(len(line), 90, msg=f"HPM notice line too long: {line!r}")
 
     def test_parse_project_exits_when_save_to_yaml_fails(self):
         root = project_of("hpm5301evklite")
