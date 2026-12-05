@@ -82,10 +82,42 @@ class HpmModels(TestCase):
         self.assertEqual(
             (layout.platform, layout.part, layout.package), ("hpm", "HPM5301", "QFN48")
         )
-        self.assertEqual(layout_to_dict(layout)["pin_count"], 29)
+        self.assertEqual(layout_to_dict(layout)["pin_count"], 48)
         pin = next(pin for pin in layout.pins if pin.name == "PA00")
         self.assertEqual(pin.position, "12")
         self.assertEqual(pin.extra["modes"]["UART0_TXD"], 2)
+
+    def test_packages_include_power_reset_clock_and_dedicated_usb_pins(self):
+        expected_counts = {
+            ("HPM5301", "QFN48"): 48,
+            ("HPM5361", "QFN48"): 48,
+            ("HPM5361", "LQFP64"): 64,
+            ("HPM5361", "LQFP100"): 100,
+        }
+        for (soc, package), count in expected_counts.items():
+            with self.subTest(soc=soc, package=package):
+                layout = layout_pins(soc, package)
+                self.assertEqual(len(layout.pins), count)
+                self.assertEqual(
+                    [int(pin.position) for pin in layout.pins],
+                    list(range(1, count + 1)),
+                )
+        qfn48 = {pin.name: pin for pin in layout_pins("HPM5301", "QFN48").pins}
+        self.assertEqual(qfn48["RESETN"].type, "Reset")
+        self.assertEqual(qfn48["WAKEUP"].type, "Wakeup")
+        self.assertEqual(qfn48["XTALI"].type, "Clock")
+        self.assertEqual(qfn48["XTALO"].type, "Clock")
+        self.assertEqual(qfn48["VDD_OTPCAP"].type, "Power")
+        self.assertEqual(qfn48["VDD_PMCCAP"].type, "Power")
+        self.assertEqual(qfn48["VDD_SOC"].type, "Power")
+        self.assertEqual(qfn48["RESETN"].signals, [])
+        self.assertNotIn("VPMC", qfn48["PY00"].signals)
+
+        lqfp100 = {pin.name: pin for pin in layout_pins("HPM5361", "LQFP100").pins}
+        self.assertEqual(lqfp100["USB_DP"].type, "USB")
+        self.assertEqual(lqfp100["USB_DM"].type, "USB")
+        self.assertEqual(lqfp100["DCDC_GND"].type, "Power")
+        self.assertEqual(lqfp100["VSS"].type, "Power")
 
     def test_a_gpio_mux_is_not_a_peripheral_signal(self):
         self.assertIsNone(pin_layout.recognize_hpm("GPIO_A_00"))
@@ -216,7 +248,7 @@ class Dispatch(TestCase):
         )
 
     def test_the_output_fields_are_the_same_for_every_platform(self):
-        for model in ("STM32F103C8T6", "MSPM0G3507SPMR"):
+        for model in ("STM32F103C8T6", "MSPM0G3507SPMR", "HPM5301"):
             with self.subTest(model=model):
                 info = layout_to_dict(layout_pins(model))
                 self.assertEqual(
@@ -346,6 +378,12 @@ class Recognition(TestCase):
                     for signal, _ in signals:
                         if not re.fullmatch(r"P[A-C]\d+(/P[A-C]\d+)*", signal):
                             self.assertIsNotNone(pin_layout.recognize_mspm0(signal), signal)
+        for soc in pin_layout.load_data("hpm")["socs"].values():
+            for pins in soc["packages"].values():
+                for _, _, _, _, signals in pins:
+                    for signal, _ in signals:
+                        if not signal.startswith("GPIO_"):
+                            self.assertIsNotNone(pin_layout.recognize_hpm(signal), signal)
 
 
 class DataFiles(TestCase):
@@ -354,21 +392,29 @@ class DataFiles(TestCase):
     """
 
     def test_every_data_set_records_its_source_and_license(self):
-        for platform, vendor in (("stm32", "STMicroelectronics"), ("mspm0", "Texas Instruments")):
+        for platform, vendor in (
+            ("stm32", "STMicroelectronics"),
+            ("mspm0", "Texas Instruments"),
+            ("hpm", "HPMicro"),
+        ):
             with self.subTest(platform=platform):
                 source = pin_layout.load_data(platform)["source"]
                 self.assertEqual(source["vendor"], vendor)
                 self.assertTrue(source["license"])
         self.assertRegex(pin_layout.load_data("stm32")["source"]["commit"], r"^[0-9a-f]{40}$")
         self.assertRegex(pin_layout.load_data("mspm0")["source"]["version"], r"^\d+\.\d+\.\d+")
+        self.assertRegex(pin_layout.load_data("hpm")["source"]["commit"], r"^[0-9a-f]{40}$")
 
     def test_the_license_texts_are_next_to_the_data(self):
         st = (pin_layout.DATA / "LICENSE-ST.txt").read_text(encoding="utf-8")
         ti = (pin_layout.DATA / "LICENSE-TI.txt").read_text(encoding="utf-8")
+        hpm = (pin_layout.DATA / "LICENSE-HPM.txt").read_text(encoding="utf-8")
         self.assertIn("BSD 3-Clause License", st)
         self.assertIn("STMicroelectronics", st)
         self.assertIn("Texas Instruments Incorporated", ti)
         self.assertIn("TI Devices", ti)
+        self.assertIn("BSD 3-Clause", hpm)
+        self.assertIn("HPMicro", hpm)
 
     def test_every_part_points_to_a_pin_set_in_an_existing_shard(self):
         parts = pin_layout.load_data("stm32")["parts"]
