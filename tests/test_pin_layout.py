@@ -82,10 +82,42 @@ class HpmModels(TestCase):
         self.assertEqual(
             (layout.platform, layout.part, layout.package), ("hpm", "HPM5301", "QFN48")
         )
-        self.assertEqual(layout_to_dict(layout)["pin_count"], 29)
+        self.assertEqual(layout_to_dict(layout)["pin_count"], 48)
         pin = next(pin for pin in layout.pins if pin.name == "PA00")
         self.assertEqual(pin.position, "12")
         self.assertEqual(pin.extra["modes"]["UART0_TXD"], 2)
+
+    def test_packages_include_power_reset_clock_and_dedicated_usb_pins(self):
+        expected_counts = {
+            ("HPM5301", "QFN48"): 48,
+            ("HPM5361", "QFN48"): 48,
+            ("HPM5361", "LQFP64"): 64,
+            ("HPM5361", "LQFP100"): 100,
+        }
+        for (soc, package), count in expected_counts.items():
+            with self.subTest(soc=soc, package=package):
+                layout = layout_pins(soc, package)
+                self.assertEqual(len(layout.pins), count)
+                self.assertEqual(
+                    [int(pin.position) for pin in layout.pins],
+                    list(range(1, count + 1)),
+                )
+        qfn48 = {pin.name: pin for pin in layout_pins("HPM5301", "QFN48").pins}
+        self.assertEqual(qfn48["RESETN"].type, "Reset")
+        self.assertEqual(qfn48["WAKEUP"].type, "Wakeup")
+        self.assertEqual(qfn48["XTALI"].type, "Clock")
+        self.assertEqual(qfn48["XTALO"].type, "Clock")
+        self.assertEqual(qfn48["VDD_OTPCAP"].type, "Power")
+        self.assertEqual(qfn48["VDD_PMCCAP"].type, "Power")
+        self.assertEqual(qfn48["VDD_SOC"].type, "Power")
+        self.assertEqual(qfn48["RESETN"].signals, [])
+        self.assertNotIn("VPMC", qfn48["PY00"].signals)
+
+        lqfp100 = {pin.name: pin for pin in layout_pins("HPM5361", "LQFP100").pins}
+        self.assertEqual(lqfp100["USB_DP"].type, "USB")
+        self.assertEqual(lqfp100["USB_DM"].type, "USB")
+        self.assertEqual(lqfp100["DCDC_GND"].type, "Power")
+        self.assertEqual(lqfp100["VSS"].type, "Power")
 
     def test_a_gpio_mux_is_not_a_peripheral_signal(self):
         self.assertIsNone(pin_layout.recognize_hpm("GPIO_A_00"))

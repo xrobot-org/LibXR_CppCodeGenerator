@@ -21,6 +21,86 @@ HPM_SOC_IP = re.compile(r"^#define\s+HPM_(\w+?)_BASE\b", re.M)
 # Peripherals whose signal name differs from the instance of hpm_soc_ip.h: the peripheral of
 # OPA0_INN0 is OPAMP0.
 HPM_IP_ALIASES = {"OPA": "OPAMP"}
+HPM_ANALOG_PREFIX = re.compile(r"^(ADC|DAC|ACMP|OPA)")
+
+
+def hpm_pin_type(name: str) -> str:
+    """按 HPM 引脚名给出类型：PA/PB/PY 等为 GPIO，此外区分 Reset、Clock、Wakeup、USB、Boot 与 Power。
+    Return the pin type from an HPM pin name: PA/PB/PY pads are GPIO, and dedicated pins map to
+    Reset, Clock, Wakeup, USB, Boot, or Power.
+    """
+    if HPM_PAD.fullmatch(name):
+        return "GPIO"
+    if name == "RESETN":
+        return "Reset"
+    if name in ("XTALI", "XTALO"):
+        return "Clock"
+    if name == "WAKEUP":
+        return "Wakeup"
+    if name in ("USB_DP", "USB_DM"):
+        return "USB"
+    if name.startswith("BOOT"):
+        return "Boot"
+    return "Power"
+
+
+def _hpm_pin_table_layout(table: list[list[str | None]]) -> tuple[list[str], int, int, int] | None:
+    """识别中英文 HPM 数据手册的 PINMUX 表头，返回 ([封装...], PIN 列, 数字功能列, 模拟功能列)；
+    非 PINMUX 表（如仅含 IO 电源的 PIOC 表）返回 None。
+    Identify English or Chinese HPM datasheet PINMUX headers; return ([packages...], pin_col,
+    digital_col, analog_col), or None for non-PINMUX tables such as PIOC power-only tables.
+    """
+    if len(table) < 3 or len(table[1]) < 6:
+        return None
+    headers = [re.sub(r"\s+", "", str(cell or "")) for cell in table[1]]
+    pin_col = next((i for i, h in enumerate(headers) if h in ("PINNAME", "PIN名称")), None)
+    if pin_col is None or pin_col == 0 or pin_col + 2 >= len(headers):
+        return None
+    analog_header = headers[pin_col + 2]
+    if analog_header != "模拟功能" and "analog" not in analog_header.lower():
+        return None
+    packages = [re.sub(r"[^A-Z0-9]", "", headers[i].upper()) for i in range(pin_col)]
+    return packages, pin_col, pin_col + 1, pin_col + 2
+
+
+def _parse_hpm_pin_name(raw_name: str | None, raw_digital: str | None) -> str:
+    """还原跨列折行的非 GPIO 引脚名（如 VDD_OTPC + "- AP" -> VDD_OTPCAP）。
+    Reconstruct wrapped non-GPIO pin names whose suffix split into the digital function column.
+    """
+    name = re.sub(r"\s+", "", str(raw_name or ""))
+    if not name or HPM_PAD.fullmatch(name):
+        return name
+    digital = str(raw_digital or "").strip()
+    wrap_match = re.fullmatch(r"-\s*([A-Z0-9_]+)", digital)
+    if wrap_match:
+        name += wrap_match.group(1)
+    return name
+
+
+def _split_hpm_balls(raw_ball: str | None) -> list[str]:
+    """拆分单元格内逗号分隔的多球号并去掉空白和占位符（如 VDD_SOC、VSS）。
+    Split comma-separated multi-ball cells while stripping whitespace and placeholders.
+    """
+    compact = re.sub(r"\s+", "", str(raw_ball or ""))
+    if not compact or compact == "-":
+        return []
+    return [ball for ball in compact.split(",") if ball and ball != "-"]
+
+
+def _parse_hpm_analog(raw_analog: str | None) -> list[str]:
+    """解析模拟功能单元格中的信号名，将折行的名字拼回（如 _INP6、NP6）。
+    Parse analog signal names from a cell, joining wrapped continuations back together.
+    """
+    names: list[str] = []
+    for part in str(raw_analog or "").split("\n"):
+        part = part.strip()
+        if part in ("", "-"):
+            continue
+        if (part.startswith("_") or not HPM_ANALOG_PREFIX.match(part)) and names:
+            names[-1] += part
+        else:
+            names.append(part)
+    return names
 
 
 def read_hpm_signals(soc_dir: Path) -> dict[str, list[list]]:
@@ -35,51 +115,41 @@ def read_hpm_signals(soc_dir: Path) -> dict[str, list[list]]:
     return signals
 
 
-def read_hpm_balls(datasheet: Path) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
-    """数据手册 PINMUX 表里的焊盘封装映射：焊盘 -> 封装 -> 球号；以及每个焊盘的模拟功能
+def read_hpm_balls(
+    datasheet: Path,
+) -> tuple[dict[str, dict[str, list[str]]], dict[str, list[str]]]:
+    """数据手册 PINMUX 表里的引脚封装映射：引脚名 -> 封装 -> [球号...]；以及每个焊盘的模拟功能
     （ADC0_IN2 等，数字的 hpm_iomux.h 里没有它们；单元格里折行的名字拼回去）。
-    The pad-package map from the PINMUX table of a datasheet: pad -> package -> ball; and the
-    analog functions of each pad (ADC0_IN2, ...; the digital hpm_iomux.h does not have them,
-    names wrapped inside a cell are joined back).
+    The pin-package map from the PINMUX table of a datasheet: pin name -> package -> [balls...];
+    and the analog functions of each pad (ADC0_IN2, ...; the digital hpm_iomux.h does not have
+    them, names wrapped inside a cell are joined back).
     """
     import pdfplumber
 
-    balls: dict[str, dict[str, str]] = {}
+    balls: dict[str, dict[str, list[str]]] = {}
     analog: dict[str, list[str]] = {}
     with pdfplumber.open(datasheet) as pdf:
         for page in pdf.pages:
             for table in page.extract_tables():
-                if (
-                    len(table) < 3
-                    or len(table[1]) < 5
-                    or not table[1][4]
-                    or table[1][4] != "PINNAME"
-                ):
+                layout = _hpm_pin_table_layout(table)
+                if layout is None:
                     continue
-                packages = [re.sub(r"[^A-Z0-9]", "", str(name).upper()) for name in table[1][:4]]
+                packages, pin_col, digital_col, analog_col = layout
                 for row in table[2:]:
-                    pad = str(row[4]).strip() if row[4] else ""
-                    if not HPM_PAD.fullmatch(pad):
+                    pin_name = _parse_hpm_pin_name(row[pin_col], row[digital_col])
+                    if not pin_name:
                         continue
                     for index, package in enumerate(packages):
-                        ball = str(row[index]).strip() if row[index] else ""
-                        if not ball or ball == "-":
+                        pin_balls = _split_hpm_balls(row[index])
+                        if not pin_balls:
                             continue
-                        balls.setdefault(pad, {})[package] = ball
-                    names: list[str] = []
-                    for part in str(row[6] or "").split("\n"):
-                        if part in ("", "-"):
-                            continue
-                        # 名字在单元格里折行：下半段以下划线开头，拼回上一个名字。
-                        # A name wraps inside the cell: the second half starts with an
-                        # underscore and continues the previous name.
-                        if part.startswith("_") and names:
-                            names[-1] += part
-                        else:
-                            names.append(part)
-                    if names:
-                        known = analog.setdefault(pad, [])
-                        known.extend(name for name in names if name not in known)
+                        pkg_balls = balls.setdefault(pin_name, {}).setdefault(package, [])
+                        pkg_balls.extend(b for b in pin_balls if b not in pkg_balls)
+                    if HPM_PAD.fullmatch(pin_name):
+                        names = _parse_hpm_analog(row[analog_col])
+                        if names:
+                            known = analog.setdefault(pin_name, [])
+                            known.extend(name for name in names if name not in known)
     return balls, analog
 
 
@@ -117,11 +187,11 @@ def hpm_signal_instance(name: str) -> str:
 
 
 def build_hpm(sdk: Path, datasheet: Path, series: str, commit: str | None = None) -> dict:
-    """HPM 数据：一个系列（HPM5300）里每个 SoC 的各封装引脚；信号取自 SDK 的 hpm_iomux.h
-    （BSD-3-Clause），球号取自该系列的数据手册 PINMUX 表（hpmicro.com）。
-    The HPM data: the pins of each package of every SoC of one series (HPM5300); the signals
-    come from the SDK's hpm_iomux.h (BSD-3-Clause), the balls from that series' datasheet PINMUX
-    table (hpmicro.com).
+    """HPM 数据：一个系列（HPM5300）里每个 SoC 的各封装引脚；GPIO 信号取自 SDK 的 hpm_iomux.h
+    （BSD-3-Clause），球号以及电源、复位、晶振等专用引脚取自该系列的数据手册 PINMUX 表（hpmicro.com）。
+    The HPM data: the pins of each package of every SoC of one series (HPM5300); the GPIO signals
+    come from the SDK's hpm_iomux.h (BSD-3-Clause), while the balls plus power, reset, crystal,
+    and other dedicated pins come from that series' datasheet PINMUX table (hpmicro.com).
 
     数据手册的模拟功能是全系列共用的一张表，按各 SoC 的 hpm_soc_ip.h 只留它有的外设：HPM5301
     没有 ADC1、DAC 和运放。封装取自数据手册的订购型号；手册没有列出的 SoC 不进数据。
@@ -171,18 +241,14 @@ def build_hpm(sdk: Path, datasheet: Path, series: str, commit: str | None = None
         for package in balls[next(iter(balls))]:
             if package not in ordered[soc_dir.name]:
                 continue
-            pins = [
-                [
-                    ball,
-                    pad,
-                    "GPIO",
-                    None,
-                    signals.get(pad, []),
-                ]
-                for pad, package_balls in sorted(balls.items())
-                for ball in [package_balls.get(package)]
-                if ball and pad in signals
-            ]
+            pins = []
+            for name, package_balls in sorted(balls.items()):
+                pin_type = hpm_pin_type(name)
+                if pin_type == "GPIO" and name not in signals:
+                    continue
+                pin_signals = signals.get(name, []) if pin_type == "GPIO" else []
+                for ball in package_balls.get(package, []):
+                    pins.append([ball, name, pin_type, None, pin_signals])
             pins.sort(key=lambda pin: (len(pin[0]), pin[0]))
             packages[package] = pins
         socs[soc_dir.name] = {"packages": packages}
