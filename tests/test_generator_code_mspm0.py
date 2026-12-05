@@ -746,17 +746,22 @@ class Generation(MSPM0TestCase):
 
     def test_long_syscfg_path_notice_wraps_within_90_columns(self):
         root, _code = self.generate("g3507")
-        long_syscfg = "very/deep/nested/configuration/folder/board_v2_controller_rev3.syscfg"
-        self.project_yaml(root, lambda data: data.update(Syscfg=long_syscfg))
-        code = self.regenerate(root)
-        notice_lines = []
-        for line in code.splitlines():
-            if not line.startswith("//"):
-                break
-            notice_lines.append(line)
-        self.assertGreaterEqual(len(notice_lines), 3)
-        for line in notice_lines[1:]:
-            self.assertLessEqual(len(line), 90, msg=f"Notice line too long: {line!r}")
+        for syscfg in (
+            "very/deep/nested/configuration/folder/board_v2_controller_rev3.syscfg",
+            f"{'very_long_segment_' * 6}board.syscfg",
+            "/".join(["nested_dir"] * 10) + "/target.syscfg",
+        ):
+            with self.subTest(syscfg=syscfg):
+                self.project_yaml(root, lambda data, path=syscfg: data.update(Syscfg=path))
+                code = self.regenerate(root)
+                notice_lines = []
+                for line in code.splitlines():
+                    if not line.startswith("//"):
+                        break
+                    notice_lines.append(line)
+                self.assertGreaterEqual(len(notice_lines), 3)
+                for line in notice_lines[1:]:
+                    self.assertLessEqual(len(line), 90, msg=f"Notice line too long: {line!r}")
 
     def test_power_manager_is_generated_always_and_registered_only_with_xrobot(self):
         # power_manager 对象总是生成，登记只在使用 XRobot 时；GPIO 不能再叫 power_manager。

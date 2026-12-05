@@ -148,9 +148,20 @@ def _comment(text: str, indent: str = "") -> list[str]:
     Wrap a comment into lines of at most 90 columns; every line carries the indent and the
     "// " prefix.
     """
+    limit = 85
     words, lines, line = text.split(), [], ""
     for word in words:
-        if line and len(line) + 1 + len(word) > 85:
+        if len(word) > limit:
+            if line:
+                lines.append(f"{indent}// {line}")
+                line = ""
+            while len(word) > limit:
+                slash = word.rfind("/", 0, limit)
+                cut = slash + 1 if slash > 0 else limit
+                lines.append(f"{indent}// {word[:cut]}")
+                word = word[cut:]
+            line = word
+        elif line and len(line) + 1 + len(word) > limit:
             lines.append(f"{indent}// {line}")
             line = word
         else:

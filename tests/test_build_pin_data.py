@@ -3,6 +3,7 @@ scripts/build_pin_data.py: tests for temp-directory staging and failure preserva
 """
 
 import importlib.util
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -91,3 +92,48 @@ class AtomicPinDataBuildTests(TestCase):
             self.assertTrue((out / "stm32.json.gz").is_file())
             self.assertTrue((out / "stm32-F4.json.gz").is_file())
             self.assertEqual((out / "LICENSE-ST.txt").read_text(encoding="utf-8"), "BSD-NEW")
+
+    def test_mid_publish_replace_error_rolls_back_previous_files(self):
+        mod = load_script()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_data = root / "st_data"
+            st_data.mkdir()
+            (st_data / "LICENSE").write_text("BSD-NEW", encoding="utf-8")
+            out = root / "out"
+            out.mkdir()
+            stale = out / "stm32-OLD.json.gz"
+            stale.write_bytes(b"old-shard")
+            old_index = out / "stm32.json.gz"
+            old_index.write_bytes(b"old-index")
+
+            fake_index = {"parts": {"STM32F407VG": ["F4", "abc"]}}
+            fake_shards = {"F4": {"abc": {"package": "LQFP100", "pins": []}}}
+            real_replace = os.replace
+
+            def failing_replace(src, dst):
+                if (
+                    Path(dst) == out / "stm32.json.gz"
+                    and Path(src).name == "stm32.json.gz"
+                    and Path(src).read_bytes() != b"old-index"
+                ):
+                    raise PermissionError("simulated locked target")
+                return real_replace(src, dst)
+
+            with (
+                mock.patch.object(mod, "build_stm32", return_value=(fake_index, fake_shards)),
+                mock.patch.object(mod.os, "replace", side_effect=failing_replace),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["build_pin_data.py", "--st-data", str(st_data), "--output", str(out)],
+                ),
+                self.assertRaises(PermissionError),
+            ):
+                mod.main()
+
+            self.assertEqual(stale.read_bytes(), b"old-shard")
+            self.assertEqual(old_index.read_bytes(), b"old-index")
+            self.assertEqual(
+                {p.name for p in out.iterdir()}, {"stm32-OLD.json.gz", "stm32.json.gz"}
+            )

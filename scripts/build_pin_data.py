@@ -560,11 +560,49 @@ def main() -> None:
             (staging / "LICENSE-HPM.txt").write_bytes((args.hpm_sdk / "LICENSE").read_bytes())
             written_names.update(hpm_files)
 
-        for staged in sorted(staging.iterdir()):
-            os.replace(staged, args.output / staged.name)
-        for old in obsolete_paths:
-            if old.name not in written_names:
-                old.unlink(missing_ok=True)
+        _publish_staged(staging, args.output, obsolete_paths)
+
+
+def _publish_staged(staging: Path, output: Path, obsolete_paths: list[Path]) -> None:
+    """把暂存目录中的产出原子替换进 output 并移除过期文件；任一步骤失败时回滚已替换和已移出的旧文件。
+    Publish staged artifacts into output with backup and rollback so any replace failure restores
+    the previous state cleanly.
+    """
+    staged_files = sorted(staging.iterdir())
+    written_names = {path.name for path in staged_files}
+    unique_obsolete: list[Path] = []
+    seen_obsolete: set[Path] = set()
+    for old in obsolete_paths:
+        if old.name not in written_names and old not in seen_obsolete:
+            seen_obsolete.add(old)
+            unique_obsolete.append(old)
+
+    with tempfile.TemporaryDirectory(dir=output) as backup_dir:
+        backup = Path(backup_dir)
+        backed_up: list[tuple[Path, Path]] = []
+        created: list[Path] = []
+        try:
+            for staged in staged_files:
+                dst = output / staged.name
+                if dst.exists():
+                    bkp = backup / staged.name
+                    os.replace(dst, bkp)
+                    backed_up.append((dst, bkp))
+                else:
+                    created.append(dst)
+                os.replace(staged, dst)
+            for old in unique_obsolete:
+                if old.exists():
+                    bkp = backup / old.name
+                    os.replace(old, bkp)
+                    backed_up.append((old, bkp))
+        except BaseException:
+            for dst in created:
+                dst.unlink(missing_ok=True)
+            for dst, bkp in reversed(backed_up):
+                if bkp.exists():
+                    os.replace(bkp, dst)
+            raise
 
 
 if __name__ == "__main__":
