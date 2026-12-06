@@ -2005,6 +2005,144 @@ class PeripheralChecks(TestCase):
         self.assertIn("ADC3: ADC3_IRQn has preemption priority 0", adc3_text)
         self.assertNotIn("ADC_IRQn", adc3_text)
 
+    def test_uart_dma_nvic_missing_mismatch_and_freertos_max_syscall(self):
+        # 1. DMA 串口存在其它 NVIC 项但缺少自身全局中断条目时应警告。
+        missing_uart_irq_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.CPN=STM32F407IGH6
+            Mcu.IP0=USART3
+            Mcu.IP1=TIM6
+            USART3.BaudRate=115200
+            Dma.Request0=USART3_RX
+            Dma.USART3_RX.0.Instance=DMA1_Stream1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.DMA1_Stream1_IRQn=true\\:5\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(missing_uart_irq_ioc)
+        self.assertIn(
+            "USART3: DMA is enabled but no NVIC global interrupt entry was found",
+            "\n".join(logs.output),
+        )
+
+        # 最小 .ioc 完全没有（除时基外的）NVIC 条目时不报缺失串口全局中断警告。
+        minimal_no_nvic_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.CPN=STM32F407IGH6
+            Mcu.IP0=USART3
+            Mcu.IP1=TIM6
+            USART3.BaudRate=115200
+            Dma.Request0=USART3_RX
+            Dma.USART3_RX.0.Instance=DMA1_Stream1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(minimal_no_nvic_ioc)
+
+        # 2. 同核 NVIC 下串口全局中断与 DMA 中断抢占优先级不一致应警告；一致（含共享向量）不报。
+        prio_mismatch_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.CPN=STM32F407IGH6
+            Mcu.IP0=USART3
+            Mcu.IP1=TIM2
+            USART3.BaudRate=115200
+            Dma.Request0=USART3_RX
+            Dma.USART3_RX.0.Instance=DMA1_Stream1
+            NVIC.TimeBase=TIM2_IRQn
+            NVIC.TimeBaseIP=TIM2
+            NVIC.TIM2_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.USART3_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.DMA1_Stream1_IRQn=true\\:5\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(prio_mismatch_ioc)
+        self.assertIn(
+            "USART3: preemption priority mismatch between USART3_IRQn (0) and DMA1_Stream1_IRQn (5)",
+            "\n".join(logs.output),
+        )
+
+        prio_match_ioc = prio_mismatch_ioc.replace(
+            "NVIC.USART3_IRQn=true\\:0\\:0\\:false\\:true",
+            "NVIC.USART3_IRQn=true\\:5\\:0\\:false\\:true",
+        )
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(prio_match_ioc)
+
+        shared_vec_match_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32G0
+            Mcu.CPN=STM32G0B1CBT6
+            Mcu.IP0=USART4
+            Mcu.IP1=TIM6
+            USART4.BaudRate=115200
+            Dma.Request0=USART4_RX
+            Dma.Request1=USART4_TX
+            Dma.USART4_RX.0.Instance=DMA1_Channel4
+            Dma.USART4_TX.1.Instance=DMA1_Channel5
+            NVIC.TimeBase=TIM6_DAC_LPTIM1_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_LPTIM1_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.USART3_4_5_6_LPUART1_IRQn=true\\:2\\:0\\:false\\:true
+            NVIC.DMA1_Ch4_7_DMAMUX1_OVR_IRQn=true\\:2\\:0\\:false\\:true
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(shared_vec_match_ioc)
+
+        # 3. 双核不同 NVIC 根（NVIC1 vs NVIC2）不跨核误报抢占优先级不一致。
+        dual_root_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32WL
+            Mcu.CPN=STM32WL55JC
+            Mcu.IP0=USART1
+            Mcu.IP1=TIM6
+            USART1.BaudRate=115200
+            Dma.Request0=USART1_RX
+            Dma.USART1_RX.0.Instance=DMA1_Channel1
+            NVIC.TimeBase=TIM6_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC1.USART1_IRQn=true\\:5\\:0\\:false\\:true
+            NVIC2.DMA1_Channel1_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(dual_root_ioc)
+
+        # 4. 显式配置 FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY=5 时，优先级 3 应警告，5 不报。
+        freertos_max_syscall_bad_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.CPN=STM32F407IGH6
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=USART3
+            Mcu.IP2=TIM6
+            FREERTOS.Tasks01=defaultTask
+            FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY=5
+            USART3.BaudRate=115200
+            Dma.Request0=USART3_RX
+            Dma.USART3_RX.0.Instance=DMA1_Stream1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.USART3_IRQn=true\\:3\\:0\\:false\\:true
+            NVIC.DMA1_Stream1_IRQn=true\\:3\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(freertos_max_syscall_bad_ioc)
+        freertos_text = "\n".join(logs.output)
+        self.assertIn("USART3: USART3_IRQn has preemption priority 3 in NVIC", freertos_text)
+        self.assertIn("USART3: DMA1_Stream1_IRQn has preemption priority 3 in NVIC", freertos_text)
+
+        freertos_max_syscall_ok_ioc = freertos_max_syscall_bad_ioc.replace(
+            "NVIC.USART3_IRQn=true\\:3\\:0\\:false\\:true",
+            "NVIC.USART3_IRQn=true\\:5\\:0\\:false\\:true",
+        ).replace(
+            "NVIC.DMA1_Stream1_IRQn=true\\:3\\:0\\:false\\:true",
+            "NVIC.DMA1_Stream1_IRQn=true\\:5\\:0\\:false\\:true",
+        )
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(freertos_max_syscall_ok_ioc)
+
 
 if __name__ == "__main__":
     unittest.main()
