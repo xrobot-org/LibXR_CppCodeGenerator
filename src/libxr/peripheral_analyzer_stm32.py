@@ -2027,7 +2027,7 @@ def parse_ioc_file(
             (prefix for prefix in context_groups if prefix in timebase_by_prefix),
             next(reversed(timebase_by_prefix), None),
         )
-        checked_timebase_groups = [context_groups]
+        checked_timebase_groups = [context_groups] if context_groups else []
     else:
         complete_prefixes = [
             prefix
@@ -2038,9 +2038,7 @@ def parse_ioc_file(
             complete_prefixes[-1] if complete_prefixes else next(reversed(timebase_by_prefix), None)
         )
         checked_timebase_groups = (
-            [[prefix] for prefix in complete_prefixes]
-            if complete_prefixes
-            else [[selected_prefix] if selected_prefix else ["NVIC"]]
+            [[prefix] for prefix in timebase_by_prefix] if timebase_by_prefix else [["NVIC"]]
         )
 
     if selected_prefix:
@@ -2051,6 +2049,8 @@ def parse_ioc_file(
             config.timebase["IRQ"] = selected_fields["IRQ"]
 
     for group_prefixes in checked_timebase_groups:
+        if not group_prefixes:
+            continue
         group_fields = timebase_by_prefix.get(group_prefixes[0], {})
         _check_timebase(
             raw_map,
@@ -2100,6 +2100,7 @@ def parse_ioc_file(
             config,
             directory=check_dir,
             active_nvic_roots=explicit_nvic_groups if context else None,
+            explicit_context=context,
         )
         _check_peripheral_modes(raw_map, config)
         _check_os2_event_flags(raw_map, check_dir)
@@ -2124,6 +2125,7 @@ def _check_timebase(
     ["NVIC2"]); empty means the single-core NVIC.
     """
     source = timebase.get("Source") or "SysTick"
+    irq = timebase.get("IRQ")
     if source == "SysTick":
         logging.warning(
             tr(
@@ -2134,8 +2136,8 @@ def _check_timebase(
                 "定时器（例如 TIM6），并在 NVIC 中把它的中断抢占优先级设为最高（0）。",
             )
         )
-        return
-    irq = timebase.get("IRQ")
+        if not irq or irq == "SysTick_IRQn":
+            return
     # NVIC.<IRQ> 的值形如 true\:5\:0\:...，第二项是抢占优先级；多核文件中为 NVIC2.<IRQ>。
     # NVIC.<IRQ> reads like true\:5\:0\:..., the second field being the preemption
     # priority; a multicore file writes NVIC2.<IRQ>.
@@ -2149,11 +2151,12 @@ def _check_timebase(
     )
     fields = str(entry).replace("\\:", ":").split(":")
     if len(fields) > 1 and fields[1] != "0":
+        source_label = timebase.get("Source") or (nvic_prefixes[0] if nvic_prefixes else "NVIC")
         logging.warning(
             tr(
-                f"The HAL timebase interrupt {irq} ({source}) has preemption priority "
+                f"The HAL timebase interrupt {irq} ({source_label}) has preemption priority "
                 f"{fields[1]}. In STM32CubeMX, set it to the highest (0) in NVIC.",
-                f"HAL 时基中断 {irq}（{source}）的抢占优先级为 {fields[1]}。请在 STM32CubeMX "
+                f"HAL 时基中断 {irq}（{source_label}）的抢占优先级为 {fields[1]}。请在 STM32CubeMX "
                 "的 NVIC 中把它设为最高（0）。",
             )
         )
@@ -2500,19 +2503,23 @@ def _parse_c_int_literal(rhs: str) -> int | None:
     if literal == "0":
         val: int | None = 0
     elif literal.startswith(("0x", "0X")):
-        val = None if len(literal) > 10 else int(literal, 16)
+        digits = literal[2:].lstrip("0") or "0"
+        val = None if len(digits) > 8 else int(digits, 16)
     elif literal.startswith("0"):
-        val = None if len(literal) > 12 else int(literal, 8)
+        digits = literal.lstrip("0") or "0"
+        val = None if len(digits) > 10 else int(digits, 8)
     else:
-        val = _parse_ascii_uint(literal)
+        digits = literal.lstrip("0") or "0"
+        val = None if len(digits) > 10 else _parse_ascii_uint(digits)
     return val if val is not None and 0 <= val <= 255 else None
 
 
 def _read_freertos_max_syscall(directory: str | None) -> int | None:
-    """先剥离 C 注释，再从已生成工程目录的 Core/Inc/FreeRTOSConfig.h（或 Inc/FreeRTOSConfig.h）
-    读取无歧义的 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY（1..255）。
-    Strip C comments first, then read an unambiguous configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
-    (1..255) from Core/Inc/FreeRTOSConfig.h (or Inc/FreeRTOSConfig.h).
+    """先剥离 C 注释（保留 token 边界），再从已生成工程目录的 Core/Inc/FreeRTOSConfig.h（或
+    Inc/FreeRTOSConfig.h）读取无歧义的 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY（1..255）。
+    Strip C comments first (preserving token boundaries), then read an unambiguous
+    configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY (1..255) from Core/Inc/FreeRTOSConfig.h (or
+    Inc/FreeRTOSConfig.h).
     """
     if not directory:
         return None
@@ -2521,7 +2528,7 @@ def _read_freertos_max_syscall(directory: str | None) -> int | None:
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 cleaned = _C_COMMENT_RE.sub(
-                    lambda m: "\n" * m.group(0).count("\n"),
+                    lambda m: "\n" * m.group(0).count("\n") if "\n" in m.group(0) else " ",
                     f.read(),
                 )
         except OSError:
@@ -2543,13 +2550,14 @@ def _resolve_freertos_by_root(
     is_wl5: bool,
     no_basepri_family: bool,
     directory: str | None,
-    has_explicit_context: bool,
+    explicit_context: str | None,
 ) -> tuple[dict[str, bool], dict[str, int | None], set[str], set[str], dict[str, set[str]]]:
     """按 NVIC 根解析 FreeRTOS 启用状态、阈值、无 BASEPRI 根集合及外设归属根映射，返回
     (enabled_by_root, max_syscall_by_root, invalid_threshold_insts, no_basepri_roots,
     owned_roots_by_ip)。
     Resolve per-NVIC-root FreeRTOS enablement, threshold, no-BASEPRI roots, and IP ownership roots.
     """
+    has_explicit_context = bool(explicit_context)
     active_insts: set[str] = set()
     for key, value in raw_map.items():
         v = str(value).strip()
@@ -2680,13 +2688,17 @@ def _resolve_freertos_by_root(
     if no_basepri_family:
         no_basepri_roots.update(present_roots)
     elif is_wl5:
-        cm0_roots = context_roots.get("CORTEXM0PLUS")
-        if cm0_roots:
-            no_basepri_roots.update(r for r in cm0_roots if r in present_roots)
-        elif "NVIC2" in present_roots:
-            no_basepri_roots.add("NVIC2")
-        if "NVIC" in present_roots and root_insts.get("NVIC") == ["FREERTOS_M0PLUS"]:
-            no_basepri_roots.add("NVIC")
+        if explicit_context:
+            if _ioc_context_name(explicit_context) == "CORTEXM0PLUS":
+                no_basepri_roots.update(present_roots)
+        else:
+            cm0_roots = context_roots.get("CORTEXM0PLUS")
+            if cm0_roots:
+                no_basepri_roots.update(r for r in cm0_roots if r in present_roots)
+            elif "NVIC2" in present_roots:
+                no_basepri_roots.add("NVIC2")
+            if "NVIC" in present_roots and root_insts.get("NVIC") == ["FREERTOS_M0PLUS"]:
+                no_basepri_roots.add("NVIC")
 
     return (
         enabled_by_root,
@@ -2702,6 +2714,7 @@ def _check_peripheral_nvic(
     config: ConfigurationManager,
     directory: str | None = None,
     active_nvic_roots: list[str] | None = None,
+    explicit_context: str | None = None,
 ) -> None:
     """检查已生成外设及其 DMA 的显式 NVIC 条目：必填中断未开启、完整 CubeMX 工程或存在 DMA
     中断条目时串口缺少全局中断、禁用串口 IRQ Handler 生成、串口与 DMA 抢占优先级不一致，或
@@ -2765,7 +2778,7 @@ def _check_peripheral_nvic(
         is_wl5,
         no_basepri_family,
         directory,
-        active_nvic_roots is not None,
+        explicit_context,
     )
     for bad_cfg in sorted(invalid_thresholds):
         logging.warning(
@@ -2872,6 +2885,7 @@ def _check_peripheral_nvic(
         return matched
 
     seen_uart_dma_mismatch: set[tuple[str, str, str, str]] = set()
+    seen_missing_uart_root: set[tuple[str, str]] = set()
     peripherals = config.peripherals
     for name, inst in peripherals.get("USART", {}).items():
         uart_irqs = [irq for irq in nvic_by_irq if _peripheral_matches_irq(name, irq)]
@@ -2896,29 +2910,6 @@ def _check_peripheral_nvic(
             if inst.get(flag) == "ENABLE"
         )
         dma_irqs = inspect_dma(name, inst, active_dirs)
-        if not active_dirs:
-            if is_complete_ioc and not uart_irqs:
-                logging.warning(
-                    tr(
-                        f"{name}: no NVIC global interrupt entry was found in STM32CubeMX; "
-                        "STM32UART requires the UART global interrupt to be enabled",
-                        f"{name}：在 STM32CubeMX 的 NVIC 中未找到串口全局中断条目；"
-                        "STM32UART 要求开启串口全局中断",
-                    )
-                )
-            continue
-        if not uart_irqs:
-            if dma_irqs or is_complete_ioc:
-                logging.warning(
-                    tr(
-                        f"{name}: DMA is enabled but no NVIC global interrupt entry was found in "
-                        "STM32CubeMX; STM32UART requires the UART global interrupt to be enabled at "
-                        "the same preemption priority as its DMA interrupt(s)",
-                        f"{name}：已开启 DMA，但在 STM32CubeMX 的 NVIC 中未找到串口全局中断条目；"
-                        "STM32UART 要求开启串口全局中断，且其抢占优先级与 DMA 中断一致",
-                    )
-                )
-            continue
 
         uart_by_root: dict[str, list[tuple[str, bool, str | None]]] = defaultdict(list)
         for u_irq in uart_irqs:
@@ -2947,17 +2938,67 @@ def _check_peripheral_nvic(
                 )
             )
 
+        def _warn_missing_uart_root(owner: str, root_name: str) -> None:
+            """在归属或活跃 DMA 的 NVIC 根下缺失匹配串口全局中断条目时发出警告并去重。
+            Warn once when a UART lacks a global IRQ entry in an owned or DMA-active NVIC root.
+            """
+            if (owner, root_name) in seen_missing_uart_root:
+                return
+            seen_missing_uart_root.add((owner, root_name))
+            logging.warning(
+                tr(
+                    f"{owner}: DMA is enabled in {root_name} but no matching NVIC global "
+                    "interrupt entry was found in that NVIC group; STM32UART requires the "
+                    "UART global interrupt to be enabled at the same preemption priority as its "
+                    "DMA interrupt(s)",
+                    f"{owner}：在 {root_name} 中已开启 DMA 或配置串口，但同一 NVIC 分组下未找到串口"
+                    "全局中断条目；STM32UART 要求开启串口全局中断",
+                )
+            )
+
         for owner_root in sorted(owned_roots_by_ip.get(name, ())):
-            if owner_root in uart_by_root and not any(
+            if owner_root not in uart_by_root and (is_complete_ioc or owner_root in dma_by_root):
+                _warn_missing_uart_root(name, owner_root)
+            elif owner_root in uart_by_root and not any(
                 u_en for _, u_en, _ in uart_by_root[owner_root]
             ):
                 for u_irq, _u_en, _u_prio in uart_by_root[owner_root]:
                     _warn_root_disabled(name, u_irq, owner_root)
-            if owner_root in dma_by_root and not any(
-                d_en for _, d_en, _ in dma_by_root[owner_root]
-            ):
-                for d_irq, _d_en, _d_prio in dma_by_root[owner_root]:
+            for d_irq, d_en, _d_prio in dma_by_root.get(owner_root, ()):
+                if not d_en:
                     _warn_root_disabled(name, d_irq, owner_root)
+
+        if not active_dirs:
+            if (
+                is_complete_ioc
+                and not uart_irqs
+                and not any(
+                    (name, r) in seen_missing_uart_root for r in owned_roots_by_ip.get(name, ())
+                )
+            ):
+                logging.warning(
+                    tr(
+                        f"{name}: no NVIC global interrupt entry was found in STM32CubeMX; "
+                        "STM32UART requires the UART global interrupt to be enabled",
+                        f"{name}：在 STM32CubeMX 的 NVIC 中未找到串口全局中断条目；"
+                        "STM32UART 要求开启串口全局中断",
+                    )
+                )
+            continue
+        if not uart_irqs:
+            if (dma_irqs or is_complete_ioc) and not any(
+                (name, r) in seen_missing_uart_root for r in owned_roots_by_ip.get(name, ())
+            ):
+                logging.warning(
+                    tr(
+                        f"{name}: DMA is enabled but no NVIC global interrupt entry was found in "
+                        "STM32CubeMX; STM32UART requires the UART global interrupt to be enabled at "
+                        "the same preemption priority as its DMA interrupt(s)",
+                        f"{name}：已开启 DMA，但在 STM32CubeMX 的 NVIC 中未找到串口全局中断条目；"
+                        "STM32UART 要求开启串口全局中断，且其抢占优先级与 DMA 中断一致",
+                    )
+                )
+            continue
 
         for d_root, dma_entries_all in dma_by_root.items():
             u_list = uart_by_root.get(d_root, [])
@@ -2970,16 +3011,7 @@ def _check_peripheral_nvic(
             if not dma_list:
                 continue
             if not u_list:
-                logging.warning(
-                    tr(
-                        f"{name}: DMA is enabled in {d_root} but no matching NVIC global "
-                        "interrupt entry was found in that NVIC group; STM32UART requires the "
-                        "UART global interrupt to be enabled at the same preemption priority as its "
-                        "DMA interrupt(s)",
-                        f"{name}：在 {d_root} 中已开启 DMA，但同一 NVIC 分组下未找到串口全局中断条目；"
-                        "STM32UART 要求开启串口全局中断，且其抢占优先级与 DMA 中断一致",
-                    )
-                )
+                _warn_missing_uart_root(name, d_root)
                 continue
             if not enabled_u:
                 for u_irq, _u_en, _u_prio in u_list:
@@ -3425,7 +3457,17 @@ def _context_nvic_groups(raw_map: dict[str, str], context_name: str) -> list[str
     if names:
         return names
     if matched_index is not None:
-        return [f"NVIC{int(matched_index) + 1}"]
+        fallback = f"NVIC{int(matched_index) + 1}"
+        other_owned: set[str] = set()
+        for ctx_name, ip_val in _context_ip_lists(raw_map).items():
+            if _ioc_context_name(ctx_name) == normalized:
+                continue
+            other_owned.update(
+                ip_name
+                for ip_name in _owned_ip_names(ip_val, init_marked_only)
+                if re.fullmatch(r"NVIC\d+", ip_name)
+            )
+        return [] if fallback in other_owned else [fallback]
     return ["NVIC"]
 
 
@@ -3865,9 +3907,10 @@ def _format_peripheral_config(p_type: str, config: dict) -> str:
 # 工程入口 / Project Entry
 # --------------------------
 def _resolve_context_project_dir(directory: str, context: str) -> str | None:
-    """按上下文名定位多核工程的核子目录（优先读 .mxproject 映射，再退回根目录别名；须含 Core/）。
+    """按上下文名定位多核工程的核子目录（优先读 .mxproject 映射，再退回根目录别名；须含 Core/ 或
+    Inc/FreeRTOSConfig.h）。
     Locate a multicore context subproject directory (via .mxproject first, then root aliases;
-    must contain Core/), or return None if absent.
+    must contain Core/ or Inc/FreeRTOSConfig.h), or return None if absent.
     """
     normalized = _ioc_context_name(context)
     try:
@@ -3899,7 +3942,10 @@ def _resolve_context_project_dir(directory: str, context: str) -> str | None:
         return None
     for entry in entries:
         sub = os.path.join(directory, entry)
-        if entry.lower() in candidate_lowers and os.path.isdir(os.path.join(sub, "Core")):
+        if entry.lower() in candidate_lowers and (
+            os.path.isdir(os.path.join(sub, "Core"))
+            or os.path.isfile(os.path.join(sub, "Inc", "FreeRTOSConfig.h"))
+        ):
             return sub
     return None
 
