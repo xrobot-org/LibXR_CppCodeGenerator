@@ -2079,7 +2079,12 @@ def parse_ioc_file(
 
         _drop_ungenerated_instances(config, raw_map)
         _check_exti_nvic(raw_map, config.pin_registry, config.mcu_config.get("Family") or "")
-        _check_peripheral_nvic(raw_map, config)
+        _check_peripheral_nvic(
+            raw_map,
+            config,
+            directory=project_dir or os.path.dirname(ioc_path),
+            active_nvic_roots=nvic_prefixes if context else None,
+        )
         _check_peripheral_modes(raw_map, config)
         _check_os2_event_flags(raw_map, project_dir or os.path.dirname(ioc_path))
         return config.clean_structure()
@@ -2426,36 +2431,221 @@ def _peripheral_matches_irq(name: str, irq: str) -> bool:
     return False
 
 
-def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager) -> None:
-    """检查已生成外设及其 DMA 的显式 NVIC 条目：必填中断未开启、DMA 串口在存在 DMA NVIC 条
-    目时缺少全局中断或与 DMA 抢占优先级不一致，或可屏蔽系列下 FreeRTOS 抢占优先级低于系统
-    调用阈值（各可屏蔽核检查抢占优先级 0；显式 FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
-    非零阈值仅作用于单核 NVIC 条目）时记录警告；未出现在 .ioc 中的其它 NVIC 条目不警告，并
-    跳过 HAL 时基、无 BASEPRI 的 ARMv6-M 系列及双核 STM32WL5x CM0+ 从核的阈值检查。
-    Warn when an explicit NVIC entry of a generated peripheral or its DMA is disabled (where
-    required), a DMA-backed UART whose DMA IRQ appears in NVIC lacks its global IRQ or mismatches
-    its DMA preemption priority on the same NVIC root, or has preemption priority 0 on cores with
-    BASEPRI (or below an explicit FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY on single-core
-    NVIC entries) under FreeRTOS; other absent entries, the HAL timebase IRQ, ARMv6-M families,
-    and dual-core STM32WL5x CM0+ are skipped.
+_FREERTOS_MAX_SYSCALL_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY[ \t]+\(?[ \t]*(\d+)[Uu]?\b[ \t]*\)?",
+    re.MULTILINE,
+)
+
+
+def _parse_ascii_uint(value: str | None) -> int | None:
+    """将纯 ASCII 十进制非负整数字符串解析为 int；空值或非法字符返回 None。
+    Parse a pure ASCII decimal non-negative integer string into int; return None otherwise.
     """
-    timebase_irq = config.timebase.get("IRQ")
-    nvic_by_irq: dict[str, list[tuple[bool, str | None, str]]] = defaultdict(list)
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    return int(text)
+
+
+def _read_freertos_max_syscall(directory: str | None) -> int | None:
+    """从已生成工程目录的 Core/Inc/FreeRTOSConfig.h（或 Inc/FreeRTOSConfig.h）读取
+    configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 数值。
+    Read configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY from Core/Inc/FreeRTOSConfig.h (or
+    Inc/FreeRTOSConfig.h) under the project directory when present.
+    """
+    if not directory:
+        return None
+    for rel in ("Core/Inc/FreeRTOSConfig.h", "Inc/FreeRTOSConfig.h"):
+        path = os.path.join(directory, *rel.split("/"))
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                match = _FREERTOS_MAX_SYSCALL_RE.search(f.read())
+        except OSError:
+            continue
+        if match:
+            parsed = _parse_ascii_uint(match.group(1))
+            if parsed is not None and parsed > 0:
+                return parsed
+    return None
+
+
+def _resolve_freertos_by_root(
+    raw_map: dict[str, str],
+    config: ConfigurationManager,
+    present_roots: set[str],
+    is_wl5: bool,
+    wl5_cm0plus_only: bool,
+    directory: str | None,
+    has_explicit_context: bool,
+) -> tuple[dict[str, bool], dict[str, int | None], set[str]]:
+    """按 NVIC 根（NVIC、NVIC1、NVIC2）解析 FreeRTOS 启用状态与可选的
+    LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 阈值，返回 (enabled_by_root, max_syscall_by_root,
+    invalid_threshold_insts)。
+    Resolve per-NVIC-root FreeRTOS enablement and optional
+    LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY thresholds, returning
+    (enabled_by_root, max_syscall_by_root, invalid_threshold_insts).
+    """
+    root_insts: dict[str, list[str]] = defaultdict(list)
+    mapped_any_core_specific = False
+    for key, value in raw_map.items():
+        if not _IOC_CONTEXT_KEY_RE.fullmatch(key):
+            continue
+        ctx_name = str(value).strip()
+        nvic_groups = _context_nvic_groups(raw_map, ctx_name)
+        ip_list = raw_map.get(f"{ctx_name}.IPs", "")
+        for item in str(ip_list).split(","):
+            ip_name, _ = _split_ip_list_entry(item)
+            if ip_name == "FREERTOS" or ip_name.startswith("FREERTOS_"):
+                if ip_name.startswith("FREERTOS_"):
+                    mapped_any_core_specific = True
+                for grp in nvic_groups:
+                    if ip_name not in root_insts[grp]:
+                        root_insts[grp].append(ip_name)
+
+    core_specific_insts: set[str] = set()
+    generic_freertos = False
+    for key, value in raw_map.items():
+        if re.fullmatch(r"Mcu\.IP\d+", key):
+            v = str(value).strip()
+            if v.startswith("FREERTOS_"):
+                core_specific_insts.add(v)
+            elif v == "FREERTOS":
+                generic_freertos = True
+        else:
+            prefix, sep, rest = key.partition(".")
+            if sep and prefix.startswith("FREERTOS_"):
+                core_specific_insts.add(prefix)
+            elif (
+                (sep and prefix == "FREERTOS")
+                or key.startswith(f"Mcu.ThirdParty{''}")
+                and FreeRTOSParser._PACK in str(value)
+            ):
+                generic_freertos = True
+
+    for inst in sorted(core_specific_insts):
+        mapped_any_core_specific = True
+        if inst == "FREERTOS_M7":
+            target = (
+                "NVIC1"
+                if "NVIC1" in present_roots
+                else ("NVIC" if "NVIC" in present_roots else None)
+            )
+        elif inst == "FREERTOS_M0PLUS":
+            target = (
+                "NVIC"
+                if (wl5_cm0plus_only and "NVIC" in present_roots)
+                else ("NVIC2" if "NVIC2" in present_roots else None)
+            )
+        elif inst == "FREERTOS_M4":
+            if is_wl5:
+                target = (
+                    "NVIC1"
+                    if "NVIC1" in present_roots
+                    else ("NVIC" if "NVIC" in present_roots else None)
+                )
+            else:
+                target = (
+                    "NVIC2"
+                    if "NVIC2" in present_roots
+                    else ("NVIC" if "NVIC" in present_roots else None)
+                )
+        else:
+            target = None
+        if target and inst not in root_insts[target]:
+            root_insts[target].append(inst)
+
+    enabled_by_root: dict[str, bool] = {}
+    max_syscall_by_root: dict[str, int | None] = {}
+    invalid_threshold_insts: set[str] = set()
+    header_max_syscall = (
+        _read_freertos_max_syscall(directory)
+        if (has_explicit_context or len(present_roots) == 1)
+        else None
+    )
+
+    for root in present_roots:
+        insts = list(root_insts.get(root, []))
+        if root == "NVIC" and generic_freertos and "FREERTOS" not in insts:
+            insts.append("FREERTOS")
+        if insts:
+            enabled = True
+        elif config.freertos and not mapped_any_core_specific:
+            enabled = True
+            if generic_freertos or root == "NVIC":
+                insts.append("FREERTOS")
+        else:
+            enabled = False
+        enabled_by_root[root] = enabled
+
+        threshold: int | None = None
+        for inst in insts:
+            raw_max = raw_map.get(f"{inst}.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY")
+            if raw_max is not None:
+                parsed = _parse_ascii_uint(raw_max)
+                if parsed is not None and parsed > 0:
+                    threshold = parsed
+                    break
+                invalid_threshold_insts.add(
+                    f"{inst}.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY={raw_max}"
+                )
+        if (
+            threshold is None
+            and enabled
+            and (root == "NVIC" or has_explicit_context or len(present_roots) == 1)
+        ):
+            threshold = header_max_syscall
+        max_syscall_by_root[root] = threshold
+
+    return enabled_by_root, max_syscall_by_root, invalid_threshold_insts
+
+
+def _check_peripheral_nvic(
+    raw_map: dict[str, str],
+    config: ConfigurationManager,
+    directory: str | None = None,
+    active_nvic_roots: list[str] | None = None,
+) -> None:
+    """检查已生成外设及其 DMA 的显式 NVIC 条目：必填中断未开启、完整 CubeMX 工程或存在 DMA
+    中断条目时串口缺少全局中断、禁用串口 IRQ Handler 生成、串口与 DMA 抢占优先级不一致，或
+    可屏蔽 FreeRTOS 核下抢占优先级非法（为 0、非数字、或低于同核配置/FreeRTOSConfig.h 中的
+    LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY）时记录警告；仅在 FreeRTOS 优先级检查阶段跳过
+    HAL 时基、无 BASEPRI 的 ARMv6-M 系列及双核 STM32WL5x CM0+ 从核，启用状态与串口 DMA
+    对齐检查对所有系列均生效。
+    Warn when an explicit NVIC entry of a generated peripheral or its DMA is disabled (where
+    required), a UART in a full CubeMX project or with DMA IRQs in NVIC lacks its global IRQ or
+    has handler generation disabled, a DMA-backed UART mismatches its DMA preemption priority on the
+    same NVIC root, or a FreeRTOS-enabled maskable root sets priority 0 (or non-numeric / below
+    that root's LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY from .ioc or FreeRTOSConfig.h); the HAL
+    timebase (per root), ARMv6-M families, and dual-core STM32WL5x CM0+ are exempted from
+    FreeRTOS priority checks only, while enablement and UART/DMA alignment checks still apply.
+    """
+    timebase_pairs: set[tuple[str, str]] = {
+        (match.group(1), str(value))
+        for key, value in raw_map.items()
+        if (match := re.fullmatch(r"(NVIC\d*)\.TimeBase", key))
+    }
+    nvic_by_irq: dict[str, list[tuple[bool, str | None, bool | None, str]]] = defaultdict(list)
+    present_roots: set[str] = set()
     for key, value in raw_map.items():
         root, _, irq = key.partition(".")
-        if not root.startswith("NVIC") or not irq.endswith("_IRQn") or irq == timebase_irq:
+        if (
+            not re.fullmatch(r"NVIC\d*", root)
+            or not irq.endswith("_IRQn")
+            or (active_nvic_roots is not None and root not in active_nvic_roots)
+        ):
+            continue
+        present_roots.add(root)
+        if (root, irq) in timebase_pairs:
             continue
         fields = str(value).replace("\\:", ":").split(":")
-        nvic_by_irq[irq].append((fields[0] == "true", fields[1] if len(fields) > 1 else None, root))
+        enabled = fields[0] == "true"
+        prio_raw = fields[1] if len(fields) > 1 else None
+        handler = (fields[5] == "true") if len(fields) > 5 else None
+        nvic_by_irq[irq].append((enabled, prio_raw, handler, root))
     if not nvic_by_irq:
         return
-
-    max_syscall: int | None = None
-    raw_max = raw_map.get("FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY")
-    if raw_max is not None:
-        raw_max_str = str(raw_max).strip()
-        if raw_max_str.isdigit() and int(raw_max_str) > 0:
-            max_syscall = int(raw_max_str)
 
     family = str(config.mcu_config.get("Family") or "")
     mcu_type = str(config.mcu_config.get("Type") or raw_map.get("Mcu.Name") or "")
@@ -2474,8 +2664,34 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
         for k, v in raw_map.items()
     )
     wl5_cm0plus_only = is_wl5 and has_freertos_m0plus and not has_freertos_m4
+    freertos_by_root, max_syscall_by_root, invalid_thresholds = _resolve_freertos_by_root(
+        raw_map,
+        config,
+        present_roots,
+        is_wl5,
+        wl5_cm0plus_only,
+        directory,
+        active_nvic_roots is not None,
+    )
+    for bad_cfg in sorted(invalid_thresholds):
+        logging.warning(
+            tr(
+                f"Invalid FreeRTOS priority threshold in CubeMX configuration: {bad_cfg}",
+                f"CubeMX 配置中的 FreeRTOS 中断优先级阈值无效：{bad_cfg}",
+            )
+        )
+
+    is_complete_ioc = bool(raw_map.get("MxCube.Version"))
     seen_disabled: set[str] = set()
+    seen_root_disabled: set[tuple[str, str]] = set()
     seen_freertos_prio: set[tuple[str, str]] = set()
+    seen_no_handler: set[tuple[str, str]] = set()
+
+    def _root_tag(root: str) -> str:
+        """返回用于警告文本的 NVIC 根后缀（单核 NVIC 为空）。
+        Return the NVIC root suffix for warning messages (empty for single-core NVIC).
+        """
+        return "" if root == "NVIC" else f" ({root})"
 
     def inspect_irq(owner: str, irq: str, require_en: bool) -> None:
         """检查同名 NVIC 中断跨核条目列表的启用状态与 FreeRTOS 抢占优先级。
@@ -2485,7 +2701,7 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
         if (
             require_en
             and entries
-            and not any(enabled for enabled, _, _ in entries)
+            and not any(enabled for enabled, _, _, _ in entries)
             and irq not in seen_disabled
         ):
             seen_disabled.add(irq)
@@ -2497,39 +2713,48 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
                     "中断正常工作",
                 )
             )
-        if config.freertos:
-            for enabled, prio, root in entries:
-                allow_prio0 = no_basepri_family or (
-                    is_wl5 and (root == "NVIC2" or wl5_cm0plus_only)
-                )
-                if not enabled or allow_prio0 or prio is None or (irq, root) in seen_freertos_prio:
-                    continue
-                if prio == "0":
-                    seen_freertos_prio.add((irq, root))
-                    logging.warning(
-                        tr(
-                            f"{owner}: {irq} has preemption priority 0 in NVIC, which is "
-                            "incompatible with FreeRTOS FromISR calls; set a numeric priority >= "
-                            "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
-                            f"{owner}：{irq} 在 NVIC 中的抢占优先级为 0，与 FreeRTOS 的 FromISR "
-                            "调用不兼容；请将优先级数值设为不小于 "
-                            "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
-                        )
+        for enabled, prio_raw, _handler, root in entries:
+            if not enabled or not freertos_by_root.get(root, False):
+                continue
+            allow_prio0 = no_basepri_family or (is_wl5 and (root == "NVIC2" or wl5_cm0plus_only))
+            if allow_prio0 or prio_raw is None or (irq, root) in seen_freertos_prio:
+                continue
+            prio_num = _parse_ascii_uint(prio_raw)
+            root_tag = _root_tag(root)
+            if prio_num is None:
+                seen_freertos_prio.add((irq, root))
+                logging.warning(
+                    tr(
+                        f"{owner}: {irq} has non-numeric preemption priority '{prio_raw}' in "
+                        f"NVIC{root_tag}; set an integer priority >= "
+                        "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
+                        f"{owner}：{irq} 在 NVIC{root_tag} 中的抢占优先级“{prio_raw}”不是有效整数；"
+                        "请将优先级数值设为不小于 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
                     )
-                elif (
-                    max_syscall is not None
-                    and root == "NVIC"
-                    and prio.isdigit()
-                    and 0 < int(prio) < max_syscall
-                ):
+                )
+            elif prio_num == 0:
+                seen_freertos_prio.add((irq, root))
+                logging.warning(
+                    tr(
+                        f"{owner}: {irq} has preemption priority 0 in NVIC{root_tag}, which is "
+                        "incompatible with FreeRTOS FromISR calls; set a numeric priority >= "
+                        "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
+                        f"{owner}：{irq} 在 NVIC{root_tag} 中的抢占优先级为 0，与 FreeRTOS 的 FromISR "
+                        "调用不兼容；请将优先级数值设为不小于 "
+                        "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
+                    )
+                )
+            else:
+                max_syscall = max_syscall_by_root.get(root)
+                if max_syscall is not None and 0 < prio_num < max_syscall:
                     seen_freertos_prio.add((irq, root))
                     logging.warning(
                         tr(
-                            f"{owner}: {irq} has preemption priority {prio} in NVIC (< "
-                            f"LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY={max_syscall}), which is "
+                            f"{owner}: {irq} has preemption priority {prio_num} in NVIC{root_tag} "
+                            f"(< LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY={max_syscall}), which is "
                             "incompatible with FreeRTOS FromISR calls; set a numeric priority >= "
                             f"{max_syscall}",
-                            f"{owner}：{irq} 在 NVIC 中的抢占优先级为 {prio}（小于 "
+                            f"{owner}：{irq} 在 NVIC{root_tag} 中的抢占优先级为 {prio_num}（小于 "
                             f"LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY={max_syscall}），与 "
                             f"FreeRTOS 的 FromISR 调用不兼容；请将优先级数值设为不小于 {max_syscall}",
                         )
@@ -2553,12 +2778,25 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
                     inspect_irq(owner, irq, require_en=True)
         return matched
 
-    seen_uart_dma_mismatch: set[tuple[str, str, str]] = set()
+    seen_uart_dma_mismatch: set[tuple[str, str, str, str]] = set()
     peripherals = config.peripherals
     for name, inst in peripherals.get("USART", {}).items():
         uart_irqs = [irq for irq in nvic_by_irq if _peripheral_matches_irq(name, irq)]
         for irq in uart_irqs:
             inspect_irq(name, irq, require_en=True)
+            for enabled, _prio, handler, root in nvic_by_irq[irq]:
+                if enabled and handler is False and (irq, root) not in seen_no_handler:
+                    seen_no_handler.add((irq, root))
+                    handler_fn = re.sub(r"_IRQn$", "_IRQHandler", irq)
+                    root_tag = _root_tag(root)
+                    logging.warning(
+                        tr(
+                            f"{name}: CubeMX IRQ handler generation for {irq}{root_tag} is "
+                            f"disabled; verify a custom {handler_fn} calls HAL_UART_IRQHandler",
+                            f"{name}：{irq}{root_tag} 在 STM32CubeMX 中关闭了 IRQ Handler 生成；"
+                            f"请确认自定义 {handler_fn} 会调用 HAL_UART_IRQHandler",
+                        )
+                    )
         active_dirs = tuple(
             d
             for flag, d in (("DMA_TX", "dma_tx"), ("DMA_RX", "dma_rx"))
@@ -2566,9 +2804,18 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
         )
         dma_irqs = inspect_dma(name, inst, active_dirs)
         if not active_dirs:
+            if is_complete_ioc and not uart_irqs:
+                logging.warning(
+                    tr(
+                        f"{name}: no NVIC global interrupt entry was found in STM32CubeMX; "
+                        "STM32UART requires the UART global interrupt to be enabled",
+                        f"{name}：在 STM32CubeMX 的 NVIC 中未找到串口全局中断条目；"
+                        "STM32UART 要求开启串口全局中断",
+                    )
+                )
             continue
         if not uart_irqs:
-            if dma_irqs:
+            if dma_irqs or is_complete_ioc:
                 logging.warning(
                     tr(
                         f"{name}: DMA is enabled but no NVIC global interrupt entry was found in "
@@ -2580,39 +2827,75 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
                 )
             continue
 
-        uart_entries = [
-            (u_irq, u_prio, u_root)
-            for u_irq in uart_irqs
-            for u_en, u_prio, u_root in nvic_by_irq[u_irq]
-            if u_en and u_prio is not None
-        ]
-        dma_entries = [
-            (d_irq, d_prio, d_root)
-            for d_irq in dma_irqs
-            for d_en, d_prio, d_root in nvic_by_irq[d_irq]
-            if d_en and d_prio is not None
-        ]
-        for u_irq, u_prio, u_root in uart_entries:
-            for d_irq, d_prio, d_root in dma_entries:
-                if u_root != d_root:
-                    continue
-                same_prio = (
-                    int(u_prio) == int(d_prio)
-                    if u_prio.isdigit() and d_prio.isdigit()
-                    else u_prio == d_prio
-                )
-                pair = (name, u_irq, d_irq)
-                if not same_prio and pair not in seen_uart_dma_mismatch:
-                    seen_uart_dma_mismatch.add(pair)
-                    logging.warning(
-                        tr(
-                            f"{name}: preemption priority mismatch between {u_irq} ({u_prio}) and "
-                            f"{d_irq} ({d_prio}); STM32UART requires the UART global interrupt "
-                            "and its DMA interrupt(s) to share the same preemption priority",
-                            f"{name}：{u_irq}（抢占优先级 {u_prio}）与 {d_irq}（抢占优先级 "
-                            f"{d_prio}）不一致；STM32UART 要求串口全局中断与 DMA 中断具有相同的抢占优先级",
-                        )
+        uart_by_root: dict[str, list[tuple[str, bool, str | None]]] = defaultdict(list)
+        for u_irq in uart_irqs:
+            for u_en, u_prio, _handler, u_root in nvic_by_irq[u_irq]:
+                uart_by_root[u_root].append((u_irq, u_en, u_prio))
+
+        dma_by_root: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+        for d_irq in dma_irqs:
+            for d_en, d_prio, _handler, d_root in nvic_by_irq[d_irq]:
+                if d_en:
+                    dma_by_root[d_root].append((d_irq, d_prio))
+
+        for d_root, dma_list in dma_by_root.items():
+            root_tag = _root_tag(d_root)
+            u_list = uart_by_root.get(d_root, [])
+            if not u_list:
+                logging.warning(
+                    tr(
+                        f"{name}: DMA is enabled in {d_root} but no matching NVIC global "
+                        "interrupt entry was found in that NVIC group; STM32UART requires the "
+                        "UART global interrupt to be enabled at the same preemption priority as its "
+                        "DMA interrupt(s)",
+                        f"{name}：在 {d_root} 中已开启 DMA，但同一 NVIC 分组下未找到串口全局中断条目；"
+                        "STM32UART 要求开启串口全局中断，且其抢占优先级与 DMA 中断一致",
                     )
+                )
+                continue
+            enabled_u = [(u_irq, u_prio) for u_irq, u_en, u_prio in u_list if u_en]
+            if not enabled_u:
+                for u_irq, _u_en, _u_prio in u_list:
+                    if u_irq not in seen_disabled and (u_irq, d_root) not in seen_root_disabled:
+                        seen_root_disabled.add((u_irq, d_root))
+                        logging.warning(
+                            tr(
+                                f"{name}: {u_irq} is disabled in STM32CubeMX NVIC{root_tag}; "
+                                f"enable it for {name} interrupts",
+                                f"{name}：{u_irq} 在 STM32CubeMX 的 NVIC{root_tag} 中未开启；请开启它"
+                                f"以使 {name} 中断正常工作",
+                            )
+                        )
+                continue
+            root_in = "" if d_root == "NVIC" else f" in {d_root}"
+            root_in_zh = "" if d_root == "NVIC" else f"（{d_root}）"
+            for u_irq, u_prio in enabled_u:
+                if u_prio is None:
+                    continue
+                for d_irq, d_prio in dma_list:
+                    if d_prio is None:
+                        continue
+                    u_num = _parse_ascii_uint(u_prio)
+                    d_num = _parse_ascii_uint(d_prio)
+                    same_prio = (
+                        u_num == d_num
+                        if (u_num is not None and d_num is not None)
+                        else u_prio == d_prio
+                    )
+                    pair = (name, u_irq, d_irq, d_root)
+                    if not same_prio and pair not in seen_uart_dma_mismatch:
+                        seen_uart_dma_mismatch.add(pair)
+                        logging.warning(
+                            tr(
+                                f"{name}: preemption priority mismatch{root_in} between {u_irq} "
+                                f"({u_prio}) and {d_irq} ({d_prio}); STM32UART requires the UART "
+                                "global interrupt and its DMA interrupt(s) to share the same "
+                                "preemption priority",
+                                f"{name}{root_in_zh}：{u_irq}（抢占优先级 {u_prio}）与 {d_irq}"
+                                f"（抢占优先级 {d_prio}）不一致；STM32UART 要求串口全局中断与 DMA 中断"
+                                "具有相同的抢占优先级",
+                            )
+                        )
 
     spi_v2_ip = family.startswith(_SPI_V2_FAMILIES)
     for name, inst in peripherals.get("SPI", {}).items():

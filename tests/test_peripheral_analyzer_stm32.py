@@ -1502,14 +1502,27 @@ class PeripheralChecks(TestCase):
 
     parse = ParsedConfiguration.parse
 
-    def _parse_standalone(self, content: str) -> dict:
+    def _parse_standalone(
+        self,
+        content: str,
+        *,
+        context: str | None = None,
+        extra_files: dict[str, str] | None = None,
+    ) -> dict:
         """单独解析一段 .ioc 文本（不拼入公共 IOC 夹具）。
         Parse standalone .ioc content without prepending the shared IOC fixture.
         """
         with tempfile.TemporaryDirectory() as directory:
-            ioc_path = Path(directory) / "standalone.ioc"
+            root = Path(directory)
+            ioc_path = root / "standalone.ioc"
             ioc_path.write_text(content, encoding="utf-8")
-            result = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path))
+            for rel, body in (extra_files or {}).items():
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
+            result = peripheral_analyzer_stm32.parse_ioc_file(
+                str(ioc_path), context=context, project_dir=directory
+            )
             self.assertIsNotNone(result)
             return result
 
@@ -2072,6 +2085,7 @@ class PeripheralChecks(TestCase):
         with self.assertNoLogs(level="WARNING"):
             self._parse_standalone(prio_match_ioc)
 
+        # G0B1 真实共享向量 DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQn：匹配通过，不一致时 TX/RX 只报一次。
         shared_vec_match_ioc = textwrap.dedent("""\
             Mcu.Family=STM32G0
             Mcu.CPN=STM32G0B1CBT6
@@ -2086,13 +2100,27 @@ class PeripheralChecks(TestCase):
             NVIC.TimeBaseIP=TIM6
             NVIC.TIM6_DAC_LPTIM1_IRQn=true\\:0\\:0\\:false\\:true
             NVIC.USART3_4_5_6_LPUART1_IRQn=true\\:2\\:0\\:false\\:true
-            NVIC.DMA1_Ch4_7_DMAMUX1_OVR_IRQn=true\\:2\\:0\\:false\\:true
+            NVIC.DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQn=true\\:2\\:0\\:false\\:true
         """)
         with self.assertNoLogs(level="WARNING"):
             self._parse_standalone(shared_vec_match_ioc)
 
-        # 3. 双核不同 NVIC 根（NVIC1 vs NVIC2）不跨核误报抢占优先级不一致。
-        dual_root_ioc = textwrap.dedent("""\
+        shared_vec_mismatch_ioc = shared_vec_match_ioc.replace(
+            "NVIC.DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQn=true\\:2\\:0\\:false\\:true",
+            "NVIC.DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQn=true\\:0\\:0\\:false\\:true",
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(shared_vec_mismatch_ioc)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(
+            "USART4: preemption priority mismatch between USART3_4_5_6_LPUART1_IRQn (2) "
+            "and DMA1_Ch4_7_DMA2_Ch1_5_DMAMUX1_OVR_IRQn (0)",
+            logs.output[0],
+        )
+
+        # 3. 双核不同 NVIC 根（NVIC1 vs NVIC2 各自成对）不跨核误报抢占优先级不一致；
+        #    跨核掩盖（NVIC1 有 DMA 而仅有 NVIC2 有 USART IRQ，或 NVIC1 的 UART IRQ 关闭）仍准确告警。
+        dual_root_ok_ioc = textwrap.dedent("""\
             Mcu.Family=STM32WL
             Mcu.CPN=STM32WL55JC
             Mcu.IP0=USART1
@@ -2104,10 +2132,42 @@ class PeripheralChecks(TestCase):
             NVIC.TimeBaseIP=TIM6
             NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
             NVIC1.USART1_IRQn=true\\:5\\:0\\:false\\:true
-            NVIC2.DMA1_Channel1_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC1.DMA1_Channel1_IRQn=true\\:5\\:0\\:false\\:true
+            NVIC2.USART1_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC2.DMA1_Channel1_2_3_IRQn=true\\:0\\:0\\:false\\:true
         """)
         with self.assertNoLogs(level="WARNING"):
-            self._parse_standalone(dual_root_ioc)
+            self._parse_standalone(dual_root_ok_ioc)
+
+        cross_root_missing_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H747XIH6
+            Mcu.IP0=USART3
+            Mcu.IP1=TIM6
+            USART3.BaudRate=115200
+            Dma.Request0=USART3_RX
+            Dma.USART3_RX.0.Instance=DMA1_Stream1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC1.DMA1_Stream1_IRQn=true\\:5\\:0\\:false\\:true
+            NVIC2.USART3_IRQn=true\\:5\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(cross_root_missing_ioc)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(
+            "USART3: DMA is enabled in NVIC1 but no matching NVIC global interrupt entry was found",
+            logs.output[0],
+        )
+
+        cross_root_disabled_ioc = (
+            cross_root_missing_ioc + "NVIC1.USART3_IRQn=false\\:5\\:0\\:false\\:true\n"
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(cross_root_disabled_ioc)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("USART3: USART3_IRQn is disabled in STM32CubeMX NVIC (NVIC1)", logs.output[0])
 
         # 4. 显式配置 FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY=5 时，优先级 3 应警告，5 不报。
         freertos_max_syscall_bad_ioc = textwrap.dedent("""\
@@ -2171,7 +2231,216 @@ class PeripheralChecks(TestCase):
             self.assertEqual(len(logs.output), 2)
             mixed_text = "\n".join(logs.output)
             self.assertIn("USART1: USART1_IRQn has preemption priority 3 in NVIC", mixed_text)
-            self.assertIn("USART1: USART1_IRQn has preemption priority 0 in NVIC", mixed_text)
+            self.assertIn(
+                "USART1: USART1_IRQn has preemption priority 0 in NVIC (NVIC1)", mixed_text
+            )
+
+    def test_nvic_r1_multicore_freertos_handler_and_numeric_edge_cases(self):
+        # 1. 双核编号 FREERTOS_M4 阈值与仅单核启用 FreeRTOS 的按核隔离（不误报另一核 prio=0），以及显式 context。
+        h747_ioc = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H747XIH6
+            Mcu.IP0=CORTEX_M7
+            Mcu.IP1=CORTEX_M4
+            Mcu.IP2=FREERTOS_M7
+            Mcu.IP3=USART1
+            Mcu.IP4=USART2
+            Mcu.IP5=TIM6
+            Mcu.IP6=TIM7
+            CortexM7.IPs=FREERTOS_M7\\:I,NVIC1\\:I,USART1\\:I,TIM6\\:I
+            CortexM4.IPs=NVIC2\\:I,USART2\\:I,TIM7\\:I
+            FREERTOS_M7.Tasks01=defaultTask
+            FREERTOS_M7.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY=5
+            USART1.BaudRate=115200
+            USART2.BaudRate=115200
+            NVIC1.TimeBase=TIM6_DAC_IRQn
+            NVIC1.TimeBaseIP=TIM6
+            NVIC1.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC2.TimeBase=TIM7_IRQn
+            NVIC2.TimeBaseIP=TIM7
+            NVIC2.TIM7_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC1.USART1_IRQn=true\\:3\\:0\\:false\\:true
+            NVIC2.USART2_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(h747_ioc)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(
+            "USART1: USART1_IRQn has preemption priority 3 in NVIC (NVIC1)",
+            logs.output[0],
+        )
+
+        # 显式 context 解析 CortexM4（无 FreeRTOS），NVIC2 prio=0 不误报；切换为 CortexM7 时准确报 NVIC1 阈值违规。
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(h747_ioc, context="CortexM4")
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(h747_ioc, context="CortexM7")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(
+            "USART1: USART1_IRQn has preemption priority 3 in NVIC (NVIC1)", logs.output[0]
+        )
+
+        # X-CUBE-FREERTOS 省略 .ioc 阈值时，从 Core/Inc/FreeRTOSConfig.h 读取 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY。
+        h5_pack_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32H5
+            Mcu.CPN=STM32H563ZIT6
+            Mcu.ThirdParty0=STMicroelectronics.X-CUBE-FREERTOS.1.2.0
+            Mcu.IP0=USART3
+            Mcu.IP1=TIM6
+            USART3.BaudRate=115200
+            NVIC.TimeBase=TIM6_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.USART3_IRQn=true\\:3\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(
+                h5_pack_ioc,
+                extra_files={
+                    "Core/Inc/FreeRTOSConfig.h": "#define configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 5\n"
+                },
+            )
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("USART3: USART3_IRQn has preemption priority 3 in NVIC", logs.output[0])
+
+        # 2. 完整 CubeMX 工程（MxCube.Version）非 DMA 串口缺失全局 IRQ，以及开启中断但关闭 Handler 生成（第 6 项 false）。
+        full_no_dma_missing_ioc = textwrap.dedent("""\
+            MxCube.Version=6.16.0
+            Mcu.Family=STM32F4
+            Mcu.CPN=STM32F407IGH6
+            Mcu.IP0=USART3
+            Mcu.IP1=TIM6
+            USART3.BaudRate=115200
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.EXTI0_IRQn=true\\:5\\:0\\:false\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(full_no_dma_missing_ioc)
+        self.assertIn(
+            "USART3: no NVIC global interrupt entry was found in STM32CubeMX",
+            "\n".join(logs.output),
+        )
+
+        no_handler_ioc = full_no_dma_missing_ioc + (
+            "NVIC.USART3_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:false\\:true\\:true\\:true\n"
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(no_handler_ioc)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(
+            "USART3: CubeMX IRQ handler generation for USART3_IRQn is disabled; verify a custom USART3_IRQHandler",
+            logs.output[0],
+        )
+
+        # 3. 多根同时出现 DMA 优先级冲突时均按根保留并输出根名，不受 .ioc 行序影响。
+        dual_mismatch_base = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H747XIH6
+            Mcu.IP0=USART3
+            Mcu.IP1=TIM6
+            USART3.BaudRate=115200
+            Dma.Request0=USART3_RX
+            Dma.USART3_RX.0.Instance=DMA1_Stream1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        n1_n2 = dual_mismatch_base + (
+            "NVIC1.USART3_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC1.DMA1_Stream1_IRQn=true\\:5\\:0\\:false\\:true\n"
+            "NVIC2.USART3_IRQn=true\\:1\\:0\\:false\\:true\n"
+            "NVIC2.DMA1_Stream1_IRQn=true\\:6\\:0\\:false\\:true\n"
+        )
+        n2_n1 = dual_mismatch_base + (
+            "NVIC2.USART3_IRQn=true\\:1\\:0\\:false\\:true\n"
+            "NVIC2.DMA1_Stream1_IRQn=true\\:6\\:0\\:false\\:true\n"
+            "NVIC1.USART3_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC1.DMA1_Stream1_IRQn=true\\:5\\:0\\:false\\:true\n"
+        )
+        for sample in (n1_n2, n2_n1):
+            with self.assertLogs(level="WARNING") as logs:
+                self._parse_standalone(sample)
+            self.assertEqual(len(logs.output), 2)
+            txt = "\n".join(logs.output)
+            self.assertIn("in NVIC1 between USART3_IRQn (0) and DMA1_Stream1_IRQn (5)", txt)
+            self.assertIn("in NVIC2 between USART3_IRQn (1) and DMA1_Stream1_IRQn (6)", txt)
+
+        # 4. HAL 时基豁免仅作用于各自 (root, irq)，且 "00" / Unicode "²" / 非法前缀 NVICBackup 均安全处理。
+        per_root_tb_base = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H747XIH6
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=TIM6
+            Mcu.IP2=TIM7
+            TIM6.Period=999
+            FREERTOS.Tasks01=defaultTask
+            NVIC2.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        tb1_first = per_root_tb_base + (
+            "NVIC1.TimeBaseIP=TIM6\n"
+            "NVIC1.TimeBase=TIM6_DAC_IRQn\n"
+            "NVIC1.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC2.TimeBaseIP=TIM7\n"
+            "NVIC2.TimeBase=TIM7_IRQn\n"
+            "NVIC2.TIM7_IRQn=true\\:0\\:0\\:false\\:true\n"
+        )
+        tb1_last = per_root_tb_base + (
+            "NVIC2.TimeBaseIP=TIM7\n"
+            "NVIC2.TimeBase=TIM7_IRQn\n"
+            "NVIC2.TIM7_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC1.TimeBaseIP=TIM6\n"
+            "NVIC1.TimeBase=TIM6_DAC_IRQn\n"
+            "NVIC1.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true\n"
+        )
+        for sample in (tb1_first, tb1_last):
+            with self.assertLogs(level="WARNING") as logs:
+                self._parse_standalone(sample)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn(
+                "TIM6: TIM6_DAC_IRQn has preemption priority 0 in NVIC (NVIC2)", logs.output[0]
+            )
+
+        numeric_edge_ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.CPN=STM32F407IGH6
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=USART1
+            Mcu.IP2=USART2
+            Mcu.IP3=TIM6
+            FREERTOS.Tasks01=defaultTask
+            FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY=²
+            USART1.BaudRate=115200
+            USART2.BaudRate=115200
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC.USART1_IRQn=true\\:00\\:0\\:false\\:true
+            NVIC.USART2_IRQn=true\\:²\\:0\\:false\\:true
+            NVICBackup.USART3_IRQn=false\\:0\\:0\\:false\\:true
+        """)
+        with self.assertLogs(level="WARNING") as logs:
+            self._parse_standalone(numeric_edge_ioc)
+        edge_txt = "\n".join(logs.output)
+        self.assertIn("Invalid FreeRTOS priority threshold", edge_txt)
+        self.assertIn("USART1: USART1_IRQn has preemption priority 0 in NVIC", edge_txt)
+        self.assertIn("USART2: USART2_IRQn has non-numeric preemption priority '²'", edge_txt)
+        self.assertNotIn("USART3_IRQn", edge_txt)
+
+        # 5. _peripheral_matches_irq / _dma_stream_matches_irq 反例隔离（不误匹配 USB_IRQn、跨控制器或相邻 DMA 通道）。
+        self.assertFalse(peripheral_analyzer_stm32._peripheral_matches_irq("USART1", "USB_IRQn"))
+        self.assertFalse(
+            peripheral_analyzer_stm32._dma_stream_matches_irq("DMA1_Channel1", "DMA2_Channel1_IRQn")
+        )
+        self.assertFalse(
+            peripheral_analyzer_stm32._dma_stream_matches_irq(
+                "DMA1_Channel3", "DMA1_Channel4_5_IRQn"
+            )
+        )
 
 
 if __name__ == "__main__":
