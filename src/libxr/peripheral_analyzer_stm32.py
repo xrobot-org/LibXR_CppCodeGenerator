@@ -2429,15 +2429,15 @@ def _peripheral_matches_irq(name: str, irq: str) -> bool:
 def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager) -> None:
     """检查已生成外设及其 DMA 的显式 NVIC 条目：必填中断未开启、DMA 串口在存在 DMA NVIC 条
     目时缺少全局中断或与 DMA 抢占优先级不一致，或可屏蔽系列下 FreeRTOS 抢占优先级低于系统
-    调用阈值（为 0 或小于显式配置的 LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY）时记录警告；未出
-    现在 .ioc 中的其它 NVIC 条目不警告，并跳过 HAL 时基、无 BASEPRI 的 ARMv6-M 系列及双核
-    STM32WL5x CM0+ 从核的阈值检查。
+    调用阈值（各可屏蔽核检查抢占优先级 0；显式 FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
+    非零阈值仅作用于单核 NVIC 条目）时记录警告；未出现在 .ioc 中的其它 NVIC 条目不警告，并
+    跳过 HAL 时基、无 BASEPRI 的 ARMv6-M 系列及双核 STM32WL5x CM0+ 从核的阈值检查。
     Warn when an explicit NVIC entry of a generated peripheral or its DMA is disabled (where
     required), a DMA-backed UART whose DMA IRQ appears in NVIC lacks its global IRQ or mismatches
-    its DMA preemption priority on the same NVIC root, or has preemption priority 0 (or below an
-    explicit LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY) under FreeRTOS on cores with BASEPRI; other
-    absent entries, the HAL timebase IRQ, ARMv6-M families, and dual-core STM32WL5x CM0+ are
-    skipped.
+    its DMA preemption priority on the same NVIC root, or has preemption priority 0 on cores with
+    BASEPRI (or below an explicit FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY on single-core
+    NVIC entries) under FreeRTOS; other absent entries, the HAL timebase IRQ, ARMv6-M families,
+    and dual-core STM32WL5x CM0+ are skipped.
     """
     timebase_irq = config.timebase.get("IRQ")
     nvic_by_irq: dict[str, list[tuple[bool, str | None, str]]] = defaultdict(list)
@@ -2475,8 +2475,7 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
     )
     wl5_cm0plus_only = is_wl5 and has_freertos_m0plus and not has_freertos_m4
     seen_disabled: set[str] = set()
-    seen_prio0: set[str] = set()
-    seen_below_max_syscall: set[str] = set()
+    seen_freertos_prio: set[tuple[str, str]] = set()
 
     def inspect_irq(owner: str, irq: str, require_en: bool) -> None:
         """检查同名 NVIC 中断跨核条目列表的启用状态与 FreeRTOS 抢占优先级。
@@ -2498,15 +2497,15 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
                     "中断正常工作",
                 )
             )
-        if config.freertos and irq not in seen_prio0:
+        if config.freertos:
             for enabled, prio, root in entries:
                 allow_prio0 = no_basepri_family or (
                     is_wl5 and (root == "NVIC2" or wl5_cm0plus_only)
                 )
-                if not enabled or allow_prio0 or prio is None:
+                if not enabled or allow_prio0 or prio is None or (irq, root) in seen_freertos_prio:
                     continue
                 if prio == "0":
-                    seen_prio0.add(irq)
+                    seen_freertos_prio.add((irq, root))
                     logging.warning(
                         tr(
                             f"{owner}: {irq} has preemption priority 0 in NVIC, which is "
@@ -2517,15 +2516,13 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
                             "configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY",
                         )
                     )
-                    break
-                if (
+                elif (
                     max_syscall is not None
                     and root == "NVIC"
-                    and irq not in seen_below_max_syscall
                     and prio.isdigit()
                     and 0 < int(prio) < max_syscall
                 ):
-                    seen_below_max_syscall.add(irq)
+                    seen_freertos_prio.add((irq, root))
                     logging.warning(
                         tr(
                             f"{owner}: {irq} has preemption priority {prio} in NVIC (< "
@@ -2537,20 +2534,24 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
                             f"FreeRTOS 的 FromISR 调用不兼容；请将优先级数值设为不小于 {max_syscall}",
                         )
                     )
-                    break
 
-    def inspect_dma(owner: str, inst: dict, dirs: tuple[str, ...]) -> None:
-        """检查外设所挂 DMA 通道对应的 NVIC 中断。
-        Check NVIC interrupts matching the DMA streams/channels attached to a peripheral.
+    def inspect_dma(owner: str, inst: dict, dirs: tuple[str, ...]) -> list[str]:
+        """检查外设所挂 DMA 通道对应的 NVIC 中断，并返回去重保序的匹配中断名列表。
+        Check NVIC IRQs matching a peripheral's DMA streams/channels and return deduplicated names.
         """
         dma_map = inst.get("dma", {})
+        matched: list[str] = []
+        seen_matched: set[str] = set()
         for key in dirs:
             stream = str(dma_map.get(key, {}).get("stream") or "")
             if not stream:
                 continue
             for irq in nvic_by_irq:
-                if _dma_stream_matches_irq(stream, irq):
+                if _dma_stream_matches_irq(stream, irq) and irq not in seen_matched:
+                    seen_matched.add(irq)
+                    matched.append(irq)
                     inspect_irq(owner, irq, require_en=True)
+        return matched
 
     seen_uart_dma_mismatch: set[tuple[str, str, str]] = set()
     peripherals = config.peripherals
@@ -2563,20 +2564,9 @@ def _check_peripheral_nvic(raw_map: dict[str, str], config: ConfigurationManager
             for flag, d in (("DMA_TX", "dma_tx"), ("DMA_RX", "dma_rx"))
             if inst.get(flag) == "ENABLE"
         )
-        inspect_dma(name, inst, active_dirs)
+        dma_irqs = inspect_dma(name, inst, active_dirs)
         if not active_dirs:
             continue
-        dma_map = inst.get("dma", {})
-        dma_streams = [str(dma_map.get(key, {}).get("stream") or "") for key in active_dirs]
-        dma_irqs = list(
-            dict.fromkeys(
-                d_irq
-                for stream in dma_streams
-                if stream
-                for d_irq in nvic_by_irq
-                if _dma_stream_matches_irq(stream, d_irq)
-            )
-        )
         if not uart_irqs:
             if dma_irqs:
                 logging.warning(

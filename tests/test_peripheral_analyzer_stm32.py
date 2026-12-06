@@ -2143,6 +2143,36 @@ class PeripheralChecks(TestCase):
         with self.assertNoLogs(level="WARNING"):
             self._parse_standalone(freertos_max_syscall_ok_ioc)
 
+        # 5. 混合/多 NVIC 根对同一 IRQ 分别存在 < max_syscall 与 prio == 0 时，无论行序均各报一次。
+        mixed_header = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.CPN=STM32H747XIH6
+            Mcu.IP0=FREERTOS
+            Mcu.IP1=USART1
+            Mcu.IP2=TIM6
+            FREERTOS.Tasks01=defaultTask
+            FREERTOS.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY=5
+            USART1.BaudRate=115200
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
+        """)
+        nvic_first = mixed_header + (
+            "NVIC.USART1_IRQn=true\\:3\\:0\\:false\\:true\n"
+            "NVIC1.USART1_IRQn=true\\:0\\:0\\:false\\:true\n"
+        )
+        nvic1_first = mixed_header + (
+            "NVIC1.USART1_IRQn=true\\:0\\:0\\:false\\:true\n"
+            "NVIC.USART1_IRQn=true\\:3\\:0\\:false\\:true\n"
+        )
+        for sample in (nvic_first, nvic1_first):
+            with self.assertLogs(level="WARNING") as logs:
+                self._parse_standalone(sample)
+            self.assertEqual(len(logs.output), 2)
+            mixed_text = "\n".join(logs.output)
+            self.assertIn("USART1: USART1_IRQn has preemption priority 3 in NVIC", mixed_text)
+            self.assertIn("USART1: USART1_IRQn has preemption priority 0 in NVIC", mixed_text)
+
 
 if __name__ == "__main__":
     unittest.main()
