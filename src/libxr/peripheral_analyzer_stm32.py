@@ -1993,11 +1993,17 @@ def parse_ioc_file(
         logging.error(tr(f"File processing failed: {str(e)}", f"文件处理失败：{str(e)}"))
         return None
 
+    base_dir = project_dir or os.path.dirname(os.path.abspath(ioc_path))
+    explicit_nvic_groups: list[str] = []
+    check_dir = base_dir
     if context:
         # 上下文有误时不解析、不写 YAML；错误信息由 filter_ioc_context() 写好，这里补上 .ioc 路径。
         # A bad context parses nothing and writes no YAML; filter_ioc_context() writes the
         # message, and the path of the .ioc file is prefixed here.
         try:
+            explicit_nvic_groups = _context_nvic_groups(raw_map, context)
+            if not project_dir:
+                check_dir = _resolve_context_project_dir(base_dir, context) or base_dir
             raw_map = filter_ioc_context(raw_map, context)
         except ValueError as error:
             logging.error(tr(f"{ioc_path}: {error}", f"{ioc_path}：{error}"))
@@ -2016,12 +2022,12 @@ def parse_ioc_file(
             timebase_by_prefix.setdefault(match_irq.group(1), {})["IRQ"] = value
 
     if context:
-        context_groups = _context_nvic_groups(raw_map, context)
+        context_groups = explicit_nvic_groups
         selected_prefix = next(
             (prefix for prefix in context_groups if prefix in timebase_by_prefix),
             next(reversed(timebase_by_prefix), None),
         )
-        nvic_prefixes = context_groups
+        checked_timebase_groups = [context_groups]
     else:
         complete_prefixes = [
             prefix
@@ -2031,7 +2037,11 @@ def parse_ioc_file(
         selected_prefix = (
             complete_prefixes[-1] if complete_prefixes else next(reversed(timebase_by_prefix), None)
         )
-        nvic_prefixes = [selected_prefix] if selected_prefix else ["NVIC"]
+        checked_timebase_groups = (
+            [[prefix] for prefix in complete_prefixes]
+            if complete_prefixes
+            else [[selected_prefix] if selected_prefix else ["NVIC"]]
+        )
 
     if selected_prefix:
         selected_fields = timebase_by_prefix[selected_prefix]
@@ -2040,7 +2050,13 @@ def parse_ioc_file(
         if "IRQ" in selected_fields:
             config.timebase["IRQ"] = selected_fields["IRQ"]
 
-    _check_timebase(raw_map, config.timebase, nvic_prefixes)
+    for group_prefixes in checked_timebase_groups:
+        group_fields = timebase_by_prefix.get(group_prefixes[0], {})
+        _check_timebase(
+            raw_map,
+            group_fields if len(checked_timebase_groups) > 1 else config.timebase,
+            group_prefixes,
+        )
 
     # 创建全部解析器。
     # Instantiate all parsers
@@ -2082,11 +2098,11 @@ def parse_ioc_file(
         _check_peripheral_nvic(
             raw_map,
             config,
-            directory=project_dir or os.path.dirname(ioc_path),
-            active_nvic_roots=nvic_prefixes if context else None,
+            directory=check_dir,
+            active_nvic_roots=explicit_nvic_groups if context else None,
         )
         _check_peripheral_modes(raw_map, config)
-        _check_os2_event_flags(raw_map, project_dir or os.path.dirname(ioc_path))
+        _check_os2_event_flags(raw_map, check_dir)
         return config.clean_structure()
     except Exception as e:
         logging.error(tr(f"Parsing failed: {str(e)}", f"解析失败：{str(e)}"))
@@ -2431,11 +2447,14 @@ def _peripheral_matches_irq(name: str, irq: str) -> bool:
     return False
 
 
+_C_COMMENT_RE = re.compile(r"//[^\r\n]*|/\*[\s\S]*?\*/")
 _FREERTOS_MAX_SYSCALL_RE = re.compile(
     r"^[ \t]*#[ \t]*define[ \t]+configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY[ \t]+([^\r\n]+)",
     re.MULTILINE,
 )
-_C_INT_LITERAL_RE = re.compile(r"^(0[xX][0-9a-fA-F]+|\d+)(?:[uU](?:[lL]{0,2})|[lL]{1,2}[uU]?)?$")
+_C_INT_LITERAL_RE = re.compile(
+    r"^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)(?:[uU][lL]{0,2}|[lL]{1,2}[uU]?)?$"
+)
 
 
 def _parse_ascii_uint(value: str | None) -> int | None:
@@ -2454,11 +2473,12 @@ def _parse_ascii_uint(value: str | None) -> int | None:
 
 
 def _parse_c_int_literal(rhs: str) -> int | None:
-    """解析 C 宏替换体中的单个整数字面量（允许外层括号、整数后缀与注释），拒绝复杂表达式。
-    Parse a single C integer literal from a macro replacement list (allowing outer parentheses,
-    integer suffixes, and comments), rejecting compound expressions.
+    """解析 C 宏替换体中的单个整数字面量（十进制、八进制、十六进制；允许外层括号和后缀）并限制
+    在 0..255 NVIC 范围内，拒绝复杂表达式或超限字面量。
+    Parse a single C integer literal (decimal, octal, or hexadecimal; allowing outer parentheses
+    and suffixes) within the 0..255 NVIC range, rejecting expressions or out-of-range literals.
     """
-    text = re.sub(r"/\*.*?\*/", "", rhs).split("//", 1)[0].strip()
+    text = rhs.strip()
     while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
         depth = 0
         wraps_all = True
@@ -2477,19 +2497,22 @@ def _parse_c_int_literal(rhs: str) -> int | None:
     if not match:
         return None
     literal = match.group(1)
-    if literal.startswith(("0x", "0X")):
-        try:
-            return int(literal, 16)
-        except ValueError:
-            return None
-    return _parse_ascii_uint(literal)
+    if literal == "0":
+        val: int | None = 0
+    elif literal.startswith(("0x", "0X")):
+        val = None if len(literal) > 10 else int(literal, 16)
+    elif literal.startswith("0"):
+        val = None if len(literal) > 12 else int(literal, 8)
+    else:
+        val = _parse_ascii_uint(literal)
+    return val if val is not None and 0 <= val <= 255 else None
 
 
 def _read_freertos_max_syscall(directory: str | None) -> int | None:
-    """从已生成工程目录的 Core/Inc/FreeRTOSConfig.h（或 Inc/FreeRTOSConfig.h）读取
-    configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 数值。
-    Read configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY from Core/Inc/FreeRTOSConfig.h (or
-    Inc/FreeRTOSConfig.h) under the project directory when present.
+    """先剥离 C 注释，再从已生成工程目录的 Core/Inc/FreeRTOSConfig.h（或 Inc/FreeRTOSConfig.h）
+    读取无歧义的 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY（1..255）。
+    Strip C comments first, then read an unambiguous configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
+    (1..255) from Core/Inc/FreeRTOSConfig.h (or Inc/FreeRTOSConfig.h).
     """
     if not directory:
         return None
@@ -2497,13 +2520,19 @@ def _read_freertos_max_syscall(directory: str | None) -> int | None:
         path = os.path.join(directory, *rel.split("/"))
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                match = _FREERTOS_MAX_SYSCALL_RE.search(f.read())
+                cleaned = _C_COMMENT_RE.sub(
+                    lambda m: "\n" * m.group(0).count("\n"),
+                    f.read(),
+                )
         except OSError:
             continue
-        if match:
-            parsed = _parse_c_int_literal(match.group(1))
-            if parsed is not None and parsed > 0:
-                return parsed
+        matches = list(_FREERTOS_MAX_SYSCALL_RE.finditer(cleaned))
+        if not matches:
+            continue
+        values = [_parse_c_int_literal(m.group(1)) for m in matches]
+        if any(v is None or v <= 0 for v in values) or len(set(values)) != 1:
+            return None
+        return values[0]
     return None
 
 
@@ -2512,16 +2541,14 @@ def _resolve_freertos_by_root(
     config: ConfigurationManager,
     present_roots: set[str],
     is_wl5: bool,
-    wl5_cm0plus_only: bool,
+    no_basepri_family: bool,
     directory: str | None,
     has_explicit_context: bool,
-) -> tuple[dict[str, bool], dict[str, int | None], set[str]]:
-    """按 NVIC 根（NVIC、NVIC1、NVIC2）解析 FreeRTOS 启用状态与可选的
-    LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 阈值，返回 (enabled_by_root, max_syscall_by_root,
-    invalid_threshold_insts)。
-    Resolve per-NVIC-root FreeRTOS enablement and optional
-    LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY thresholds, returning
-    (enabled_by_root, max_syscall_by_root, invalid_threshold_insts).
+) -> tuple[dict[str, bool], dict[str, int | None], set[str], set[str], dict[str, set[str]]]:
+    """按 NVIC 根解析 FreeRTOS 启用状态、阈值、无 BASEPRI 根集合及外设归属根映射，返回
+    (enabled_by_root, max_syscall_by_root, invalid_threshold_insts, no_basepri_roots,
+    owned_roots_by_ip)。
+    Resolve per-NVIC-root FreeRTOS enablement, threshold, no-BASEPRI roots, and IP ownership roots.
     """
     active_insts: set[str] = set()
     for key, value in raw_map.items():
@@ -2538,13 +2565,16 @@ def _resolve_freertos_by_root(
     init_marked_only = _ip_lists_use_init_markers(raw_map)
     root_insts: dict[str, list[str]] = defaultdict(list)
     root_dirs: dict[str, str] = {}
+    context_roots: dict[str, list[str]] = {}
+    owned_roots_by_ip: dict[str, set[str]] = defaultdict(set)
     mapped_insts: set[str] = set()
     for key, value in raw_map.items():
         if not _IOC_CONTEXT_KEY_RE.fullmatch(key):
             continue
         ctx_name = str(value).strip()
         nvic_groups = _context_nvic_groups(raw_map, ctx_name)
-        if directory:
+        context_roots[_ioc_context_name(ctx_name)] = nvic_groups
+        if directory and not has_explicit_context:
             sub_dir = _resolve_context_project_dir(directory, ctx_name)
             if sub_dir:
                 for grp in nvic_groups:
@@ -2553,12 +2583,18 @@ def _resolve_freertos_by_root(
         if ip_list is None:
             continue
         owned = _owned_ip_names(ip_list, init_marked_only)
+        for ip_name in owned:
+            owned_roots_by_ip[ip_name].update(nvic_groups)
         for inst in sorted(active_insts):
             if inst in owned:
                 mapped_insts.add(inst)
                 for grp in nvic_groups:
                     if inst not in root_insts[grp]:
                         root_insts[grp].append(inst)
+
+    if has_explicit_context and directory:
+        for root in present_roots:
+            root_dirs[root] = directory
 
     has_core_specific = any(inst.startswith("FREERTOS_") for inst in active_insts)
     for inst in sorted(active_insts - mapped_insts):
@@ -2571,7 +2607,12 @@ def _resolve_freertos_by_root(
         elif inst == "FREERTOS_M0PLUS":
             target = (
                 "NVIC"
-                if (wl5_cm0plus_only and "NVIC" in present_roots)
+                if (
+                    is_wl5
+                    and "NVIC" in present_roots
+                    and "FREERTOS_M4" not in active_insts
+                    and "FREERTOS" not in active_insts
+                )
                 else ("NVIC2" if "NVIC2" in present_roots else None)
             )
         elif inst == "FREERTOS_M4":
@@ -2621,7 +2662,7 @@ def _resolve_freertos_by_root(
             raw_max = raw_map.get(f"{inst}.LIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY")
             if raw_max is not None:
                 parsed = _parse_ascii_uint(raw_max)
-                if parsed is not None and parsed > 0:
+                if parsed is not None and 1 <= parsed <= 255:
                     threshold = parsed
                     break
                 invalid_threshold_insts.add(
@@ -2635,7 +2676,25 @@ def _resolve_freertos_by_root(
                 threshold = shared_header_max_syscall
         max_syscall_by_root[root] = threshold
 
-    return enabled_by_root, max_syscall_by_root, invalid_threshold_insts
+    no_basepri_roots: set[str] = set()
+    if no_basepri_family:
+        no_basepri_roots.update(present_roots)
+    elif is_wl5:
+        cm0_roots = context_roots.get("CORTEXM0PLUS")
+        if cm0_roots:
+            no_basepri_roots.update(r for r in cm0_roots if r in present_roots)
+        elif "NVIC2" in present_roots:
+            no_basepri_roots.add("NVIC2")
+        if "NVIC" in present_roots and root_insts.get("NVIC") == ["FREERTOS_M0PLUS"]:
+            no_basepri_roots.add("NVIC")
+
+    return (
+        enabled_by_root,
+        max_syscall_by_root,
+        invalid_threshold_insts,
+        no_basepri_roots,
+        owned_roots_by_ip,
+    )
 
 
 def _check_peripheral_nvic(
@@ -2693,23 +2752,18 @@ def _check_peripheral_nvic(
     is_wl5 = family.startswith("STM32WL") or mcu_type.startswith(
         ("STM32WL54", "STM32WL55", "STM32WL5M")
     )
-    has_freertos_m0plus = any(
-        k.startswith("FREERTOS_M0PLUS")
-        or (re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "FREERTOS_M0PLUS")
-        for k, v in raw_map.items()
-    )
-    has_freertos_m4 = any(
-        k.startswith("FREERTOS_M4")
-        or (re.fullmatch(r"Mcu\.IP\d+", k) and str(v).strip() == "FREERTOS_M4")
-        for k, v in raw_map.items()
-    )
-    wl5_cm0plus_only = is_wl5 and has_freertos_m0plus and not has_freertos_m4
-    freertos_by_root, max_syscall_by_root, invalid_thresholds = _resolve_freertos_by_root(
+    (
+        freertos_by_root,
+        max_syscall_by_root,
+        invalid_thresholds,
+        no_basepri_roots,
+        owned_roots_by_ip,
+    ) = _resolve_freertos_by_root(
         raw_map,
         config,
         present_roots,
         is_wl5,
-        wl5_cm0plus_only,
+        no_basepri_family,
         directory,
         active_nvic_roots is not None,
     )
@@ -2756,8 +2810,7 @@ def _check_peripheral_nvic(
         for enabled, prio_raw, _handler, root in entries:
             if not enabled or not freertos_by_root.get(root, False):
                 continue
-            allow_prio0 = no_basepri_family or (is_wl5 and (root == "NVIC2" or wl5_cm0plus_only))
-            if allow_prio0 or prio_raw is None or (irq, root) in seen_freertos_prio:
+            if root in no_basepri_roots or prio_raw is None or (irq, root) in seen_freertos_prio:
                 continue
             prio_num = _parse_ascii_uint(prio_raw)
             root_tag = _root_tag(root)
@@ -2893,6 +2946,18 @@ def _check_peripheral_nvic(
                     f"以使 {owner} 中断正常工作",
                 )
             )
+
+        for owner_root in sorted(owned_roots_by_ip.get(name, ())):
+            if owner_root in uart_by_root and not any(
+                u_en for _, u_en, _ in uart_by_root[owner_root]
+            ):
+                for u_irq, _u_en, _u_prio in uart_by_root[owner_root]:
+                    _warn_root_disabled(name, u_irq, owner_root)
+            if owner_root in dma_by_root and not any(
+                d_en for _, d_en, _ in dma_by_root[owner_root]
+            ):
+                for d_irq, _d_en, _d_prio in dma_by_root[owner_root]:
+                    _warn_root_disabled(name, d_irq, owner_root)
 
         for d_root, dma_entries_all in dma_by_root.items():
             u_list = uart_by_root.get(d_root, [])
@@ -3350,11 +3415,12 @@ def _context_nvic_groups(raw_map: dict[str, str], context_name: str) -> list[str
             canonical_name = str(value).strip()
             matched_index = match.group(1)
             break
+    init_marked_only = _ip_lists_use_init_markers(raw_map)
     ip_key = f"{canonical_name}.IPs"
     if ip_key in raw_map:
         for item in str(raw_map[ip_key]).split(","):
-            name, _ = _split_ip_list_entry(item)
-            if re.fullmatch(r"NVIC\d+", name):
+            name, marked = _split_ip_list_entry(item)
+            if (marked or not init_marked_only) and re.fullmatch(r"NVIC\d+", name):
                 names.append(name)
     if names:
         return names
