@@ -6,7 +6,6 @@ notice at its top, and the peripheral configuration it reads.
 
 import contextlib
 import io
-import logging
 import tempfile
 import textwrap
 import unittest
@@ -375,7 +374,7 @@ class MulticoreContextOwnership(TestCase):
         self.assertIn("I2C1", cm4["Peripherals"]["I2C"])
         self.assertNotIn("USB", cm4["Peripherals"])
 
-    def test_multicore_default_freertos_and_os2_event_flags(self):
+    def test_multicore_default_freertos_context_isolation(self):
         ioc_text = textwrap.dedent("""\
             Mcu.Context0=CortexM7
             Mcu.Context1=CortexM4
@@ -397,29 +396,6 @@ class MulticoreContextOwnership(TestCase):
         ioc_path.write_text(ioc_text, encoding="utf-8")
         cm4_default = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM4")
         self.assertTrue(cm4_default.get("FreeRTOS"))
-        cm4_dir = self.project / "CM4"
-        (cm4_dir / "Core" / "Inc").mkdir(parents=True)
-        (cm4_dir / "Core" / "Inc" / "FreeRTOSConfig.h").write_text(
-            "#define configUSE_OS2_EVENTFLAGS_FROM_ISR 1\n", encoding="utf-8"
-        )
-        with self.assertLogs(level="WARNING") as warn_logs:
-            peripheral_analyzer_stm32.parse_project(
-                str(self.project),
-                str(cm4_dir / ".config.yaml"),
-                summary=False,
-                context="CortexM4",
-            )
-        self.assertTrue(any("INCLUDE_xTimerPendFunctionCall" in m for m in warn_logs.output))
-        (cm4_dir / "Core" / "Inc" / "FreeRTOSConfig.h").write_text(
-            "#define configUSE_OS2_EVENTFLAGS_FROM_ISR 0\n", encoding="utf-8"
-        )
-        with self.assertLogs(level="WARNING") as clean_logs:
-            logging.warning("sentinel")
-            res = peripheral_analyzer_stm32.parse_ioc_file(
-                str(ioc_path), "CortexM4", project_dir=str(cm4_dir)
-            )
-        self.assertTrue(res.get("FreeRTOS"))
-        self.assertFalse(any("INCLUDE_xTimerPendFunctionCall" in m for m in clean_logs.output))
         cm7 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM7")
         self.assertFalse(cm7.get("FreeRTOS"))
 
@@ -591,77 +567,6 @@ class MulticoreContextOwnership(TestCase):
             cm7_disabled = peripheral_analyzer_stm32.parse_ioc_file(str(disabled_path), "CortexM7")
         self.assertNotIn("USB_DEVICE_M7", cm7_disabled["Peripherals"].get("USB", {}))
         self.assertTrue(any("USB_DEVICE_M7" in msg for msg in logs.output))
-
-    def test_parse_project_resolves_context_dir_independent_of_output_and_pairs_os2_flags(self):
-        proj_dir = self.project / "rtos_proj"
-        cm7_dir = proj_dir / "CM7"
-        cm4_dir = proj_dir / "CM4"
-        (cm7_dir / "Core" / "Inc").mkdir(parents=True)
-        (cm4_dir / "Core" / "Inc").mkdir(parents=True)
-        (cm4_dir / "Core" / "Inc" / "FreeRTOSConfig.h").write_text(
-            "#define configUSE_OS2_EVENTFLAGS_FROM_ISR 1\n", encoding="utf-8"
-        )
-        (cm7_dir / "Core" / "Inc" / "FreeRTOSConfig.h").write_text(
-            "#define configUSE_OS2_EVENTFLAGS_FROM_ISR 0\n", encoding="utf-8"
-        )
-        ioc_text = textwrap.dedent("""\
-            Mcu.Context0=CortexM7
-            Mcu.Context1=CortexM4
-            Mcu.ContextNb=2
-            Mcu.Family=STM32H7
-            Mcu.Name=STM32H745
-            Mcu.CPN=STM32H745ZIT3
-            Mcu.IP0=FREERTOS_M7
-            Mcu.IP1=FREERTOS_M4
-            CortexM7.IPs=RCC\\:I,NVIC1\\:I,FREERTOS_M7\\:I
-            CortexM4.IPs=RCC\\:I,NVIC2\\:I,FREERTOS_M4\\:I
-            VP_FREERTOS_M7_VS_CMSIS_V2.Mode=CMSIS_V2
-            FREERTOS_M7.INCLUDE_xTimerPendFunctionCall=1
-            FREERTOS_M4.INCLUDE_xTimerPendFunctionCall=0
-            """)
-        ioc_path = proj_dir / "demo.ioc"
-        ioc_path.write_text(ioc_text, encoding="utf-8")
-        # 1. 全量解析时不得把 CM7 的 CMSIS_V2 与 CM4 的 PendFunctionCall=0 错配成警告。
-        with self.assertLogs(level="WARNING") as full_logs:
-            logging.warning("sentinel")
-            peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path))
-        self.assertFalse(any("INCLUDE_xTimerPendFunctionCall" in msg for msg in full_logs.output))
-        # 2. 按 CM4 解析且即使把输出指到 CM7 目录，头文件查找仍命中 CM4/Core/Inc/FreeRTOSConfig.h。
-        ioc_path.write_text(
-            ioc_text + "VP_FREERTOS_M4_VS_CMSIS_V2.Mode=CMSIS_V2\n", encoding="utf-8"
-        )
-        with self.assertLogs(level="WARNING") as cm4_logs:
-            peripheral_analyzer_stm32.parse_project(
-                str(proj_dir),
-                str(cm7_dir / "cm4_out.yaml"),
-                summary=False,
-                context="CortexM4",
-            )
-        self.assertTrue(any("INCLUDE_xTimerPendFunctionCall" in msg for msg in cm4_logs.output))
-        # 3. 非默认 .mxproject 映射目录（如 targets/control）也应被 _resolve_context_project_dir 找到。
-        custom_proj = self.project / "mx_custom_proj"
-        ctrl_inc = custom_proj / "targets" / "control" / "Core" / "Inc"
-        ctrl_inc.mkdir(parents=True)
-        (ctrl_inc / "FreeRTOSConfig.h").write_text(
-            "#define configUSE_OS2_EVENTFLAGS_FROM_ISR 0\n", encoding="utf-8"
-        )
-        (custom_proj / "demo.ioc").write_text(
-            ioc_text + "VP_FREERTOS_M4_VS_CMSIS_V2.Mode=CMSIS_V2\n", encoding="utf-8"
-        )
-        (custom_proj / ".mxproject").write_text(
-            "[CortexM4:PreviousGenFiles]\n"
-            "SourcePath#0=targets/control/Core/Src\n"
-            "HeaderPath#0=targets/control/Core/Inc\n",
-            encoding="utf-8",
-        )
-        with self.assertLogs(level="WARNING") as mx_logs:
-            logging.warning("sentinel")
-            peripheral_analyzer_stm32.parse_project(
-                str(custom_proj),
-                summary=False,
-                context="CortexM4",
-            )
-        self.assertFalse(any("INCLUDE_xTimerPendFunctionCall" in msg for msg in mx_logs.output))
 
     def test_unfiltered_timebase_does_not_mix_fields_across_nvic_groups(self):
         ioc_text = textwrap.dedent("""\
@@ -1340,61 +1245,6 @@ class Rtos(TestCase):
                     {section: {"Enabled": True}} if section else {},
                 )
 
-    def test_cmsis_v2_without_xtimerpendfunctioncall_needs_the_override(self):
-        # MC02 的 .ioc 单独生成后编译报 freertos_os2.h 的 #error，以前 parse 不提示，只能靠用户
-        # 代码中的覆盖块。
-        # The .ioc of MC02 generated on its own used to fail with the #error of freertos_os2.h,
-        # with no hint from parse; only an override block in user code fixed it.
-        ioc = (
-            "Mcu.IP9=FREERTOS\nFREERTOS.INCLUDE_xTimerPendFunctionCall=0\n"
-            "Mcu.Pin52=VP_FREERTOS_VS_CMSIS_V2\nVP_FREERTOS_VS_CMSIS_V2.Mode=CMSIS_V2\n"
-            "VP_FREERTOS_VS_CMSIS_V2.Signal=FREERTOS_VS_CMSIS_V2\n"
-        )
-        warning = [
-            "WARNING:root:FreeRTOS uses CMSIS_V2 with INCLUDE_xTimerPendFunctionCall = 0, and "
-            "Core/Inc/FreeRTOSConfig.h does not set configUSE_OS2_EVENTFLAGS_FROM_ISR to 0, so "
-            'freertos_os2.h #error "Definition INCLUDE_xTimerPendFunctionCall must equal 1 to '
-            'implement Event Flags API." stops the build. Override these definitions in the USER '
-            "CODE BEGIN Defines section of Core/Inc/FreeRTOSConfig.h, which CubeMX keeps when it "
-            "regenerates the code:",
-            "WARNING:root:  /* USER CODE BEGIN Defines */",
-            "WARNING:root:  #undef configUSE_TIMERS",
-            "WARNING:root:  #define configUSE_TIMERS 0",
-            "WARNING:root:  #undef configUSE_OS2_TIMER",
-            "WARNING:root:  #define configUSE_OS2_TIMER 0",
-            "WARNING:root:  #undef configUSE_OS2_EVENTFLAGS_FROM_ISR",
-            "WARNING:root:  #define configUSE_OS2_EVENTFLAGS_FROM_ISR 0",
-            "WARNING:root:  /* USER CODE END Defines */",
-        ]
-        # CubeMX 写出的 FreeRTOSConfig.h 中这个值为 1；覆盖块在 USER CODE BEGIN Defines 区中。
-        # The FreeRTOSConfig.h CubeMX writes sets the value to 1; the override block is in the
-        # USER CODE BEGIN Defines section.
-        cubemx = "#define configUSE_OS2_EVENTFLAGS_FROM_ISR    1\n"
-        override = cubemx + "\n".join(peripheral_analyzer_stm32.OS2_TIMER_OVERRIDES) + "\n"
-        for config, extra, warned in (
-            (None, ioc, True),
-            (cubemx, ioc, True),
-            (override, ioc, False),
-            (None, ioc.replace("Mode=CMSIS_V2", "Mode=CMSIS_V1"), False),
-            (None, ioc.replace("PendFunctionCall=0", "PendFunctionCall=1"), False),
-        ):
-            with self.subTest(config=config, extra=extra), tempfile.TemporaryDirectory() as root:
-                path = Path(root) / "demo.ioc"
-                path.write_text(H5_IOC + extra, encoding="utf-8")
-                if config is not None:
-                    (Path(root) / "Core" / "Inc").mkdir(parents=True)
-                    (Path(root) / "Core" / "Inc" / "FreeRTOSConfig.h").write_text(
-                        config, encoding="utf-8"
-                    )
-                with self.assertLogs(level="WARNING") as logs:
-                    peripheral_analyzer_stm32.parse_ioc_file(str(path))
-                found = [
-                    line
-                    for line in logs.output
-                    if "CMSIS_V2" in line or line.startswith("WARNING:root:  ")
-                ]
-                self.assertEqual(found, warning if warned else [])
-
 
 class Pins(TestCase):
     """引脚名 PxN 的端口字母从 A 到 Z。
@@ -1513,7 +1363,7 @@ class PeripheralChecks(TestCase):
             self.assertIsNotNone(result)
             return result
 
-    def test_peripheral_nvic_disabled_and_freertos_prio0_warnings(self):
+    def test_peripheral_nvic_disabled_warnings(self):
         ioc = (
             "Mcu.IP10=FREERTOS\n"
             "Mcu.IP11=I2C1\n"
@@ -1541,17 +1391,14 @@ class PeripheralChecks(TestCase):
         self.assertIn("USART1: USART1_IRQn is disabled", text)
         self.assertIn("DMA1_Channel2_3_IRQn is disabled", text)
         self.assertIn("I2C1: I2C1_EV_IRQn is disabled", text)
-        self.assertIn("USART1: DMA2_Stream5_IRQn has preemption priority 0", text)
-        self.assertIn("CAN1: CAN1_RX0_IRQn has preemption priority 0", text)
         # 无 CAN3 时 CAN2 使用 RX1（FIFO1）：RX1 关闭应警告，RX0 关闭不应误报。
         self.assertIn("CAN2: CAN2_RX1_IRQn is disabled", text)
         self.assertNotIn("CAN2: CAN2_RX0_IRQn is disabled", text)
-        self.assertIn("USB_OTG_FS: OTG_FS_IRQn has preemption priority 0", text)
+        self.assertNotIn("preemption priority 0", text)
         self.assertNotIn("TIM6_DAC_IRQn", text)
 
-    def test_armv6m_freertos_and_combined_family_irqs(self):
-        # ARMv6-M（STM32G0）无 BASEPRI：优先级 0 不应报 FreeRTOS 警告；同时验证跨控制器 DMA、
-        # 合并外设向量、G0B1 FDCAN 与 USB_UCPD1_2_IRQn。
+    def test_combined_family_irqs(self):
+        # 跨控制器 DMA、合并外设向量、G0B1 FDCAN 与 SPI v2 (SPI_IT_EOT) 检查。
         g0_ioc = textwrap.dedent("""\
             Mcu.Family=STM32G0
             Mcu.IP0=FREERTOS
@@ -1638,8 +1485,8 @@ class PeripheralChecks(TestCase):
         # 仅有 1 个规则通道 + 内部传感器虚拟引脚（Channels=3）不应误报多规则通道。
         self.assertNotIn("ADC3: polling ADC has multiple regular conversions", text)
 
-        # H7 省略默认 ConversionDataManagement（有 IPParameters），F1 省略时不应误报 DMAContinuousRequests。
-        h7_adc = textwrap.dedent("""\
+        # 缺失字段（.ioc 未写出默认值）时静默跳过，不做家族默认值猜测。
+        h7_adc_omitted = textwrap.dedent("""\
             Mcu.Family=STM32H7
             Mcu.IP0=ADC1
             Mcu.IP1=TIM6
@@ -1652,59 +1499,35 @@ class PeripheralChecks(TestCase):
             Dma.ADC1.0.Instance=DMA1_Stream0
             Dma.ADC1.0.Mode=DMA_CIRCULAR
         """)
-        with self.assertLogs(level="WARNING") as logs:
-            self._parse_standalone(h7_adc)
-        h7_text = "\n".join(logs.output)
-        self.assertIn("ADC1: DMA is enabled with ContinuousConvMode=DISABLE", h7_text)
-        self.assertIn("ADC_CONVERSIONDATA_DMA_CIRCULAR", h7_text)
+        with self.assertNoLogs(level="WARNING"):
+            self._parse_standalone(h7_adc_omitted)
 
-        f1_adc = h7_adc.replace("STM32H7", "STM32F1")
-        with self.assertLogs(level="WARNING") as logs:
-            self._parse_standalone(f1_adc)
-        f1_text = "\n".join(logs.output)
-        self.assertIn("ADC1: DMA is enabled with ContinuousConvMode=DISABLE", f1_text)
-        self.assertNotIn("DMAContinuousRequests", f1_text)
-
-    def test_cross_family_adc_spi_u3_dma_irqs_and_wl5_cm0plus(self):
-        # 1. N6 / U3 / U5(ADC1) 走 ConversionDataManagement；
-        # H723(ADC3) / U5(ADC4) / H5 全系（含 H543 ADC1/3）走 DMAContinuousRequests；
-        # F373 / WB0 / WL3 跳过连续请求检查；NUCLEO-F072RB 式全默认 .ioc 省略 IPParameters 亦能捕获。
-        cdm_template = textwrap.dedent("""\
+    def test_explicit_adc_cdm_h5_spi_u3_and_dma_irq_matching(self):
+        # 1. 显式 ConversionDataManagement 非 DMA_CIRCULAR 时非 H5 警告，H5 跳过。
+        explicit_cdm = textwrap.dedent("""\
             Mcu.Family={family}
             Mcu.CPN={cpn}
-            Mcu.IP0={adc}
+            Mcu.IP0=ADC1
             Mcu.IP1=TIM6
             NVIC.TimeBase=TIM6_DAC_IRQn
             NVIC.TimeBaseIP=TIM6
             NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
-            {adc}.IPParameters=Resolution
-            {adc}.ContinuousConvMode=ENABLE
-            {adc}.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
-            Dma.Request0={adc}
-            Dma.{adc}.0.Instance=GPDMA1_Channel0
+            ADC1.ContinuousConvMode=ENABLE
+            ADC1.ConversionDataManagement=ADC_CONVERSIONDATA_DR
+            ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
+            Dma.Request0=ADC1
+            Dma.ADC1.0.Instance=GPDMA1_Channel0
         """)
-        for family, cpn, adc in (
-            ("STM32N6", "STM32N657X0H3Q", "ADC1"),
-            ("STM32U3", "STM32U385RGT6", "ADC1"),
-            ("STM32U5", "STM32U575RIT6", "ADC1"),
+        for family, cpn in (
+            ("STM32N6", "STM32N657X0H3Q"),
+            ("STM32U3", "STM32U385RGT6"),
+            ("STM32U5", "STM32U575RIT6"),
         ):
             with self.assertLogs(level="WARNING") as logs:
-                self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
+                self._parse_standalone(explicit_cdm.format(family=family, cpn=cpn))
             text = "\n".join(logs.output)
             self.assertIn("ADC_CONVERSIONDATA_DMA_CIRCULAR", text)
             self.assertNotIn("DMAContinuousRequests", text)
-
-        for family, cpn, adc in (
-            ("STM32H7", "STM32H723VGT6", "ADC3"),
-            ("STM32U5", "STM32U575RIT6", "ADC4"),
-            ("STM32H5", "STM32H543ZIT6", "ADC1"),
-            ("STM32H5", "STM32H543ZIT6", "ADC3"),
-        ):
-            with self.assertLogs(level="WARNING") as logs:
-                self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
-            text = "\n".join(logs.output)
-            self.assertIn("DMAContinuousRequests=DISABLE", text)
-            self.assertNotIn("ConversionDataManagement", text)
 
         h543_adc3_valid = textwrap.dedent("""\
             Mcu.Family=STM32H5
@@ -1723,52 +1546,6 @@ class PeripheralChecks(TestCase):
         """)
         with self.assertNoLogs(level="WARNING"):
             self._parse_standalone(h543_adc3_valid)
-
-        h723_adc3_valid = textwrap.dedent("""\
-            Mcu.Family=STM32H7
-            Mcu.CPN=STM32H723VGT6
-            Mcu.IP0=ADC3
-            Mcu.IP1=TIM6
-            NVIC.TimeBase=TIM6_DAC_IRQn
-            NVIC.TimeBaseIP=TIM6
-            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
-            ADC3.ContinuousConvMode=ENABLE
-            ADC3.DMAContinuousRequests=ENABLE
-            ADC3.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
-            Dma.Request0=ADC3
-            Dma.ADC3.0.Instance=BDMA_Channel0
-            Dma.ADC3.0.Mode=DMA_CIRCULAR
-        """)
-        with self.assertNoLogs(level="WARNING"):
-            self._parse_standalone(h723_adc3_valid)
-
-        for family, cpn, adc in (
-            ("STM32F3", "STM32F373VCT6", "ADC1"),
-            ("STM32WB0", "STM32WB09KE", "ADC1"),
-            ("STM32WL3", "STM32WL33CC", "ADC1"),
-        ):
-            with self.assertNoLogs(level="WARNING"):
-                self._parse_standalone(cdm_template.format(family=family, cpn=cpn, adc=adc))
-
-        f0_all_default_ioc = textwrap.dedent("""\
-            Mcu.Family=STM32F0
-            Mcu.CPN=STM32F072RBT6
-            Mcu.IP0=ADC
-            Mcu.IP1=TIM6
-            NVIC.TimeBase=TIM6_DAC_IRQn
-            NVIC.TimeBaseIP=TIM6
-            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
-            PA0.Signal=ADC_IN0
-            VP_ADC_Vref_Input.Signal=ADC_Vref_Input
-            Dma.Request0=ADC
-            Dma.ADC.0.Instance=DMA1_Channel1
-            Dma.ADC.0.Mode=DMA_CIRCULAR
-        """)
-        with self.assertLogs(level="WARNING") as logs:
-            self._parse_standalone(f0_all_default_ioc)
-        f0_text = "\n".join(logs.output)
-        self.assertIn("ADC: DMA is enabled with ContinuousConvMode=DISABLE", f0_text)
-        self.assertIn("ADC: DMA is enabled with DMAContinuousRequests=DISABLE", f0_text)
 
         # 2. STM32U3 SPI v2 (SPI_IT_EOT) 开启双方向 DMA 时，SPI1_IRQn 未开启应警告。
         u3_spi_ioc = textwrap.dedent("""\
@@ -1858,113 +1635,22 @@ class PeripheralChecks(TestCase):
             self._parse_standalone(h7_bdma1_ioc)
         self.assertIn("I2C1: BDMA1_IRQn is disabled", "\n".join(logs.output))
 
-        # 4. 无编号 ADC IRQ（F2/F4/F7/H7 ADC_IRQn、F0/L0 ADC1_COMP_IRQn、U0 ADC_COMP1_2_IRQn）匹配且不误中 SDADC。
-        f4_adc_irq_ioc = textwrap.dedent("""\
-            Mcu.Family=STM32F4
-            Mcu.CPN=STM32F407IGH6
-            Mcu.IP0=FREERTOS
-            Mcu.IP1=ADC1
-            Mcu.IP2=TIM6
-            ADC1.ContinuousConvMode=DISABLE
-            ADC1.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
-            NVIC.TimeBase=TIM6_DAC_IRQn
-            NVIC.TimeBaseIP=TIM6
-            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC.ADC_IRQn=true\\:0\\:0\\:false\\:true
-        """)
-        with self.assertLogs(level="WARNING") as logs:
-            self._parse_standalone(f4_adc_irq_ioc)
-        self.assertIn("ADC1: ADC_IRQn has preemption priority 0", "\n".join(logs.output))
-        self.assertTrue(peripheral_analyzer_stm32._peripheral_matches_irq("ADC", "ADC1_COMP_IRQn"))
-        self.assertTrue(
-            peripheral_analyzer_stm32._peripheral_matches_irq("ADC", "ADC_COMP1_2_IRQn")
-        )
-        self.assertFalse(peripheral_analyzer_stm32._peripheral_matches_irq("ADC1", "SDADC1_IRQn"))
-        self.assertFalse(peripheral_analyzer_stm32._peripheral_matches_irq("ADC", "SDADC1_IRQn"))
-
-        # 5. 双核 STM32WL5x：NVIC2 (CM0+) 优先级 0 不报警告，NVIC1 (CM4) 优先级 0 仍报警；
-        # 仅开启 FREERTOS_M0PLUS 时亦不报警。
-        wl5_dual_ioc = textwrap.dedent("""\
-            Mcu.Family=STM32WL
-            Mcu.CPN=STM32WL55JC
-            Mcu.IP0=FREERTOS_M4
-            Mcu.IP1=FREERTOS_M0PLUS
-            Mcu.IP2=USART1
-            Mcu.IP3=USART2
-            Mcu.IP4=TIM6
-            FREERTOS_M4.Tasks01=defaultTask
-            FREERTOS_M0PLUS.Tasks01=defaultTask
-            USART1.BaudRate=115200
-            USART2.BaudRate=115200
-            NVIC.TimeBase=TIM6_IRQn
-            NVIC.TimeBaseIP=TIM6
-            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC1.USART1_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC2.USART2_IRQn=true\\:0\\:0\\:false\\:true
-        """)
-        with self.assertLogs(level="WARNING") as logs:
-            self._parse_standalone(wl5_dual_ioc)
-        wl5_text = "\n".join(logs.output)
-        self.assertIn("USART1: USART1_IRQn has preemption priority 0", wl5_text)
-        self.assertNotIn("USART2_IRQn", wl5_text)
-
-        wl5_cm0_only_ioc = textwrap.dedent("""\
-            Mcu.Family=STM32WL
-            Mcu.CPN=STM32WL55JC
-            Mcu.IP0=FREERTOS_M0PLUS
-            Mcu.IP1=USART2
-            Mcu.IP2=TIM6
-            FREERTOS_M0PLUS.Tasks01=defaultTask
-            USART2.BaudRate=115200
-            NVIC.TimeBase=TIM6_IRQn
-            NVIC.TimeBaseIP=TIM6
-            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC.USART2_IRQn=true\\:0\\:0\\:false\\:true
-        """)
-        with self.assertNoLogs(level="WARNING"):
-            self._parse_standalone(wl5_cm0_only_ioc)
-
-    def test_dual_core_shared_irq_and_h7_adc3_irq(self):
-        # 双核 .ioc 对同一中断同时给出 NVIC1 与 NVIC2 时，互不覆盖且跨核不互相误报。
-        dual_shared_ok_ioc = textwrap.dedent("""\
-            Mcu.Family=STM32WL
-            Mcu.CPN=STM32WL55JC
-            Mcu.IP0=FREERTOS_M4
-            Mcu.IP1=FREERTOS_M0PLUS
-            Mcu.IP2=USART1
-            Mcu.IP3=TIM6
-            FREERTOS_M4.Tasks01=defaultTask
-            FREERTOS_M0PLUS.Tasks01=defaultTask
-            USART1.BaudRate=115200
-            NVIC.TimeBase=TIM6_IRQn
-            NVIC.TimeBaseIP=TIM6
-            NVIC.TIM6_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC1.USART1_IRQn=true\\:5\\:0\\:false\\:true
-            NVIC2.USART1_IRQn=false\\:0\\:0\\:false\\:true
-        """)
-        with self.assertNoLogs(level="WARNING"):
-            self._parse_standalone(dual_shared_ok_ioc)
-
-        # NVIC 开启且优先级为 0、NVIC2 关闭（且晚出现）时，USB 路径不被 NVIC2 覆盖仍应报 prio 0；
-        # 仅在一个核开启 USART3 中断时不应误报 disabled（但应报 prio 0）；双核均关闭才报 disabled。
+    def test_dual_core_shared_irq_disabled_semantics(self):
+        # 双核 .ioc 对同一中断同时给出 NVIC1 与 NVIC2 时：只要任一根开启就不报 disabled；双核均关闭才报 disabled。
         dual_shared_warn_ioc = textwrap.dedent("""\
             Mcu.Family=STM32H7
             Mcu.CPN=STM32H747XIH6
             Mcu.IP0=FREERTOS
             Mcu.IP1=USART2
-            Mcu.IP2=USB_OTG_FS
-            Mcu.IP3=TIM6
-            Mcu.IP4=USART3
+            Mcu.IP2=TIM6
+            Mcu.IP3=USART3
             FREERTOS.Tasks01=defaultTask
             USART2.BaudRate=115200
             USART3.BaudRate=115200
-            USB_OTG_FS.VirtualMode=Device_Only
             NVIC.TimeBase=TIM6_DAC_IRQn
             NVIC.TimeBaseIP=TIM6
             NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC.OTG_FS_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC2.OTG_FS_IRQn=false\\:5\\:0\\:false\\:true
-            NVIC1.USART3_IRQn=true\\:0\\:0\\:false\\:true
+            NVIC1.USART3_IRQn=true\\:5\\:0\\:false\\:true
             NVIC2.USART3_IRQn=false\\:5\\:0\\:false\\:true
             NVIC1.USART2_IRQn=false\\:5\\:0\\:false\\:true
             NVIC2.USART2_IRQn=false\\:5\\:0\\:false\\:true
@@ -1972,38 +1658,8 @@ class PeripheralChecks(TestCase):
         with self.assertLogs(level="WARNING") as logs:
             self._parse_standalone(dual_shared_warn_ioc)
         warn_text = "\n".join(logs.output)
-        self.assertIn("USB_OTG_FS: OTG_FS_IRQn has preemption priority 0", warn_text)
-        self.assertIn("USART3: USART3_IRQn has preemption priority 0", warn_text)
         self.assertNotIn("USART3: USART3_IRQn is disabled", warn_text)
         self.assertIn("USART2: USART2_IRQn is disabled", warn_text)
-
-        # STM32H7 仅启用 ADC3 时，闲置的 ADC_IRQn 不应归入 ADC3，只检查 ADC3_IRQn。
-        h7_adc3_irq_ioc = textwrap.dedent("""\
-            Mcu.Family=STM32H7
-            Mcu.CPN=STM32H723VGT6
-            Mcu.IP0=FREERTOS
-            Mcu.IP1=ADC3
-            Mcu.IP2=TIM6
-            ADC3.ContinuousConvMode=DISABLE
-            ADC3.Channel-0\\#ChannelRegularConversion=ADC_CHANNEL_1
-            NVIC.TimeBase=TIM6_DAC_IRQn
-            NVIC.TimeBaseIP=TIM6
-            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC.ADC_IRQn=true\\:0\\:0\\:false\\:true
-            NVIC.ADC3_IRQn=true\\:5\\:0\\:false\\:true
-        """)
-        with self.assertNoLogs(level="WARNING"):
-            self._parse_standalone(h7_adc3_irq_ioc)
-
-        h7_adc3_prio0_ioc = h7_adc3_irq_ioc.replace(
-            "NVIC.ADC3_IRQn=true\\:5\\:0\\:false\\:true",
-            "NVIC.ADC3_IRQn=true\\:0\\:0\\:false\\:true",
-        )
-        with self.assertLogs(level="WARNING") as logs:
-            self._parse_standalone(h7_adc3_prio0_ioc)
-        adc3_text = "\n".join(logs.output)
-        self.assertIn("ADC3: ADC3_IRQn has preemption priority 0", adc3_text)
-        self.assertNotIn("ADC_IRQn", adc3_text)
 
 
 if __name__ == "__main__":

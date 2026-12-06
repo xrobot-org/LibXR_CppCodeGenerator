@@ -1132,11 +1132,6 @@ def _otg_hardware(name: str, config: dict) -> dict:
                     ),
                     None,
                 )
-        else:
-            for profile in profiles.values():
-                if "Device" in str(profile.get("VirtualMode", "")):
-                    matched_profile = profile
-                    break
         if matched_profile is not None:
             params.update(matched_profile)
     mode = active_mode or str(params.get("VirtualMode", ""))
@@ -1234,14 +1229,6 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
                     f"{name}：请在 STM32CubeMX 的 NVIC 中关闭 {irq}",
                 )
             )
-        logging.warning(
-            tr(
-                f"{name}: {irq} is enabled in STM32CubeMX NVIC but unused by LibXR; disable it "
-                "in CubeMX NVIC to save vector code",
-                f"{name}：STM32CubeMX 的 NVIC 中开启了无用的副中断 {irq}；建议在 CubeMX NVIC 中"
-                "关闭它以节省中断向量代码",
-            )
-        )
 
 
 def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfigError:
@@ -1410,11 +1397,11 @@ def _default_usb_enables(peripherals: dict, settings_store: dict | None = None) 
                         f"{libxr_config_origin}: USB.{name.lower()}.enable is true, but CubeMX "
                         f"USB middleware {', '.join(device_middleware)} is enabled and conflicts "
                         "with LibXR's --wrap=HAL_PCD_Init USB device runtime; disable the CubeMX "
-                        f"USB middleware or set USB.{name.lower()}.enable: false",
+                        "USB middleware",
                         f"{libxr_config_origin}：USB.{name.lower()}.enable 为 true，但工程同时"
                         f"启用了 CubeMX 的 USB 中间件 {'、'.join(device_middleware)}，与 LibXR "
                         "通过 --wrap=HAL_PCD_Init 接管 USB 设备冲突；请在 CubeMX 关闭该 USB "
-                        f"中间件，或将 USB.{name.lower()}.enable 设为 false",
+                        "中间件",
                     )
                 )
             continue
