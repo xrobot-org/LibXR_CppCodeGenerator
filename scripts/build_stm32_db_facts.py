@@ -230,7 +230,11 @@ def _parse_usb_ip_xmls(ip_dir: str) -> dict:
     otg_ulpi_modes: set[str] = set()
     otg_embedded_hs_modes: set[str] = set(_LEGACY_OTG_EMBEDDED_HS_MODES)
 
-    for path in sorted(glob.glob(os.path.join(ip_dir, "USB*_Modes.xml"))):
+    usb_ip_paths = sorted(glob.glob(os.path.join(ip_dir, "USB*_Modes.xml")))
+    if not usb_ip_paths:
+        raise ValueError(f"No CubeMX USB*_Modes.xml files found in {ip_dir}")
+
+    for path in usb_ip_paths:
         root = ET.parse(path).getroot()
         ip_name = root.attrib.get("Name", "")
         ip_ver = root.attrib.get("Version", "")
@@ -506,6 +510,39 @@ def extract_facts(db_mcu_dir: str) -> dict:
     }
 
 
+def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
+    """校验提取结果是否覆盖完整 STM32CubeMX `db/mcu`，防止局部或不完整库覆盖内置事实表。
+    Verify extracted tables cover a complete STM32CubeMX `db/mcu` before overwriting
+    the bundled facts module.
+    """
+    schemes = set(facts["exti_scheme_by_family"].values())
+    required_schemes = {"port_gpio", "shared_0_1_2_3_4_15", "per_line", "split_5_9_10_15"}
+    missing_schemes = sorted(required_schemes - schemes)
+    required_families = {"STM32F4", "STM32H5", "STM32WB0", "STM32WL"}
+    missing_families = sorted(required_families - set(facts["exti_scheme_by_family"]))
+    missing_usb = [
+        name
+        for name in (
+            "usb_drd_families",
+            "fsdev_irq_by_family",
+            "fsdev_irq_part_overrides",
+            "fsdev_irq_remap_overrides",
+            "otg_main_irq_prefix_families",
+            "otg_phy_parameters",
+            "otg_ulpi_modes",
+            "otg_embedded_hs_modes",
+        )
+        if not facts[name]
+    ]
+    has_wl_ctx = ("STM32WL", "CORTEXM0PLUS") in facts["exti_scheme_by_family_context"]
+    if missing_schemes or missing_families or missing_usb or not has_wl_ctx:
+        raise ValueError(
+            f"Incomplete CubeMX db/mcu directory {db_mcu_dir}: "
+            f"missing_schemes={missing_schemes}, missing_families={missing_families}, "
+            f"wl_cm0plus_ctx={has_wl_ctx}, empty_usb_tables={missing_usb}"
+        )
+
+
 def _render_module(facts: dict) -> str:
     """将提取结果渲染为符合 Ruff 规范的纯静态只读 Python 模块文本。
     Render extracted fact tables into a deterministic, Ruff-compliant read-only Python module.
@@ -769,10 +806,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Verify the output file matches regenerated content without writing",
     )
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow synthetic/partial db subsets when writing to a non-default --output path",
+    )
     args = parser.parse_args(argv)
+
+    if args.allow_partial and os.path.abspath(args.output) == os.path.abspath(DEFAULT_TARGET):
+        raise ValueError("Refusing --allow-partial when targeting bundled stm32_db_facts.py")
 
     db_dir = os.path.abspath(args.cubemx_db) if args.cubemx_db else _default_cubemx_db()
     facts = extract_facts(db_dir)
+    if not args.allow_partial:
+        _validate_full_db_coverage(facts, db_dir)
     rendered = _render_module(facts)
 
     if args.check:

@@ -318,13 +318,22 @@ class BuildStm32DbFactsScript(unittest.TestCase):
             self.assertIn("Internal_Phy_Device", extracted["otg_embedded_hs_modes"])
 
             out_py = db / "out_facts.py"
-            self.assertEqual(builder.main(["--cubemx-db", str(db), "--output", str(out_py)]), 0)
             self.assertEqual(
-                builder.main(["--cubemx-db", str(db), "--output", str(out_py), "--check"]), 0
+                builder.main(["--cubemx-db", str(db), "--output", str(out_py), "--allow-partial"]),
+                0,
+            )
+            self.assertEqual(
+                builder.main(
+                    ["--cubemx-db", str(db), "--output", str(out_py), "--check", "--allow-partial"]
+                ),
+                0,
             )
             out_py.write_text("# drift\n", encoding="utf-8")
             self.assertEqual(
-                builder.main(["--cubemx-db", str(db), "--output", str(out_py), "--check"]), 1
+                builder.main(
+                    ["--cubemx-db", str(db), "--output", str(out_py), "--check", "--allow-partial"]
+                ),
+                1,
             )
 
             # 显式列表中的 PCD_PHY_UTMI 仍保持 EMBEDDED_HS
@@ -393,7 +402,7 @@ class BuildStm32DbFactsScript(unittest.TestCase):
             self.assertEqual(nested_overrides["STM32G0B0K"], ("USB_IRQn",))
             self.assertEqual(keys, sorted(keys, key=lambda p: (-len(p), p)))
 
-            # 空数据库不得覆盖已有事实表，必须抛出 ValueError 并保持原文件不变
+            # 空数据库与不完整数据库均不得覆盖已有事实表，必须抛出 ValueError 并保持原文件不变
             with tempfile.TemporaryDirectory() as empty_tmp:
                 empty_db = Path(empty_tmp)
                 (empty_db / "IP").mkdir()
@@ -402,6 +411,35 @@ class BuildStm32DbFactsScript(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     builder.main(["--cubemx-db", str(empty_db), "--output", str(guard_py)])
                 self.assertEqual(guard_py.read_text(encoding="utf-8"), "# sentinel\n")
+
+            with tempfile.TemporaryDirectory() as partial_tmp:
+                partial_db = Path(partial_tmp)
+                partial_ip = partial_db / "IP"
+                partial_ip.mkdir()
+                (partial_ip / "NVIC-STM32F407_Modes.xml").write_text(
+                    '<IP Name="NVIC" Version="STM32F407"><RefParameter Name="IRQn">'
+                    '<PossibleValue Value="EXTI0_IRQn:Y"/>'
+                    '<PossibleValue Value="EXTI9_5_IRQn:Y"/>'
+                    '<PossibleValue Value="EXTI15_10_IRQn:Y"/>'
+                    "</RefParameter></IP>",
+                    encoding="utf-8",
+                )
+                (partial_db / "STM32F407VGTx.xml").write_text(
+                    '<Mcu Family="STM32F4" RefName="STM32F407VGTx">'
+                    '<IP Name="NVIC" Version="STM32F407"/>'
+                    "</Mcu>",
+                    encoding="utf-8",
+                )
+                guard_py = partial_db / "existing_facts.py"
+                guard_py.write_text("# sentinel\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    builder.main(["--cubemx-db", str(partial_db), "--output", str(guard_py)])
+                self.assertEqual(guard_py.read_text(encoding="utf-8"), "# sentinel\n")
+
+            with self.assertRaises(ValueError):
+                builder.main(["--cubemx-db", str(db), "--output", str(db / "partial.py")])
+            with self.assertRaises(ValueError):
+                builder.main(["--cubemx-db", str(db), "--allow-partial"])
             sys.stdout.flush()
 
 
