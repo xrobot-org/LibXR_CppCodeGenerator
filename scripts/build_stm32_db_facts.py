@@ -25,7 +25,7 @@ DEFAULT_TARGET = os.path.join(
     "stm32_db_facts.py",
 )
 
-# 历史 HAL/CubeMX PHY 参数别名（CubeMX 6.19 部分 XML 仅保留旧枚举中的一项或换用了新枚举）。
+# 历史 HAL/CubeMX PHY 参数别名：优先级高于通用名称猜测（例如 PCD_PHY_UTMI 必须为 EMBEDDED_HS）。
 _LEGACY_OTG_PHY_PARAMETERS = {
     "PCD_PHY_ULPI": "ULPI",
     "PCD_PHY_UTMI": "EMBEDDED_HS",
@@ -73,12 +73,22 @@ def _default_cubemx_db() -> str:
     )
 
 
+def _normalize_core_context(core_text: str) -> str:
+    """把 MCU XML 的 `<Core>` 文本（如 `ARM Cortex-M0+`）归一化为 `CORTEXM0PLUS`。
+    Normalize an MCU XML `<Core>` label (e.g. `ARM Cortex-M0+`) into `CORTEXM0PLUS`.
+    """
+    cleaned = re.sub(r"^(?:ARM\s+)", "", core_text.strip(), flags=re.IGNORECASE)
+    return re.sub(r"[-_\s]+", "", cleaned).replace("+", "PLUS").upper()
+
+
 def _classify_exti_irqs(irqs: set[str]) -> str | None:
-    """把 NVIC 中的 EXTI/GPIO 引脚中断集合归为 4 种规则模式之一，其余专用双区格式返回 None。
-    Classify NVIC EXTI/GPIO pin IRQ names into one of four schemes, or None for bespoke ones.
+    """把 NVIC 中的 EXTI/GPIO 引脚中断集合归为支持的分线规则，其余专用双区格式返回 None。
+    Classify NVIC EXTI/GPIO pin IRQ names into a supported scheme, or None for bespoke ones.
     """
     if "EXTI0_1_IRQn" in irqs and "EXTI2_3_IRQn" in irqs and "EXTI4_15_IRQn" in irqs:
         return "shared_0_1_2_3_4_15"
+    if "EXTI1_0_IRQn" in irqs and "EXTI3_2_IRQn" in irqs and "EXTI15_4_IRQn" in irqs:
+        return "grouped_1_0_3_2_15_4"
     if "EXTI10_IRQn" in irqs and "EXTI15_IRQn" in irqs:
         return "per_line"
     if "EXTI9_5_IRQn" in irqs and "EXTI15_10_IRQn" in irqs:
@@ -109,22 +119,90 @@ def _select_fsdev_irq_lines(data_irqs: set[str], has_ucpd: bool) -> tuple[str, .
     return ()
 
 
-def _common_ref_prefix(refs: list[str]) -> str:
-    """取一组 MCU RefName 的共同型号前缀（如 STM32F373* -> STM32F373，STM32G0B0* -> STM32G0B0）。
-    Extract the shared part-number prefix across MCU RefName entries.
+def _clean_ref_name(ref_name: str) -> str:
+    """去掉 RefName 中括号及之后的封装变体后缀，保留可安全前缀比较的主干。
+    Strip parenthesized density/variant suffixes from RefName for safe prefix grouping.
     """
-    cleaned = [re.sub(r"\(.*?\)", "", r) for r in refs]
-    prefix = os.path.commonprefix(cleaned)
-    match = re.match(r"^(STM32[A-Z0-9]{4})", prefix)
-    if match:
-        return match.group(1)
-    return prefix
+    return re.sub(r"\(.*", "", ref_name).upper()
+
+
+def _minimal_safe_prefixes(
+    target_refs: list[str], conflicting_refs: list[str], min_len: int = 8
+) -> list[str]:
+    """为目标型号集合生成最短且不与冲突型号重叠的前缀；冲突时自动加长拆分直到零碰撞。
+    Compute minimal non-overlapping prefixes for target_refs against conflicting_refs, refining
+    any colliding prefix until every conflicting part is excluded.
+    """
+    cleaned_targets = sorted({_clean_ref_name(r) for r in target_refs})
+    cleaned_conflicts = sorted({_clean_ref_name(r) for r in conflicting_refs})
+
+    def _split(group: list[str], length: int) -> list[str]:
+        """按长度 length 切分并检查碰撞，碰撞时递增长度继续细分。
+        Group parts by prefix of `length` and split any bucket that matches conflicting_refs.
+        """
+        buckets: dict[str, list[str]] = defaultdict(list)
+        for item in group:
+            buckets[item[:length]].append(item)
+
+        prefixes: list[str] = []
+        for pref in sorted(buckets):
+            items = buckets[pref]
+            has_conflict = any(conf.startswith(pref) for conf in cleaned_conflicts)
+            if not has_conflict:
+                common = os.path.commonprefix(items)
+                if len(common) > length:
+                    refined = common[: min(len(common), 9)]
+                    if not any(conf.startswith(refined) for conf in cleaned_conflicts):
+                        pref = refined
+                prefixes.append(pref)
+                continue
+            if all(len(item) <= length for item in items):
+                if pref in cleaned_conflicts:
+                    raise ValueError(f"Unresolvable part prefix conflict on {pref}")
+                prefixes.append(pref)
+                continue
+            prefixes.extend(_split(items, length + 1))
+        return prefixes
+
+    return _split(cleaned_targets, min_len)
+
+
+def _build_part_overrides(entries: list[tuple[str, object]], dominant: object) -> dict[str, object]:
+    """提取偏离家族众数 `dominant` 的子型号前缀表，并回放全家族所有型号验证零误匹配。
+    Build part-prefix overrides for entries differing from `dominant`, then verify every entry
+    in the family resolves to its exact value.
+    """
+    if len(entries) <= 1:
+        return {}
+    by_value: dict[object, list[str]] = defaultdict(list)
+    for ref, val in entries:
+        by_value[val].append(ref)
+
+    overrides: dict[str, object] = {}
+    for val, refs in sorted(by_value.items(), key=lambda kv: str(kv[0])):
+        if val == dominant:
+            continue
+        other_refs = [r for other_val, rlist in by_value.items() if other_val != val for r in rlist]
+        for prefix in _minimal_safe_prefixes(refs, other_refs):
+            overrides[prefix] = val
+
+    sorted_prefixes = sorted(overrides, key=len, reverse=True)
+    for ref, expected in entries:
+        cleaned = _clean_ref_name(ref)
+        matched = next((overrides[p] for p in sorted_prefixes if cleaned.startswith(p)), dominant)
+        if matched != expected:
+            raise ValueError(
+                f"Prefix override replay mismatch for {ref}: expected {expected!r}, got {matched!r}"
+            )
+    return overrides
 
 
 def _classify_phy_enum(value: str) -> str:
     """把 CubeMX `phy_itface` 枚举值映射到 `STM32USBOtgDevice::Phy` 枚举名。
     Map a CubeMX `phy_itface` value to its `STM32USBOtgDevice::Phy` enumerator name.
     """
+    if value in _LEGACY_OTG_PHY_PARAMETERS:
+        return _LEGACY_OTG_PHY_PARAMETERS[value]
     if "ULPI" in value:
         return "ULPI"
     if "HS" in value:
@@ -137,7 +215,7 @@ def _parse_usb_ip_xmls(ip_dir: str) -> dict:
     Scan `IP/USB*_Modes.xml` for DRD IP versions and OTG PHY parameter/mode mappings.
     """
     drd_ip_versions: set[tuple[str, str]] = set()
-    otg_phy_params: dict[str, str] = dict(_LEGACY_OTG_PHY_PARAMETERS)
+    otg_phy_params: dict[str, str] = {}
     otg_ulpi_modes: set[str] = set()
     otg_embedded_hs_modes: set[str] = set(_LEGACY_OTG_EMBEDDED_HS_MODES)
 
@@ -162,7 +240,6 @@ def _parse_usb_ip_xmls(ip_dir: str) -> dict:
         if "OTG_HS" not in ip_name:
             continue
 
-        # 先收集 RefParameter(Name=phy_itface) 下与 VirtualMode 绑定的条件 -> PHY 映射
         vm_to_phy: dict[str, str] = {}
         for rp in root.iter():
             if _local_tag(rp) == "RefParameter" and rp.attrib.get("Name") == "phy_itface":
@@ -182,7 +259,6 @@ def _parse_usb_ip_xmls(ip_dir: str) -> dict:
                         for val in pvs:
                             vm_to_phy[vm] = _classify_phy_enum(val)
 
-        # 再遍历每个设备/OTG RefMode，提取其显式 phy_itface 或 VirtualMode 对应的 PHY
         for refmode in root.iter():
             if _local_tag(refmode) != "RefMode":
                 continue
@@ -212,6 +288,10 @@ def _parse_usb_ip_xmls(ip_dir: str) -> dict:
                 otg_ulpi_modes.add(mode_name)
             elif "EMBEDDED_HS" in resolved:
                 otg_embedded_hs_modes.add(mode_name)
+
+    # 显式旧版 HAL/CubeMX PHY 别名最后覆盖合并，保证不被 XML 名称启发式降级。
+    for key, val in _LEGACY_OTG_PHY_PARAMETERS.items():
+        otg_phy_params[key] = val
 
     return {
         "drd_ip_versions": drd_ip_versions,
@@ -251,9 +331,9 @@ def extract_facts(db_mcu_dir: str) -> dict:
     nvic_map = _parse_nvic_xmls(ip_dir)
     drd_ip_versions = usb_ip_info["drd_ip_versions"]
 
-    # 收集每个 MCU XML 的 EXTI、DRD 与 USB IRQ 事实
     family_exti_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    part_exti_scheme: dict[tuple[str, str], str] = {}
+    family_exti_entries: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    family_context_exti: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
 
     usb_drd_families: set[str] = set()
     family_fsdev_irqs: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)
@@ -268,6 +348,11 @@ def extract_facts(db_mcu_dir: str) -> dict:
         if not family or not ref_name:
             continue
 
+        cores = [
+            _normalize_core_context(elem.text or "")
+            for elem in root
+            if _local_tag(elem) == "Core" and (elem.text or "").strip()
+        ]
         ips = [
             (elem.attrib.get("Name", ""), elem.attrib.get("Version", ""))
             for elem in root
@@ -276,20 +361,28 @@ def extract_facts(db_mcu_dir: str) -> dict:
         ip_names = {name for name, _ in ips}
         has_ucpd = any(name.startswith("UCPD") for name in ip_names)
 
-        # 取首个常规 NVIC 的 IRQ 集合作为家族默认；多核 MCU 时同时检查各核 NVIC
-        nvic_entries = [(name, ver) for name, ver in ips if name.startswith("NVIC")]
+        nvic_entries = sorted((name, ver) for name, ver in ips if name.startswith("NVIC"))
         combined_irqs: set[str] = set()
         primary_irqs: set[str] = set()
-        for nvic_name, nvic_ver in sorted(nvic_entries):
+        core_schemes: dict[str, str] = {}
+        for idx, (nvic_name, nvic_ver) in enumerate(nvic_entries):
             irqs = nvic_map.get((nvic_name, nvic_ver), set())
             if not primary_irqs:
                 primary_irqs = irqs
             combined_irqs |= irqs
+            scheme = _classify_exti_irqs(irqs)
+            if scheme is not None and len(nvic_entries) > 1 and idx < len(cores):
+                core_schemes[cores[idx]] = scheme
 
-        scheme = _classify_exti_irqs(primary_irqs)
-        if scheme is not None:
-            family_exti_counts[family][scheme] += 1
-            part_exti_scheme[(family, ref_name)] = scheme
+        primary_scheme = _classify_exti_irqs(primary_irqs)
+        if primary_scheme is not None:
+            family_exti_counts[family][primary_scheme] += 1
+            family_exti_entries[family].append((ref_name, primary_scheme))
+        # 仅当同一颗芯片内部不同核使用了不同 EXTI 分线方案（如 STM32WL55 CM4 vs CM0+）时记录上下文特例；
+        # 单核双 NVIC（如 STM32H7R/H7S）归入型号前缀特例，不进入上下文表。
+        if len(set(core_schemes.values())) > 1:
+            for core_name, scheme in core_schemes.items():
+                family_context_exti[(family, core_name)][scheme] += 1
 
         for name, ver in ips:
             if name in ("USB", "USB_DRD_FS") and (name, ver) in drd_ip_versions:
@@ -324,42 +417,33 @@ def extract_facts(db_mcu_dir: str) -> dict:
             ):
                 otg_prefix_families.add(family)
 
-    # EXTI：取每个家族的众数作家族表，偏离家族众数的子型号前缀进入 override 表
+    # EXTI：计算家族主方案、安全不重叠的子型号前缀特例与异核上下文特例（如 STM32WL CM0+）。
     exti_scheme_by_family: dict[str, str] = {}
-    exti_part_refs_by_scheme: dict[tuple[str, str], list[str]] = defaultdict(list)
+    exti_scheme_part_overrides: dict[str, str] = {}
     for family, counts in sorted(family_exti_counts.items()):
         dominant, _ = counts.most_common(1)[0]
         exti_scheme_by_family[family] = dominant
-        for (fam, ref), sch in part_exti_scheme.items():
-            if fam == family and sch != dominant:
-                exti_part_refs_by_scheme[(family, sch)].append(ref)
+        part_overrides = _build_part_overrides(family_exti_entries[family], dominant)
+        for prefix, scheme in part_overrides.items():
+            exti_scheme_part_overrides[prefix] = str(scheme)
 
-    exti_scheme_part_overrides: dict[str, str] = {}
-    for (_fam, sch), refs in sorted(exti_part_refs_by_scheme.items()):
-        # 按第 7 位系列子母字母（如 STM32H7R / STM32H7S）归组，确保不会覆盖兄弟子系列
-        subprefixes = defaultdict(list)
-        for ref in refs:
-            subprefixes[ref[:8]].append(ref)
-        for subpref in sorted(subprefixes):
-            exti_scheme_part_overrides[subpref] = sch
+    exti_scheme_by_family_context: dict[tuple[str, str], str] = {}
+    for (family, core_name), counts in sorted(family_context_exti.items()):
+        scheme, _ = counts.most_common(1)[0]
+        if scheme != exti_scheme_by_family.get(family):
+            exti_scheme_by_family_context[(family, core_name)] = scheme
 
-    # FSDEV：按家族众数得 FSDEV_IRQ_BY_FAMILY，少数分支抽为 FSDEV_IRQ_PART_OVERRIDES
+    # FSDEV：按家族众数得 FSDEV_IRQ_BY_FAMILY，少数分支按零碰撞验证后抽为特例前缀表。
     fsdev_irq_by_family: dict[str, tuple[str, ...]] = {}
     fsdev_irq_part_overrides: dict[str, tuple[str, ...]] = {}
     for family, entries in sorted(family_fsdev_irqs.items()):
         line_counts = Counter(lines for _, lines in entries)
         dominant, _ = line_counts.most_common(1)[0]
         fsdev_irq_by_family[family] = dominant
-        by_lines: dict[tuple[str, ...], list[str]] = defaultdict(list)
-        for ref, lines in entries:
-            if lines != dominant:
-                by_lines[lines].append(ref)
-        for lines, refs in sorted(by_lines.items()):
-            prefix = _common_ref_prefix(refs)
-            if prefix:
-                fsdev_irq_part_overrides[prefix] = lines
+        overrides = _build_part_overrides(entries, dominant)
+        for prefix, lines in overrides.items():
+            fsdev_irq_part_overrides[prefix] = lines  # type: ignore[assignment]
 
-    # 未声明具体系列时，从 .ioc 已记录向量反推 FSDEV 中断线的优先级顺序（高特异性在前）
     all_line_tuples: set[tuple[str, ...]] = set(fsdev_irq_by_family.values())
     all_line_tuples.update(fsdev_irq_part_overrides.values())
     all_line_tuples.update(fsdev_remap_overrides.values())
@@ -387,10 +471,11 @@ def extract_facts(db_mcu_dir: str) -> dict:
 
     return {
         "exti_scheme_by_family": exti_scheme_by_family,
-        "exti_scheme_part_overrides": exti_scheme_part_overrides,
+        "exti_scheme_by_family_context": exti_scheme_by_family_context,
+        "exti_scheme_part_overrides": dict(sorted(exti_scheme_part_overrides.items())),
         "usb_drd_families": tuple(sorted(usb_drd_families)),
         "fsdev_irq_by_family": fsdev_irq_by_family,
-        "fsdev_irq_part_overrides": fsdev_irq_part_overrides,
+        "fsdev_irq_part_overrides": dict(sorted(fsdev_irq_part_overrides.items())),
         "fsdev_irq_remap_overrides": dict(sorted(fsdev_remap_overrides.items())),
         "fsdev_wakeup_irqs": tuple(sorted(fsdev_wakeup_irqs)),
         "fsdev_irq_fallback_order": fsdev_irq_fallback_order,
@@ -403,46 +488,78 @@ def extract_facts(db_mcu_dir: str) -> dict:
 
 
 def _render_module(facts: dict) -> str:
-    """将提取结果渲染为符合 Ruff 规范的纯静态 Python 模块文本。
-    Render extracted fact tables into a deterministic, Ruff-compliant static Python module.
+    """将提取结果渲染为符合 Ruff 规范的纯静态只读 Python 模块文本。
+    Render extracted fact tables into a deterministic, Ruff-compliant read-only Python module.
     """
     lines: list[str] = [
-        '"""由 `scripts/build_stm32_db_facts.py` 从 STM32CubeMX `db/mcu` 提取的窄静态事实表。',
-        "Narrow static fact tables extracted from STM32CubeMX `db/mcu` by",
+        '"""由 `scripts/build_stm32_db_facts.py` 从 STM32CubeMX `db/mcu` 提取的窄静态只读事实表。',
+        "Narrow read-only static fact tables extracted from STM32CubeMX `db/mcu` by",
         "`scripts/build_stm32_db_facts.py`.",
         "",
         "覆盖两类纯事实查表，替代分散的芯片系列 if/elif 判断：",
-        "1. EXTI 引脚外部中断线向量规则；",
+        "1. EXTI 引脚外部中断线向量规则（含异核双核如 STM32WL5x CM0+）；",
         "2. USB（FSDEV / USB_DRD_FS / OTG）硬件实例、NVIC 中断向量与 OTG PHY 别名。",
         '"""',
         "",
         "from __future__ import annotations",
         "",
-        "# 1. EXTI 引脚外部中断映射表（按 CubeMX 系列及特例型号前缀）",
-        "EXTI_SCHEME_BY_FAMILY: dict[str, str] = {",
+        "import re",
+        "from types import MappingProxyType",
+        "",
+        "# 1. EXTI 引脚外部中断映射表（按 CubeMX 系列、上下文与特例型号前缀）",
+        "EXTI_SCHEME_BY_FAMILY: MappingProxyType[str, str] = MappingProxyType(",
+        "    {",
     ]
     for fam, sch in facts["exti_scheme_by_family"].items():
-        lines.append(f'    "{fam}": "{sch}",')
+        lines.append(f'        "{fam}": "{sch}",')
     lines.extend(
         [
-            "}",
+            "    }",
+            ")",
             "",
-            "EXTI_SCHEME_PART_OVERRIDES: dict[str, str] = {",
+            "EXTI_SCHEME_BY_FAMILY_CONTEXT: MappingProxyType[tuple[str, str], str] = MappingProxyType(",
+            "    {",
+        ]
+    )
+    for (fam, ctx), sch in facts["exti_scheme_by_family_context"].items():
+        lines.append(f'        ("{fam}", "{ctx}"): "{sch}",')
+    lines.extend(
+        [
+            "    }",
+            ")",
+            "",
+            "EXTI_SCHEME_PART_OVERRIDES: MappingProxyType[str, str] = MappingProxyType(",
+            "    {",
         ]
     )
     for pref, sch in facts["exti_scheme_part_overrides"].items():
-        lines.append(f'    "{pref}": "{sch}",')
+        lines.append(f'        "{pref}": "{sch}",')
     lines.extend(
         [
-            "}",
+            "    }",
+            ")",
             "",
             "",
-            'def exti_scheme(mcu_family: str, mcu_type: str = "") -> str:',
-            '    """按型号前缀和系列查表返回 EXTI 向量分组规则。',
-            "    Look up the EXTI vector grouping scheme from part prefix overrides and MCU family.",
+            "def _normalize_exti_context(context: str) -> str:",
+            '    """把调用方传入的核上下文（如 CortexM0+、CM0+、CM0PLUS）归一化为 CORTEXM0PLUS。',
+            "    Normalize caller core context names (e.g. CortexM0+, CM0PLUS) to CORTEXM0PLUS.",
+            '    """',
+            '    cleaned = re.sub(r"[^A-Za-z0-9+]", "", context.strip()).replace("+", "PLUS").upper()',
+            '    if cleaned.startswith("CM") and cleaned[2:]:',
+            '        return f"CORTEXM{cleaned[2:]}"',
+            "    return cleaned",
+            "",
+            "",
+            'def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:',
+            '    """按上下文、型号前缀和系列查表返回 EXTI 向量分组规则。',
+            "    Look up the EXTI vector grouping scheme by context, part prefix, and MCU family.",
             '    """',
             "    family = mcu_family.upper()",
             "    part = mcu_type.upper()",
+            "    if context:",
+            "        norm_ctx = _normalize_exti_context(context)",
+            "        if (family, norm_ctx) in EXTI_SCHEME_BY_FAMILY_CONTEXT:",
+            "            return EXTI_SCHEME_BY_FAMILY_CONTEXT[(family, norm_ctx)]",
             "    for prefix in sorted(EXTI_SCHEME_PART_OVERRIDES, key=len, reverse=True):",
             "        if part.startswith(prefix):",
             "            return EXTI_SCHEME_PART_OVERRIDES[prefix]",
@@ -466,50 +583,56 @@ def _render_module(facts: dict) -> str:
             "    }",
             ")",
             "",
-            "FSDEV_IRQ_BY_FAMILY: dict[str, tuple[str, ...]] = {",
+            "FSDEV_IRQ_BY_FAMILY: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(",
+            "    {",
         ]
     )
     for fam, irqs in facts["fsdev_irq_by_family"].items():
         if len(irqs) == 1:
-            lines.append(f'    "{fam}": ("{irqs[0]}",),')
+            lines.append(f'        "{fam}": ("{irqs[0]}",),')
         else:
-            lines.append(f'    "{fam}": (')
+            lines.append(f'        "{fam}": (')
             for irq in irqs:
-                lines.append(f'        "{irq}",')
-            lines.append("    ),")
+                lines.append(f'            "{irq}",')
+            lines.append("        ),")
     lines.extend(
         [
-            "}",
+            "    }",
+            ")",
             "",
-            "FSDEV_IRQ_PART_OVERRIDES: dict[str, tuple[str, ...]] = {",
+            "FSDEV_IRQ_PART_OVERRIDES: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(",
+            "    {",
         ]
     )
     for pref, irqs in facts["fsdev_irq_part_overrides"].items():
         if len(irqs) == 1:
-            lines.append(f'    "{pref}": ("{irqs[0]}",),')
+            lines.append(f'        "{pref}": ("{irqs[0]}",),')
         else:
-            lines.append(f'    "{pref}": (')
+            lines.append(f'        "{pref}": (')
             for irq in irqs:
-                lines.append(f'        "{irq}",')
-            lines.append("    ),")
+                lines.append(f'            "{irq}",')
+            lines.append("        ),")
     lines.extend(
         [
-            "}",
+            "    }",
+            ")",
             "",
-            "FSDEV_IRQ_REMAP_OVERRIDES: dict[str, tuple[str, ...]] = {",
+            "FSDEV_IRQ_REMAP_OVERRIDES: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(",
+            "    {",
         ]
     )
     for fam, irqs in facts["fsdev_irq_remap_overrides"].items():
         if len(irqs) == 1:
-            lines.append(f'    "{fam}": ("{irqs[0]}",),')
+            lines.append(f'        "{fam}": ("{irqs[0]}",),')
         else:
-            lines.append(f'    "{fam}": (')
+            lines.append(f'        "{fam}": (')
             for irq in irqs:
-                lines.append(f'        "{irq}",')
-            lines.append("    ),")
+                lines.append(f'            "{irq}",')
+            lines.append("        ),")
     lines.extend(
         [
-            "}",
+            "    }",
+            ")",
             "",
             "FSDEV_WAKEUP_IRQS: tuple[str, ...] = (",
         ]
@@ -557,14 +680,16 @@ def _render_module(facts: dict) -> str:
             "    }",
             ")",
             "",
-            "OTG_PHY_PARAMETERS: dict[str, str] = {",
+            "OTG_PHY_PARAMETERS: MappingProxyType[str, str] = MappingProxyType(",
+            "    {",
         ]
     )
     for key, val in facts["otg_phy_parameters"].items():
-        lines.append(f'    "{key}": "{val}",')
+        lines.append(f'        "{key}": "{val}",')
     lines.extend(
         [
-            "}",
+            "    }",
+            ")",
             "",
             "OTG_ULPI_MODES: frozenset[str] = frozenset(",
             "    {",

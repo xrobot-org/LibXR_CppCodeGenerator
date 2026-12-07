@@ -1975,6 +1975,7 @@ def parse_ioc_file(ioc_path: str, context: str | None = None) -> dict[str, Any] 
         except ValueError as error:
             logging.error(tr(f"{ioc_path}: {error}", f"{ioc_path}：{error}"))
             return None
+        config.mcu_config["Context"] = _ioc_context_name(context)
 
     # 时基的特殊字段：单核文件写 NVIC.TimeBase*，多核文件按上下文分组写
     # NVIC1.TimeBase*、NVIC2.TimeBase*；同一分组内成对读取 Source、IRQ 与 nvic_prefixes。
@@ -2195,18 +2196,45 @@ def _drop_ungenerated_instances(config: ConfigurationManager, raw_map: dict[str,
 
 
 def _check_exti_nvic(raw_map: dict[str, str], pins: dict[str, dict], family: str) -> None:
-    """外部中断引脚所在 EXTI 线的中断在 NVIC 中没有开启时记录警告。
-    Warn about an external interrupt pin whose EXTI line has no interrupt enabled in NVIC.
+    """外部中断引脚所在 EXTI 线（或 port_gpio 的端口中断 GPIOx_IRQn）在 NVIC 中没有开启时记录警告。
+    Warn about an external interrupt pin whose EXTI line (or port IRQ GPIOx_IRQn for
+    `port_gpio` families) has no interrupt enabled in NVIC.
 
-    NVIC 没有开启时 CubeMX 不生成 EXTIx_IRQHandler；LibXR 的 EnableInterrupt() 打开中断后，
-    中断会进入 Default_Handler。一个中断可以覆盖多条线，例如 EXTI9_5_IRQn 覆盖 5～9 线。
-    按端口分组引脚中断（port_gpio，如 STM32WB0/WL3/WL4 的 GPIOA_IRQn）不检查。
-    Without NVIC enabled CubeMX generates no EXTIx_IRQHandler; once EnableInterrupt() of LibXR
-    enables the interrupt, it goes to Default_Handler. One interrupt may cover several lines,
-    e.g. EXTI9_5_IRQn covers lines 5 to 9. Port-grouped pin interrupts (`port_gpio` in
-    `stm32_db_facts`, such as STM32WB0/WL3/WL4 GPIOA_IRQn) are not checked.
+    NVIC 没有开启时 CubeMX 不生成 EXTIx_IRQHandler / GPIOx_IRQHandler；LibXR 的
+    EnableInterrupt() 打开中断后，中断会进入 Default_Handler。一个中断可以覆盖多条线，例如
+    EXTI9_5_IRQn 覆盖 5～9 线。
+    Without NVIC enabled CubeMX generates no EXTIx_IRQHandler / GPIOx_IRQHandler; once
+    EnableInterrupt() of LibXR enables the interrupt, it goes to Default_Handler. One
+    interrupt may cover several lines, e.g. EXTI9_5_IRQn covers lines 5 to 9.
     """
     if exti_scheme(family) == "port_gpio":
+        enabled_ports: set[str] = set()
+        for key, value in raw_map.items():
+            root, _, irq = key.partition(".")
+            port_match = re.fullmatch(r"GPIO([A-Z])_IRQn", irq)
+            if not root.startswith("NVIC") or port_match is None:
+                continue
+            if str(value).replace("\\:", ":").split(":")[0] == "true":
+                enabled_ports.add(port_match.group(1))
+        for pin, cfg in pins.items():
+            if re.fullmatch(r"GPXTI(\d+)", str(cfg.get("Signal", ""))) is None:
+                continue
+            base_port = pin.split("-")[0]
+            if len(base_port) < 2 or not base_port[1].isalpha() or base_port[1] in enabled_ports:
+                continue
+            port_irq = f"GPIO{base_port[1]}_IRQn"
+            name = f"{pin} ({cfg['Label']})" if cfg.get("Label") else pin
+            name_zh = f"{pin}（{cfg['Label']}）" if cfg.get("Label") else f"{pin} "
+            logging.warning(
+                tr(
+                    f"{name} is an external interrupt pin, but NVIC interrupt {port_irq} "
+                    "is not enabled; enable it in STM32CubeMX NVIC, or the interrupt goes to "
+                    "Default_Handler once EnableInterrupt() is called",
+                    f"{name_zh}是外部中断引脚，但 NVIC 中没有开启 {port_irq}；请在 "
+                    "STM32CubeMX 的 NVIC 中开启，否则调用 EnableInterrupt() 后中断会进入 "
+                    "Default_Handler",
+                )
+            )
         return
     covered: set[int] = set()
     for key, value in raw_map.items():

@@ -38,13 +38,40 @@ class Stm32DbFactsTables(unittest.TestCase):
 
         self.assertEqual(facts.exti_scheme("STM32H7", "STM32H7R3I8Tx"), "per_line")
         self.assertEqual(facts.exti_scheme("STM32H7", "STM32H743ZITx"), "split_5_9_10_15")
+        self.assertEqual(
+            facts.exti_scheme("STM32H7", "STM32H745BITx", "CortexM7"), "split_5_9_10_15"
+        )
+        self.assertEqual(
+            facts.exti_scheme("STM32WL", "STM32WL55JCIx", "CortexM0+"), "grouped_1_0_3_2_15_4"
+        )
         self.assertEqual(facts.exti_scheme("STM32WL3"), "port_gpio")
         self.assertEqual(gen._get_exti_irq(0, "PA0", True, "STM32WB0"), "GPIOA_IRQn")
         self.assertEqual(gen._get_exti_irq(5, "PB5", True, "STM32WB0"), "GPIOB_IRQn")
         self.assertEqual(gen._get_exti_irq(2, "PC2", True, "STM32WL4"), "GPIOC_IRQn")
-        # port_gpio 家族不触发 EXTI NVIC 警告
-        with self.assertNoLogs(level="WARNING"):
+
+        # 表对象在运行时只读，禁止原地篡改
+        for mapping in (
+            facts.EXTI_SCHEME_BY_FAMILY,
+            facts.EXTI_SCHEME_BY_FAMILY_CONTEXT,
+            facts.EXTI_SCHEME_PART_OVERRIDES,
+            facts.FSDEV_IRQ_BY_FAMILY,
+            facts.FSDEV_IRQ_PART_OVERRIDES,
+            facts.FSDEV_IRQ_REMAP_OVERRIDES,
+            facts.OTG_PHY_PARAMETERS,
+        ):
+            with self.assertRaises(TypeError):
+                mapping["__invalid__"] = "value"  # type: ignore[index]
+
+        # port_gpio 家族未开启 GPIOx_IRQn 时应给出警告，开启后不告警
+        with self.assertLogs(level="WARNING") as logs:
             analyzer._check_exti_nvic({}, {"PA0": {"Signal": "GPXTI0"}}, "STM32WL3")
+        self.assertTrue(any("GPIOA_IRQn" in msg for msg in logs.output), logs.output)
+        with self.assertNoLogs(level="WARNING"):
+            analyzer._check_exti_nvic(
+                {"NVIC.GPIOA_IRQn": "true:0:0:false:false:true"},
+                {"PA0": {"Signal": "GPXTI0"}},
+                "STM32WL3",
+            )
 
     def test_fsdev_irqs_and_otg_phy_invariants(self):
         expected_fsdev = set(facts.FSDEV_WAKEUP_IRQS)
@@ -106,6 +133,7 @@ class BuildStm32DbFactsScript(unittest.TestCase):
                 '<IP Name="USB_OTG_HS" Version="otghs1_v3_0_H5_Cube">'
                 '<RefParameter Name="phy_itface" DefaultValue="PCD_HS_PHY_EMBEDDED">'
                 '<PossibleValue Value="PCD_HS_PHY_EMBEDDED"/>'
+                '<PossibleValue Value="PCD_PHY_UTMI"/>'
                 "</RefParameter>"
                 '<RefMode Name="Internal_Phy_Device">'
                 '<Parameter Name="phy_itface"><PossibleValue>PCD_HS_PHY_EMBEDDED</PossibleValue></Parameter>'
@@ -209,6 +237,54 @@ class BuildStm32DbFactsScript(unittest.TestCase):
             self.assertEqual(
                 builder.main(["--cubemx-db", str(db), "--output", str(out_py), "--check"]), 1
             )
+
+            # 显式列表中的 PCD_PHY_UTMI 仍保持 EMBEDDED_HS
+            self.assertEqual(extracted["otg_phy_parameters"]["PCD_PHY_UTMI"], "EMBEDDED_HS")
+
+            # 前缀碰撞细分与 WL55 异核上下文提取测试
+            (ip / "NVIC1-STM32WL55_Modes.xml").write_text(
+                '<IP Name="NVIC1" Version="STM32WL55"><RefParameter Name="IRQn">'
+                '<PossibleValue Value="EXTI0_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI9_5_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI15_10_IRQn:Y"/>'
+                "</RefParameter></IP>",
+                encoding="utf-8",
+            )
+            (ip / "NVIC2-STM32WL55_Modes.xml").write_text(
+                '<IP Name="NVIC2" Version="STM32WL55"><RefParameter Name="IRQn">'
+                '<PossibleValue Value="EXTI1_0_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI3_2_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI15_4_IRQn:Y"/>'
+                "</RefParameter></IP>",
+                encoding="utf-8",
+            )
+            (db / "STM32WL55JCIx.xml").write_text(
+                '<Mcu Family="STM32WL" RefName="STM32WL55JCIx">'
+                "<Core>ARM Cortex-M4</Core>"
+                "<Core>ARM Cortex-M0+</Core>"
+                '<IP Name="NVIC1" Version="STM32WL55"/>'
+                '<IP Name="NVIC2" Version="STM32WL55"/>'
+                "</Mcu>",
+                encoding="utf-8",
+            )
+            wl_facts = builder.extract_facts(str(db))
+            self.assertEqual(
+                wl_facts["exti_scheme_by_family_context"][("STM32WL", "CORTEXM0PLUS")],
+                "grouped_1_0_3_2_15_4",
+            )
+
+            g0_overrides = builder._build_part_overrides(
+                [
+                    ("STM32G0B0CETx", ("USB_IRQn",)),
+                    ("STM32G0C0CETx", ("USB_IRQn",)),
+                    ("STM32G0B1CETx", ("USB_UCPD1_2_IRQn",)),
+                    ("STM32G0C1CETx", ("USB_UCPD1_2_IRQn",)),
+                ],
+                ("USB_UCPD1_2_IRQn",),
+            )
+            self.assertIn("STM32G0B0", g0_overrides)
+            self.assertIn("STM32G0C0", g0_overrides)
+            self.assertNotIn("STM32G0", g0_overrides)
             sys.stdout.flush()
 
 

@@ -903,6 +903,7 @@ def generate_gpio_declaration(
         gpio_data.get("GPXTI", False),
         project_data.get("Mcu", {}).get("Family", "STM32F4"),
         project_data.get("Mcu", {}).get("Type") or "",
+        project_data.get("Mcu", {}).get("Context") or "",
     )
     arguments = [port_define, pin_define] + ([irq_define] if irq_define else [])
 
@@ -920,16 +921,21 @@ def generate_gpio_declaration(
 
 
 def _get_exti_irq(
-    pin_num: int, port: str, is_exti: bool, mcu_family: str, mcu_type: str = ""
+    pin_num: int,
+    port: str,
+    is_exti: bool,
+    mcu_family: str,
+    mcu_type: str = "",
+    context: str = "",
 ) -> str:
-    """按 MCU 系列查 `stm32_db_facts` 返回引脚的 EXTI 中断号名字；不是 EXTI 引脚时为空字符串。
-    Look up the EXTI IRQ name of a pin for its MCU family from `stm32_db_facts`; empty when the
-    pin is not an EXTI pin.
+    """按 MCU 系列与多核上下文查 `stm32_db_facts` 返回引脚的 EXTI 中断号名字；不是 EXTI 引脚时为空字符串。
+    Look up the EXTI IRQ name of a pin for its MCU family and optional core context from
+    `stm32_db_facts`; empty when the pin is not an EXTI pin.
     """
     if not is_exti:
         return ""
 
-    scheme = exti_scheme(mcu_family, mcu_type)
+    scheme = exti_scheme(mcu_family, mcu_type, context)
     if scheme == "port_gpio" and port.startswith(("PA", "PB", "PC", "PD")):
         return f"GPIO{port[1]}_IRQn"
     if scheme == "shared_0_1_2_3_4_15":
@@ -938,6 +944,12 @@ def _get_exti_irq(
         if pin_num <= 3:
             return "EXTI2_3_IRQn"
         return "EXTI4_15_IRQn"
+    if scheme == "grouped_1_0_3_2_15_4":
+        if pin_num <= 1:
+            return "EXTI1_0_IRQn"
+        if pin_num <= 3:
+            return "EXTI3_2_IRQn"
+        return "EXTI15_4_IRQn"
     if scheme == "per_line":
         return f"EXTI{pin_num}_IRQn"
     if 5 <= pin_num <= 9:
@@ -1414,7 +1426,7 @@ def _fsdev_irq_lines(
             return remap_lines
     if fam in FSDEV_IRQ_BY_FAMILY:
         default_lines = FSDEV_IRQ_BY_FAMILY[fam]
-        if vectors:
+        if vectors and fam not in FSDEV_IRQ_REMAP_OVERRIDES:
             for prefix, override_lines in FSDEV_IRQ_PART_OVERRIDES.items():
                 if (
                     prefix.startswith(fam)

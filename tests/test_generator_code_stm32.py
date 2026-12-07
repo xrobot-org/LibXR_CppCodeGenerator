@@ -1094,6 +1094,31 @@ class PeripheralObjects(GeneratorTestCase):
             any("LibXR::STM32USBDeviceDevFs::Dispatch();" in line for line in logs.output)
         )
 
+        # F302 with CodeGenRecorded=True and NO UsbItRemap must NOT match F373 override.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f3_no_remap = self.project(
+            peripherals={
+                "USB": {
+                    "USB": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {
+                            "USB_LP_IRQn": {"Enabled": True, "Handler": True},
+                            "USB_HP_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F302CBT6",
+            family="STM32F3",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "USB_FS: USB_LP_CAN_RX0_IRQn is not enabled; enable it in STM32CubeMX NVIC",
+        ):
+            self.generate(f3_no_remap)
+
         # Dual-line FSDEV missing HP raises LibXRConfigError.
         self.setUp()
         generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
@@ -1216,6 +1241,31 @@ class PeripheralObjects(GeneratorTestCase):
         self.assertTrue(
             any("LibXR::STM32USBDeviceDevFs::Dispatch();" in line for line in logs.output)
         )
+
+        # F302 with CodeGenRecorded=True and NO UsbItRemap must NOT match F373 override.
+        self.setUp()
+        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
+        f3_no_remap = self.project(
+            peripherals={
+                "USB": {
+                    "USB": {
+                        "Role": "Device",
+                        "CodeGenRecorded": True,
+                        "Vectors": {
+                            "USB_LP_IRQn": {"Enabled": True, "Handler": True},
+                            "USB_HP_IRQn": {"Enabled": True, "Handler": True},
+                        },
+                    }
+                }
+            },
+            mcu="STM32F302CBT6",
+            family="STM32F3",
+        )
+        with self.assertRaisesMessage(
+            LibXRConfigError,
+            "USB_FS: USB_LP_CAN_RX0_IRQn is not enabled; enable it in STM32CubeMX NVIC",
+        ):
+            self.generate(f3_no_remap)
 
         # Enabled OTG WKUP (even with Handler=True) is refused strictly.
         self.setUp()
@@ -2617,6 +2667,34 @@ class ExtiInterrupts(GeneratorTestCase):
                 )
                 self.assertIn(
                     f"static STM32GPIO KEY(KEY_GPIO_Port, KEY_Pin, {irq});",
+                    self.generate(project, use_xrobot=False),
+                )
+
+    def test_wl5x_multicore_uses_per_core_exti_vectors(self):
+        self.assertEqual(
+            [
+                generator._get_exti_irq(
+                    pin, f"PA{pin}", True, "STM32WL", "STM32WL55JCIx", "CortexM0+"
+                )
+                for pin in (0, 2, 5)
+            ],
+            ["EXTI1_0_IRQn", "EXTI3_2_IRQn", "EXTI15_4_IRQn"],
+        )
+        self.assertEqual(
+            generator._get_exti_irq(5, "PA5", True, "STM32WL", "STM32WL55JCIx", "CortexM4"),
+            "EXTI9_5_IRQn",
+        )
+        for ctx, expected_irq in (("CortexM4", "EXTI9_5_IRQn"), ("CortexM0+", "EXTI15_4_IRQn")):
+            with self.subTest(context=ctx):
+                self.setUp()
+                project = self.project(
+                    {"PA5": {"Label": "BTN", "GPXTI": True}},
+                    mcu="STM32WL55JCIx",
+                    family="STM32WL",
+                )
+                project["Mcu"]["Context"] = ctx
+                self.assertIn(
+                    f"static STM32GPIO BTN(BTN_GPIO_Port, BTN_Pin, {expected_irq});",
                     self.generate(project, use_xrobot=False),
                 )
 
