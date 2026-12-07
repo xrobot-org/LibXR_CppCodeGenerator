@@ -51,6 +51,9 @@ class Stm32DbFactsTables(unittest.TestCase):
         self.assertEqual(
             facts.exti_scheme("STM32WL", "STM32WL55JCIx", "CortexM0+"), "grouped_1_0_3_2_15_4"
         )
+        self.assertEqual(
+            facts.exti_scheme("", "STM32WL55JCI6", "CortexM0Plus"), "grouped_1_0_3_2_15_4"
+        )
         # port_gpio 家族统一识别（WB0/WL3/WL4），但因 ST HAL 使用双参回调，代码生成阶段显式拦截
         for fam in ("STM32WB0", "STM32WL3", "STM32WL4"):
             self.assertEqual(facts.exti_scheme(fam), "port_gpio")
@@ -68,6 +71,7 @@ class Stm32DbFactsTables(unittest.TestCase):
             with self.assertRaises(gen.LibXRConfigError) as ctx:
                 gen.generate_full_code({"Mcu": mcu_cfg, "Peripherals": {}}, False, "")
             self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
+        self.assertIn("STM32WB09KEVx", str(ctx.exception))
         # 仅提供 Mcu.Type 省略 Mcu.Family 时，GPIO 声明路径也必须按型号识别 port_gpio 并拦截
         gen.reset_settings()
         gen.initialize_registry(False)
@@ -78,6 +82,7 @@ class Stm32DbFactsTables(unittest.TestCase):
                 {"Mcu": {"Type": "STM32WB09KEVx"}},
             )
         self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
+        self.assertIn("STM32WB09KEVx", str(ctx.exception))
         # exti_scheme 重叠型号前缀按最长前缀优先匹配，即使短前缀插在前面也不误匹配
         with mock.patch.object(
             facts,
@@ -387,6 +392,16 @@ class BuildStm32DbFactsScript(unittest.TestCase):
             self.assertEqual(nested_overrides["STM32G0B0C"], ("USB_LP_IRQn",))
             self.assertEqual(nested_overrides["STM32G0B0K"], ("USB_IRQn",))
             self.assertEqual(keys, sorted(keys, key=lambda p: (-len(p), p)))
+
+            # 空数据库不得覆盖已有事实表，必须抛出 ValueError 并保持原文件不变
+            with tempfile.TemporaryDirectory() as empty_tmp:
+                empty_db = Path(empty_tmp)
+                (empty_db / "IP").mkdir()
+                guard_py = empty_db / "existing_facts.py"
+                guard_py.write_text("# sentinel\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    builder.main(["--cubemx-db", str(empty_db), "--output", str(guard_py)])
+                self.assertEqual(guard_py.read_text(encoding="utf-8"), "# sentinel\n")
             sys.stdout.flush()
 
 

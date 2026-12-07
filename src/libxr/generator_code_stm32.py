@@ -938,11 +938,12 @@ def _get_exti_irq(
 
     scheme = exti_scheme(mcu_family, mcu_type, context)
     if scheme == "port_gpio":
+        mcu_label = mcu_family or mcu_type
         raise LibXRConfigError(
             tr(
-                f"{mcu_family} GPIO EXTI uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
+                f"{mcu_label} GPIO EXTI uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
                 "uint16_t) and conflicts with current LibXR stm32_gpio.cpp",
-                f"{mcu_family} 的 GPIO EXTI 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
+                f"{mcu_label} 的 GPIO EXTI 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
                 "uint16_t)，与当前 LibXR stm32_gpio.cpp 冲突",
             )
         )

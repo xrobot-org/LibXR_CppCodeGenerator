@@ -340,6 +340,8 @@ def extract_facts(db_mcu_dir: str) -> dict:
 
     usb_ip_info = _parse_usb_ip_xmls(ip_dir)
     nvic_map = _parse_nvic_xmls(ip_dir)
+    if not nvic_map:
+        raise ValueError(f"No CubeMX NVIC XML files found in {ip_dir}")
     drd_ip_versions = usb_ip_info["drd_ip_versions"]
 
     family_exti_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -352,7 +354,11 @@ def extract_facts(db_mcu_dir: str) -> dict:
     fsdev_wakeup_irqs: set[str] = set(_LEGACY_FSDEV_WAKEUP_IRQS)
     otg_prefix_families: set[str] = set()
 
-    for mcu_path in sorted(glob.glob(os.path.join(db_mcu_dir, "STM32*.xml"))):
+    mcu_paths = sorted(glob.glob(os.path.join(db_mcu_dir, "STM32*.xml")))
+    if not mcu_paths:
+        raise ValueError(f"No CubeMX STM32*.xml files found in {db_mcu_dir}")
+
+    for mcu_path in mcu_paths:
         root = ET.parse(mcu_path).getroot()
         family = root.attrib.get("Family", "").strip()
         ref_name = root.attrib.get("RefName", "").strip()
@@ -429,6 +435,8 @@ def extract_facts(db_mcu_dir: str) -> dict:
                 otg_prefix_families.add(family)
 
     # EXTI：计算家族主方案、安全不重叠的子型号前缀特例与异核上下文特例（如 STM32WL CM0+）。
+    if not family_exti_counts:
+        raise ValueError(f"No valid STM32 MCU XML definitions parsed from {db_mcu_dir}")
     exti_scheme_by_family: dict[str, str] = {}
     exti_scheme_part_overrides: dict[str, str] = {}
     for family, counts in sorted(family_exti_counts.items()):
@@ -568,6 +576,11 @@ def _render_module(facts: dict) -> str:
             '    """',
             "    family = mcu_family.upper()",
             "    part = mcu_type.upper()",
+            "    if not family and part:",
+            "        for fam in sorted(EXTI_SCHEME_BY_FAMILY, key=lambda f: (-len(f), f)):",
+            "            if part.startswith(fam):",
+            "                family = fam",
+            "                break",
             "    if context:",
             "        norm_ctx = _normalize_exti_context(context)",
             "        if (family, norm_ctx) in EXTI_SCHEME_BY_FAMILY_CONTEXT:",

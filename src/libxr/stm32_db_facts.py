@@ -76,6 +76,11 @@ def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:
     """
     family = mcu_family.upper()
     part = mcu_type.upper()
+    if not family and part:
+        for fam in sorted(EXTI_SCHEME_BY_FAMILY, key=lambda f: (-len(f), f)):
+            if part.startswith(fam):
+                family = fam
+                break
     if context:
         norm_ctx = _normalize_exti_context(context)
         if (family, norm_ctx) in EXTI_SCHEME_BY_FAMILY_CONTEXT:

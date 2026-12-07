@@ -2672,6 +2672,18 @@ class ExtiInterrupts(GeneratorTestCase):
                     f"static STM32GPIO BTN(BTN_GPIO_Port, BTN_Pin, {expected_irq});",
                     self.generate(project, use_xrobot=False),
                 )
+        # 省略 Mcu.Family 仅保留 Mcu.Type + Context 时，WL55 CortexM0Plus 仍应生成 EXTI15_4_IRQn
+        self.setUp()
+        type_only_wl55 = self.project(
+            {"PA5": {"Label": "BTN", "GPXTI": True}},
+            mcu="STM32WL55JCI6",
+            family="STM32WL",
+        )
+        type_only_wl55["Mcu"] = {"Type": "STM32WL55JCI6", "Context": "CortexM0Plus"}
+        self.assertIn(
+            "static STM32GPIO BTN(BTN_GPIO_Port, BTN_Pin, EXTI15_4_IRQn);",
+            self.generate(type_only_wl55, use_xrobot=False),
+        )
 
 
 class UserRegionMarkers(GeneratorTestCase):
