@@ -36,7 +36,6 @@ class Stm32DbFactsTables(unittest.TestCase):
     def test_exti_schemes_and_port_gpio_vectors(self):
         valid_schemes = {
             "port_gpio",
-            "port_gpio_2arg",
             "shared_0_1_2_3_4_15",
             "per_line",
             "split_5_9_10_15",
@@ -52,15 +51,27 @@ class Stm32DbFactsTables(unittest.TestCase):
         self.assertEqual(
             facts.exti_scheme("STM32WL", "STM32WL55JCIx", "CortexM0+"), "grouped_1_0_3_2_15_4"
         )
-        self.assertEqual(facts.exti_scheme("STM32WB0"), "port_gpio")
-        self.assertEqual(facts.exti_scheme("STM32WL3"), "port_gpio_2arg")
-        self.assertEqual(facts.exti_scheme("STM32WL4"), "port_gpio_2arg")
-        self.assertEqual(gen._get_exti_irq(0, "PA0", True, "STM32WB0"), "GPIOA_IRQn")
-        self.assertEqual(gen._get_exti_irq(5, "PB5", True, "STM32WB0"), "GPIOB_IRQn")
-        with self.assertRaises(gen.LibXRConfigError):
-            gen._get_exti_irq(0, "PA0", True, "STM32WL3")
-        with self.assertRaises(gen.LibXRConfigError):
-            gen._get_exti_irq(2, "PC2", True, "STM32WL4")
+        # port_gpio 家族统一识别（WB0/WL3/WL4），但因 ST HAL 使用双参回调，代码生成阶段显式拦截
+        for fam in ("STM32WB0", "STM32WL3", "STM32WL4"):
+            self.assertEqual(facts.exti_scheme(fam), "port_gpio")
+            with self.assertRaises(gen.LibXRConfigError):
+                gen._get_exti_irq(0, "PA0", True, fam)
+        for fam, mcu in (("STM32WB0", "STM32WB09KEVx"), ("STM32WL3", "STM32WL33KCVx")):
+            gen.reset_settings()
+            gen.initialize_registry(False)
+            with self.assertRaises(gen.LibXRConfigError):
+                gen.generate_full_code(
+                    {"Mcu": {"Family": fam, "Type": mcu}, "Peripherals": {}},
+                    False,
+                    "",
+                )
+        # exti_scheme 重叠型号前缀按最长前缀优先匹配，即使短前缀插在前面也不误匹配
+        with mock.patch.object(
+            facts,
+            "EXTI_SCHEME_PART_OVERRIDES",
+            MappingProxyType({"STM32H7": "split_5_9_10_15", "STM32H7R": "per_line"}),
+        ):
+            self.assertEqual(facts.exti_scheme("STM32H7", "STM32H7R3I8Tx"), "per_line")
 
         # 表对象在运行时只读，禁止原地篡改
         for mapping in (
@@ -142,6 +153,30 @@ class Stm32DbFactsTables(unittest.TestCase):
             self.assertEqual(
                 gen._fsdev_irq_lines("USB_DRD_FS", {}, None, "STM32G0", "STM32G0B0KETx"),
                 ("USB_IRQn",),
+            )
+        # 无 CPN 仅靠向量回退遍历 FSDEV_IRQ_PART_OVERRIDES 时，同样必须最长前缀优先
+        with mock.patch.object(
+            gen,
+            "FSDEV_IRQ_PART_OVERRIDES",
+            MappingProxyType(
+                {
+                    "STM32G0B0": ("USB_IRQn",),
+                    "STM32G0B0C": ("USB_LP_IRQn",),
+                }
+            ),
+        ):
+            self.assertEqual(
+                gen._fsdev_irq_lines(
+                    "USB_DRD_FS",
+                    {"CodeGenRecorded": True},
+                    {
+                        "USB_IRQn": {"Enabled": True, "Handler": True},
+                        "USB_LP_IRQn": {"Enabled": True, "Handler": True},
+                    },
+                    "STM32G0",
+                    "",
+                ),
+                ("USB_LP_IRQn",),
             )
 
 

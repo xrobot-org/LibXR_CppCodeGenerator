@@ -41,8 +41,8 @@ EXTI_SCHEME_BY_FAMILY: MappingProxyType[str, str] = MappingProxyType(
         "STM32WB0": "port_gpio",
         "STM32WBA": "per_line",
         "STM32WL": "split_5_9_10_15",
-        "STM32WL3": "port_gpio_2arg",
-        "STM32WL4": "port_gpio_2arg",
+        "STM32WL3": "port_gpio",
+        "STM32WL4": "port_gpio",
     }
 )
 
@@ -86,7 +86,7 @@ def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:
     if family in EXTI_SCHEME_BY_FAMILY:
         return EXTI_SCHEME_BY_FAMILY[family]
     for fam, scheme in EXTI_SCHEME_BY_FAMILY.items():
-        if scheme in ("port_gpio", "port_gpio_2arg") and family.startswith(fam):
+        if scheme == "port_gpio" and family.startswith(fam):
             return scheme
     return "split_5_9_10_15"
 

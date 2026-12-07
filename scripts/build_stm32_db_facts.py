@@ -35,9 +35,6 @@ _LEGACY_OTG_PHY_PARAMETERS = {
 }
 _LEGACY_OTG_EMBEDDED_HS_MODES = ("OTG/Dual-Role-Device-HS",)
 _LEGACY_FSDEV_WAKEUP_IRQS = ("USB_WKUP_IRQn",)
-# 仅 STM32WB0 的 GPIOx_IRQn 与 LibXR 单参 HAL_GPIO_EXTI_Callback(uint16_t) 兼容；
-# STM32WL3/STM32WL4 的 HAL 使用双参回调，本轮暂归为 port_gpio_2arg 并显式拦截代码生成。
-_SUPPORTED_PORT_GPIO_FAMILIES = ("STM32WB0",)
 
 
 def _local_tag(elem: ET.Element) -> str:
@@ -87,7 +84,7 @@ def _normalize_core_context(core_text: str) -> str:
     return re.sub(r"[-_\s]+", "", cleaned).replace("+", "PLUS").upper()
 
 
-def _classify_exti_irqs(irqs: set[str], family: str = "") -> str | None:
+def _classify_exti_irqs(irqs: set[str]) -> str | None:
     """把 NVIC 中的 EXTI/GPIO 引脚中断集合归为支持的分线规则，其余专用双区格式返回 None。
     Classify NVIC EXTI/GPIO pin IRQ names into a supported scheme, or None for bespoke ones.
     """
@@ -100,10 +97,7 @@ def _classify_exti_irqs(irqs: set[str], family: str = "") -> str | None:
     if "EXTI9_5_IRQn" in irqs and "EXTI15_10_IRQn" in irqs:
         return "split_5_9_10_15"
     if "GPIOA_IRQn" in irqs and "GPIOB_IRQn" in irqs:
-        fam = family.upper()
-        if any(fam.startswith(supported) for supported in _SUPPORTED_PORT_GPIO_FAMILIES):
-            return "port_gpio"
-        return "port_gpio_2arg"
+        return "port_gpio"
     return None
 
 
@@ -387,11 +381,11 @@ def extract_facts(db_mcu_dir: str) -> dict:
             if not primary_irqs:
                 primary_irqs = irqs
             combined_irqs |= irqs
-            scheme = _classify_exti_irqs(irqs, family)
+            scheme = _classify_exti_irqs(irqs)
             if scheme is not None and len(nvic_entries) > 1 and idx < len(cores):
                 core_schemes[cores[idx]] = scheme
 
-        primary_scheme = _classify_exti_irqs(primary_irqs, family)
+        primary_scheme = _classify_exti_irqs(primary_irqs)
         if primary_scheme is not None:
             family_exti_counts[family][primary_scheme] += 1
             family_exti_entries[family].append((ref_name, primary_scheme))
@@ -584,7 +578,7 @@ def _render_module(facts: dict) -> str:
             "    if family in EXTI_SCHEME_BY_FAMILY:",
             "        return EXTI_SCHEME_BY_FAMILY[family]",
             "    for fam, scheme in EXTI_SCHEME_BY_FAMILY.items():",
-            '        if scheme in ("port_gpio", "port_gpio_2arg") and family.startswith(fam):',
+            '        if scheme == "port_gpio" and family.startswith(fam):',
             "            return scheme",
             '    return "split_5_9_10_15"',
             "",
