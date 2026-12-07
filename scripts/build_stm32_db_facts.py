@@ -17,6 +17,9 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 DEFAULT_TARGET = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -32,6 +35,9 @@ _LEGACY_OTG_PHY_PARAMETERS = {
 }
 _LEGACY_OTG_EMBEDDED_HS_MODES = ("OTG/Dual-Role-Device-HS",)
 _LEGACY_FSDEV_WAKEUP_IRQS = ("USB_WKUP_IRQn",)
+# 仅 STM32WB0 的 GPIOx_IRQn 与 LibXR 单参 HAL_GPIO_EXTI_Callback(uint16_t) 兼容；
+# STM32WL3/STM32WL4 的 HAL 使用双参回调，本轮暂归为 port_gpio_2arg 并显式拦截代码生成。
+_SUPPORTED_PORT_GPIO_FAMILIES = ("STM32WB0",)
 
 
 def _local_tag(elem: ET.Element) -> str:
@@ -81,7 +87,7 @@ def _normalize_core_context(core_text: str) -> str:
     return re.sub(r"[-_\s]+", "", cleaned).replace("+", "PLUS").upper()
 
 
-def _classify_exti_irqs(irqs: set[str]) -> str | None:
+def _classify_exti_irqs(irqs: set[str], family: str = "") -> str | None:
     """把 NVIC 中的 EXTI/GPIO 引脚中断集合归为支持的分线规则，其余专用双区格式返回 None。
     Classify NVIC EXTI/GPIO pin IRQ names into a supported scheme, or None for bespoke ones.
     """
@@ -94,7 +100,10 @@ def _classify_exti_irqs(irqs: set[str]) -> str | None:
     if "EXTI9_5_IRQn" in irqs and "EXTI15_10_IRQn" in irqs:
         return "split_5_9_10_15"
     if "GPIOA_IRQn" in irqs and "GPIOB_IRQn" in irqs:
-        return "port_gpio"
+        fam = family.upper()
+        if any(fam.startswith(supported) for supported in _SUPPORTED_PORT_GPIO_FAMILIES):
+            return "port_gpio"
+        return "port_gpio_2arg"
     return None
 
 
@@ -167,6 +176,14 @@ def _minimal_safe_prefixes(
     return _split(cleaned_targets, min_len)
 
 
+def _sorted_part_overrides(overrides: dict[str, _T]) -> dict[str, _T]:
+    """按前缀最长优先（同长度字典序）排序型号前缀特例表，使表顺序与运行时查找一致。
+    Sort part-prefix overrides longest-prefix-first with lexicographical tie-breaking so
+    table iteration order matches runtime lookup order.
+    """
+    return {prefix: overrides[prefix] for prefix in sorted(overrides, key=lambda p: (-len(p), p))}
+
+
 def _build_part_overrides(entries: list[tuple[str, object]], dominant: object) -> dict[str, object]:
     """提取偏离家族众数 `dominant` 的子型号前缀表，并回放全家族所有型号验证零误匹配。
     Build part-prefix overrides for entries differing from `dominant`, then verify every entry
@@ -186,15 +203,15 @@ def _build_part_overrides(entries: list[tuple[str, object]], dominant: object) -
         for prefix in _minimal_safe_prefixes(refs, other_refs):
             overrides[prefix] = val
 
-    sorted_prefixes = sorted(overrides, key=len, reverse=True)
+    ordered = _sorted_part_overrides(overrides)
     for ref, expected in entries:
         cleaned = _clean_ref_name(ref)
-        matched = next((overrides[p] for p in sorted_prefixes if cleaned.startswith(p)), dominant)
+        matched = next((ordered[p] for p in ordered if cleaned.startswith(p)), dominant)
         if matched != expected:
             raise ValueError(
                 f"Prefix override replay mismatch for {ref}: expected {expected!r}, got {matched!r}"
             )
-    return overrides
+    return ordered
 
 
 def _classify_phy_enum(value: str) -> str:
@@ -370,11 +387,11 @@ def extract_facts(db_mcu_dir: str) -> dict:
             if not primary_irqs:
                 primary_irqs = irqs
             combined_irqs |= irqs
-            scheme = _classify_exti_irqs(irqs)
+            scheme = _classify_exti_irqs(irqs, family)
             if scheme is not None and len(nvic_entries) > 1 and idx < len(cores):
                 core_schemes[cores[idx]] = scheme
 
-        primary_scheme = _classify_exti_irqs(primary_irqs)
+        primary_scheme = _classify_exti_irqs(primary_irqs, family)
         if primary_scheme is not None:
             family_exti_counts[family][primary_scheme] += 1
             family_exti_entries[family].append((ref_name, primary_scheme))
@@ -472,10 +489,10 @@ def extract_facts(db_mcu_dir: str) -> dict:
     return {
         "exti_scheme_by_family": exti_scheme_by_family,
         "exti_scheme_by_family_context": exti_scheme_by_family_context,
-        "exti_scheme_part_overrides": dict(sorted(exti_scheme_part_overrides.items())),
+        "exti_scheme_part_overrides": _sorted_part_overrides(exti_scheme_part_overrides),
         "usb_drd_families": tuple(sorted(usb_drd_families)),
         "fsdev_irq_by_family": fsdev_irq_by_family,
-        "fsdev_irq_part_overrides": dict(sorted(fsdev_irq_part_overrides.items())),
+        "fsdev_irq_part_overrides": _sorted_part_overrides(fsdev_irq_part_overrides),
         "fsdev_irq_remap_overrides": dict(sorted(fsdev_remap_overrides.items())),
         "fsdev_wakeup_irqs": tuple(sorted(fsdev_wakeup_irqs)),
         "fsdev_irq_fallback_order": fsdev_irq_fallback_order,
@@ -504,6 +521,7 @@ def _render_module(facts: dict) -> str:
         "from __future__ import annotations",
         "",
         "import re",
+        "from collections.abc import Mapping",
         "from types import MappingProxyType",
         "",
         "# 1. EXTI 引脚外部中断映射表（按 CubeMX 系列、上下文与特例型号前缀）",
@@ -560,13 +578,13 @@ def _render_module(facts: dict) -> str:
             "        norm_ctx = _normalize_exti_context(context)",
             "        if (family, norm_ctx) in EXTI_SCHEME_BY_FAMILY_CONTEXT:",
             "            return EXTI_SCHEME_BY_FAMILY_CONTEXT[(family, norm_ctx)]",
-            "    for prefix in sorted(EXTI_SCHEME_PART_OVERRIDES, key=len, reverse=True):",
+            "    for prefix in sorted(EXTI_SCHEME_PART_OVERRIDES, key=lambda p: (-len(p), p)):",
             "        if part.startswith(prefix):",
             "            return EXTI_SCHEME_PART_OVERRIDES[prefix]",
             "    if family in EXTI_SCHEME_BY_FAMILY:",
             "        return EXTI_SCHEME_BY_FAMILY[family]",
             "    for fam, scheme in EXTI_SCHEME_BY_FAMILY.items():",
-            '        if scheme == "port_gpio" and family.startswith(fam):',
+            '        if scheme in ("port_gpio", "port_gpio_2arg") and family.startswith(fam):',
             "            return scheme",
             '    return "split_5_9_10_15"',
             "",
@@ -616,6 +634,22 @@ def _render_module(facts: dict) -> str:
         [
             "    }",
             ")",
+            "",
+            "",
+            "def fsdev_part_override_irqs(",
+            "    mcu: str,",
+            "    overrides: Mapping[str, tuple[str, ...]] | None = None,",
+            ") -> tuple[str, ...] | None:",
+            '    """按最长前缀优先匹配型号专用的 FSDEV/DRD 中断向量列表，未命中返回 None。',
+            "    Match part-specific FSDEV/DRD IRQ lines with longest-prefix-first lookup, or None.",
+            '    """',
+            "    table = FSDEV_IRQ_PART_OVERRIDES if overrides is None else overrides",
+            "    part = mcu.upper()",
+            "    for prefix in sorted(table, key=lambda p: (-len(p), p)):",
+            "        if part.startswith(prefix):",
+            "            return table[prefix]",
+            "    return None",
+            "",
             "",
             "FSDEV_IRQ_REMAP_OVERRIDES: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(",
             "    {",

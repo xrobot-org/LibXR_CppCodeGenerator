@@ -38,6 +38,7 @@ from libxr.stm32_db_facts import (
     OTG_PHY_PARAMETERS,
     OTG_ULPI_MODES,
     exti_scheme,
+    fsdev_part_override_irqs,
 )
 
 # --------------------------
@@ -936,7 +937,14 @@ def _get_exti_irq(
         return ""
 
     scheme = exti_scheme(mcu_family, mcu_type, context)
-    if scheme == "port_gpio" and port.startswith(("PA", "PB", "PC", "PD")):
+    if scheme == "port_gpio_2arg":
+        raise LibXRConfigError(
+            tr(
+                f"{mcu_family} GPIO EXTI uses 2-arg HAL_GPIO_EXTI_Callback and is not supported yet",
+                f"{mcu_family} 的 GPIO EXTI 使用双参 HAL_GPIO_EXTI_Callback，当前尚不支持",
+            )
+        )
+    if scheme == "port_gpio" and port.startswith(("PA", "PB")):
         return f"GPIO{port[1]}_IRQn"
     if scheme == "shared_0_1_2_3_4_15":
         if pin_num <= 1:
@@ -1411,9 +1419,9 @@ def _fsdev_irq_lines(
     """
     fam = family.upper()
     cpn = mcu.upper()
-    for prefix, lines in FSDEV_IRQ_PART_OVERRIDES.items():
-        if cpn.startswith(prefix):
-            return lines
+    override_irqs = fsdev_part_override_irqs(cpn)
+    if override_irqs is not None:
+        return override_irqs
     if fam in FSDEV_IRQ_REMAP_OVERRIDES:
         remap_lines = FSDEV_IRQ_REMAP_OVERRIDES[fam]
         default_primary = FSDEV_IRQ_BY_FAMILY.get(fam, ("",))[0]
@@ -1427,7 +1435,8 @@ def _fsdev_irq_lines(
     if fam in FSDEV_IRQ_BY_FAMILY:
         default_lines = FSDEV_IRQ_BY_FAMILY[fam]
         if vectors and fam not in FSDEV_IRQ_REMAP_OVERRIDES:
-            for prefix, override_lines in FSDEV_IRQ_PART_OVERRIDES.items():
+            for prefix in sorted(FSDEV_IRQ_PART_OVERRIDES, key=lambda p: (-len(p), p)):
+                override_lines = FSDEV_IRQ_PART_OVERRIDES[prefix]
                 if (
                     prefix.startswith(fam)
                     and override_lines[0] in vectors

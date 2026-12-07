@@ -2207,7 +2207,7 @@ def _check_exti_nvic(raw_map: dict[str, str], pins: dict[str, dict], family: str
     EnableInterrupt() of LibXR enables the interrupt, it goes to Default_Handler. One
     interrupt may cover several lines, e.g. EXTI9_5_IRQn covers lines 5 to 9.
     """
-    if exti_scheme(family) == "port_gpio":
+    if exti_scheme(family) in ("port_gpio", "port_gpio_2arg"):
         enabled_ports: set[str] = set()
         for key, value in raw_map.items():
             root, _, irq = key.partition(".")

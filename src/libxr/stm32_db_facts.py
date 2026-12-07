@@ -10,6 +10,7 @@ Narrow read-only static fact tables extracted from STM32CubeMX `db/mcu` by
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from types import MappingProxyType
 
 # 1. EXTI 引脚外部中断映射表（按 CubeMX 系列、上下文与特例型号前缀）
@@ -40,8 +41,8 @@ EXTI_SCHEME_BY_FAMILY: MappingProxyType[str, str] = MappingProxyType(
         "STM32WB0": "port_gpio",
         "STM32WBA": "per_line",
         "STM32WL": "split_5_9_10_15",
-        "STM32WL3": "port_gpio",
-        "STM32WL4": "port_gpio",
+        "STM32WL3": "port_gpio_2arg",
+        "STM32WL4": "port_gpio_2arg",
     }
 )
 
@@ -79,13 +80,13 @@ def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:
         norm_ctx = _normalize_exti_context(context)
         if (family, norm_ctx) in EXTI_SCHEME_BY_FAMILY_CONTEXT:
             return EXTI_SCHEME_BY_FAMILY_CONTEXT[(family, norm_ctx)]
-    for prefix in sorted(EXTI_SCHEME_PART_OVERRIDES, key=len, reverse=True):
+    for prefix in sorted(EXTI_SCHEME_PART_OVERRIDES, key=lambda p: (-len(p), p)):
         if part.startswith(prefix):
             return EXTI_SCHEME_PART_OVERRIDES[prefix]
     if family in EXTI_SCHEME_BY_FAMILY:
         return EXTI_SCHEME_BY_FAMILY[family]
     for fam, scheme in EXTI_SCHEME_BY_FAMILY.items():
-        if scheme == "port_gpio" and family.startswith(fam):
+        if scheme in ("port_gpio", "port_gpio_2arg") and family.startswith(fam):
             return scheme
     return "split_5_9_10_15"
 
@@ -148,6 +149,22 @@ FSDEV_IRQ_PART_OVERRIDES: MappingProxyType[str, tuple[str, ...]] = MappingProxyT
         "STM32G0B0": ("USB_IRQn",),
     }
 )
+
+
+def fsdev_part_override_irqs(
+    mcu: str,
+    overrides: Mapping[str, tuple[str, ...]] | None = None,
+) -> tuple[str, ...] | None:
+    """按最长前缀优先匹配型号专用的 FSDEV/DRD 中断向量列表，未命中返回 None。
+    Match part-specific FSDEV/DRD IRQ lines with longest-prefix-first lookup, or None.
+    """
+    table = FSDEV_IRQ_PART_OVERRIDES if overrides is None else overrides
+    part = mcu.upper()
+    for prefix in sorted(table, key=lambda p: (-len(p), p)):
+        if part.startswith(prefix):
+            return table[prefix]
+    return None
+
 
 FSDEV_IRQ_REMAP_OVERRIDES: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
     {

@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import MappingProxyType
+from unittest import mock
 
 from libxr import generator_code_stm32 as gen
 from libxr import peripheral_analyzer_stm32 as analyzer
@@ -32,7 +34,13 @@ class Stm32DbFactsTables(unittest.TestCase):
     """
 
     def test_exti_schemes_and_port_gpio_vectors(self):
-        valid_schemes = {"port_gpio", "shared_0_1_2_3_4_15", "per_line", "split_5_9_10_15"}
+        valid_schemes = {
+            "port_gpio",
+            "port_gpio_2arg",
+            "shared_0_1_2_3_4_15",
+            "per_line",
+            "split_5_9_10_15",
+        }
         self.assertTrue(set(facts.EXTI_SCHEME_BY_FAMILY.values()) <= valid_schemes)
         self.assertTrue(set(facts.EXTI_SCHEME_PART_OVERRIDES.values()) <= valid_schemes)
 
@@ -44,10 +52,15 @@ class Stm32DbFactsTables(unittest.TestCase):
         self.assertEqual(
             facts.exti_scheme("STM32WL", "STM32WL55JCIx", "CortexM0+"), "grouped_1_0_3_2_15_4"
         )
-        self.assertEqual(facts.exti_scheme("STM32WL3"), "port_gpio")
+        self.assertEqual(facts.exti_scheme("STM32WB0"), "port_gpio")
+        self.assertEqual(facts.exti_scheme("STM32WL3"), "port_gpio_2arg")
+        self.assertEqual(facts.exti_scheme("STM32WL4"), "port_gpio_2arg")
         self.assertEqual(gen._get_exti_irq(0, "PA0", True, "STM32WB0"), "GPIOA_IRQn")
         self.assertEqual(gen._get_exti_irq(5, "PB5", True, "STM32WB0"), "GPIOB_IRQn")
-        self.assertEqual(gen._get_exti_irq(2, "PC2", True, "STM32WL4"), "GPIOC_IRQn")
+        with self.assertRaises(gen.LibXRConfigError):
+            gen._get_exti_irq(0, "PA0", True, "STM32WL3")
+        with self.assertRaises(gen.LibXRConfigError):
+            gen._get_exti_irq(2, "PC2", True, "STM32WL4")
 
         # 表对象在运行时只读，禁止原地篡改
         for mapping in (
@@ -107,6 +120,29 @@ class Stm32DbFactsTables(unittest.TestCase):
         hw = gen._otg_hardware("USB_OTG_HS", {"phy_itface": "PCD_HS_PHY_EMBEDDED"})
         self.assertEqual(hw["phy"], "EMBEDDED_HS")
         self.assertTrue(hw["high_speed"])
+
+        # 嵌套前缀特例按最长前缀优先匹配，即使字典插入顺序短前缀在前也不得误匹配
+        nested = {
+            "STM32G0B0": ("USB_IRQn",),
+            "STM32G0B0C": ("USB_UCPD1_2_IRQn",),
+        }
+        self.assertEqual(
+            facts.fsdev_part_override_irqs("STM32G0B0CETx", nested),
+            ("USB_UCPD1_2_IRQn",),
+        )
+        self.assertEqual(
+            facts.fsdev_part_override_irqs("STM32G0B0KETx", nested),
+            ("USB_IRQn",),
+        )
+        with mock.patch.object(facts, "FSDEV_IRQ_PART_OVERRIDES", MappingProxyType(nested)):
+            self.assertEqual(
+                gen._fsdev_irq_lines("USB_DRD_FS", {}, None, "STM32G0", "STM32G0B0CETx"),
+                ("USB_UCPD1_2_IRQn",),
+            )
+            self.assertEqual(
+                gen._fsdev_irq_lines("USB_DRD_FS", {}, None, "STM32G0", "STM32G0B0KETx"),
+                ("USB_IRQn",),
+            )
 
 
 class BuildStm32DbFactsScript(unittest.TestCase):
@@ -285,6 +321,24 @@ class BuildStm32DbFactsScript(unittest.TestCase):
             self.assertIn("STM32G0B0", g0_overrides)
             self.assertIn("STM32G0C0", g0_overrides)
             self.assertNotIn("STM32G0", g0_overrides)
+
+            # 嵌套前缀特例（如短前缀与长前缀共存）排序输出与回放均须最长前缀在前
+            sorted_nested = builder._sorted_part_overrides(
+                {"STM32G0B0": ("USB_IRQn",), "STM32G0B0C": ("USB_UCPD1_2_IRQn",)}
+            )
+            self.assertEqual(list(sorted_nested.keys()), ["STM32G0B0C", "STM32G0B0"])
+            nested_overrides = builder._build_part_overrides(
+                [
+                    ("STM32G0B1CETx", ("USB_UCPD1_2_IRQn",)),
+                    ("STM32G0B0KETx", ("USB_IRQn",)),
+                    ("STM32G0B0CETx", ("USB_LP_IRQn",)),
+                ],
+                ("USB_UCPD1_2_IRQn",),
+            )
+            keys = list(nested_overrides.keys())
+            self.assertEqual(nested_overrides["STM32G0B0C"], ("USB_LP_IRQn",))
+            self.assertEqual(nested_overrides["STM32G0B0K"], ("USB_IRQn",))
+            self.assertEqual(keys, sorted(keys, key=lambda p: (-len(p), p)))
             sys.stdout.flush()
 
 

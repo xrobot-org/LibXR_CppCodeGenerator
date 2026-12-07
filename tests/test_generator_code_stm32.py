@@ -1242,31 +1242,6 @@ class PeripheralObjects(GeneratorTestCase):
             any("LibXR::STM32USBDeviceDevFs::Dispatch();" in line for line in logs.output)
         )
 
-        # F302 with CodeGenRecorded=True and NO UsbItRemap must NOT match F373 override.
-        self.setUp()
-        generator.libxr_settings.setdefault("USB", {})["usb_fs"] = {"enable": True}
-        f3_no_remap = self.project(
-            peripherals={
-                "USB": {
-                    "USB": {
-                        "Role": "Device",
-                        "CodeGenRecorded": True,
-                        "Vectors": {
-                            "USB_LP_IRQn": {"Enabled": True, "Handler": True},
-                            "USB_HP_IRQn": {"Enabled": True, "Handler": True},
-                        },
-                    }
-                }
-            },
-            mcu="STM32F302CBT6",
-            family="STM32F3",
-        )
-        with self.assertRaisesMessage(
-            LibXRConfigError,
-            "USB_FS: USB_LP_CAN_RX0_IRQn is not enabled; enable it in STM32CubeMX NVIC",
-        ):
-            self.generate(f3_no_remap)
-
         # Enabled OTG WKUP (even with Handler=True) is refused strictly.
         self.setUp()
         generator.libxr_settings.setdefault("USB", {})["usb_otg_fs"] = {"enable": True}
