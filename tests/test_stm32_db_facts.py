@@ -54,17 +54,30 @@ class Stm32DbFactsTables(unittest.TestCase):
         # port_gpio 家族统一识别（WB0/WL3/WL4），但因 ST HAL 使用双参回调，代码生成阶段显式拦截
         for fam in ("STM32WB0", "STM32WL3", "STM32WL4"):
             self.assertEqual(facts.exti_scheme(fam), "port_gpio")
-            with self.assertRaises(gen.LibXRConfigError):
+            with self.assertRaises(gen.LibXRConfigError) as ctx:
                 gen._get_exti_irq(0, "PA0", True, fam)
-        for fam, mcu in (("STM32WB0", "STM32WB09KEVx"), ("STM32WL3", "STM32WL33KCVx")):
+            self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
+        for mcu_cfg in (
+            {"Family": "STM32WB0", "Type": "STM32WB09KEVx"},
+            {"Family": "STM32WL3", "Type": "STM32WL33KCVx"},
+            {"Family": "STM32WL4"},
+            {"Type": "STM32WB09KEVx"},
+        ):
             gen.reset_settings()
             gen.initialize_registry(False)
-            with self.assertRaises(gen.LibXRConfigError):
-                gen.generate_full_code(
-                    {"Mcu": {"Family": fam, "Type": mcu}, "Peripherals": {}},
-                    False,
-                    "",
-                )
+            with self.assertRaises(gen.LibXRConfigError) as ctx:
+                gen.generate_full_code({"Mcu": mcu_cfg, "Peripherals": {}}, False, "")
+            self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
+        # 仅提供 Mcu.Type 省略 Mcu.Family 时，GPIO 声明路径也必须按型号识别 port_gpio 并拦截
+        gen.reset_settings()
+        gen.initialize_registry(False)
+        with self.assertRaises(gen.LibXRConfigError) as ctx:
+            gen.generate_gpio_declaration(
+                "PA5",
+                {"GPXTI": True},
+                {"Mcu": {"Type": "STM32WB09KEVx"}},
+            )
+        self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
         # exti_scheme 重叠型号前缀按最长前缀优先匹配，即使短前缀插在前面也不误匹配
         with mock.patch.object(
             facts,

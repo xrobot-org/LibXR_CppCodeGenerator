@@ -86,7 +86,9 @@ def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:
     if family in EXTI_SCHEME_BY_FAMILY:
         return EXTI_SCHEME_BY_FAMILY[family]
     for fam, scheme in EXTI_SCHEME_BY_FAMILY.items():
-        if scheme == "port_gpio" and family.startswith(fam):
+        if scheme == "port_gpio" and (
+            family.startswith(fam) or (not family and part.startswith(fam))
+        ):
             return scheme
     return "split_5_9_10_15"
 

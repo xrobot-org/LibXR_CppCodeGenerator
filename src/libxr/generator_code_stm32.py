@@ -902,7 +902,7 @@ def generate_gpio_declaration(
         pin_num,
         base_port,
         gpio_data.get("GPXTI", False),
-        project_data.get("Mcu", {}).get("Family", "STM32F4"),
+        project_data.get("Mcu", {}).get("Family") or "",
         project_data.get("Mcu", {}).get("Type") or "",
         project_data.get("Mcu", {}).get("Context") or "",
     )
@@ -4206,20 +4206,16 @@ def generate_full_code(
         existing_code = _without_default_loop(existing_code)
     mcu_info = project_data.get("Mcu", {})
     mcu_family = mcu_info.get("Family") or ""
-    if (
-        mcu_family
-        and exti_scheme(
-            mcu_family,
-            mcu_info.get("Type") or "",
-            mcu_info.get("Context") or "",
-        )
-        == "port_gpio"
+    mcu_type = mcu_info.get("Type") or ""
+    if (mcu_family or mcu_type) and (
+        exti_scheme(mcu_family, mcu_type, mcu_info.get("Context") or "") == "port_gpio"
     ):
+        mcu_label = mcu_family or mcu_type
         raise LibXRConfigError(
             tr(
-                f"{mcu_family} HAL uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t) "
+                f"{mcu_label} HAL uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t) "
                 "and conflicts with current LibXR stm32_gpio.cpp",
-                f"{mcu_family} 的 HAL 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t)，"
+                f"{mcu_label} 的 HAL 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t)，"
                 "与当前 LibXR stm32_gpio.cpp 冲突",
             )
         )
