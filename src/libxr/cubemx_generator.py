@@ -513,32 +513,15 @@ def _simple_cortex_m_folder(context: dict) -> str:
     return f"CM{context['normalized'][len('CORTEXM') :]}"
 
 
-def _relative_context_subdir(ioc_file: str, context: dict) -> str:
-    """按 .ioc 所在工程根目录（与 select_cube_contexts 一致）计算子工程相对目录；若符号链接
-    导致跨盘或越出工程根，则退回规范核名目录，绝不越出 --generate-code-dir。
-    Resolve a multicore subproject path relative to the .ioc project root (matching
-    select_cube_contexts); fall back to its canonical core folder if a symlink crosses drives
-    or escapes the root so expectation paths never escape --generate-code-dir.
-    """
-    project_root = os.path.realpath(os.path.dirname(os.path.abspath(ioc_file)))
-    subproject = os.path.realpath(context["project_dir"])
-    try:
-        if os.path.commonpath([project_root, subproject]) == project_root:
-            return os.path.relpath(subproject, project_root)
-    except ValueError:
-        pass
-    return _simple_cortex_m_folder(context)
-
-
 def _default_expect_paths(ioc_file: str, *, generate_code_dir: str = "") -> Sequence[str]:
     """默认的生成结果检查路径：未指定 generate_code_dir 时（project generate），单核为根目录
     的 Core/Inc 和 Drivers，多核为各核子工程的 Core/Inc；指定 generate_code_dir 时
-    （generate code），单核为目标目录下的 Inc 和 Src，多核（含尚无 .mxproject 的首次生成）
-    为相对于目标目录的各核 Inc。
+    （generate code），CubeMX 直接按核心名输出到目标目录，单核检查 Inc 和 Src，多核统一由
+    `.ioc` 上下文推导各核的 CM<core>/Inc。
     The default paths generation must produce: for `project generate`, Core/Inc and Drivers on
-    single-core or every core's Core/Inc on multicore; for `generate code <dir>`, Inc and Src on
-    single-core or every core's relative Inc path (including first-time generation without
-    `.mxproject`) on multicore.
+    single-core or every core's Core/Inc on multicore; for `generate code <dir>`, CubeMX emits
+    directly under `<dir>`, so check Inc and Src on single-core or each core's `CM<core>/Inc`
+    from the `.ioc` contexts on multicore.
     """
     from libxr.config_cubemx_project import (
         _is_simple_cortex_m_context,
@@ -546,17 +529,6 @@ def _default_expect_paths(ioc_file: str, *, generate_code_dir: str = "") -> Sequ
         select_cube_contexts,
     )
 
-    try:
-        contexts = select_cube_contexts(ioc_file)
-    except (OSError, ValueError):
-        contexts = []
-    if contexts:
-        if generate_code_dir:
-            return [
-                os.path.join(_relative_context_subdir(ioc_file, context), "Inc")
-                for context in contexts
-            ]
-        return [os.path.join(context["project_dir"], "Core", "Inc") for context in contexts]
     if generate_code_dir:
         try:
             raw_contexts = detect_cube_contexts(ioc_file)
@@ -569,6 +541,13 @@ def _default_expect_paths(ioc_file: str, *, generate_code_dir: str = "") -> Sequ
                 os.path.join(_simple_cortex_m_folder(context), "Inc") for context in raw_contexts
             ]
         return DEFAULT_GENERATE_CODE_EXPECT_PATHS
+
+    try:
+        contexts = select_cube_contexts(ioc_file)
+    except (OSError, ValueError):
+        contexts = []
+    if contexts:
+        return [os.path.join(context["project_dir"], "Core", "Inc") for context in contexts]
     return DEFAULT_EXPECT_PATHS
 
 

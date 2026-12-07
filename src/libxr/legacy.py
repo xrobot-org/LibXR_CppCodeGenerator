@@ -268,10 +268,11 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
         action="append",
         default=None,
         help=tr(
-            "Path that must exist after generation (default: Core/Inc and Drivers, or Inc and "
-            "Src with --generate-code-dir)",
-            "生成后必须存在的路径（默认：Core/Inc 和 Drivers；配合 --generate-code-dir 时为 "
-            "Inc 和 Src）",
+            "Path that must exist after generation (default: Core/Inc and Drivers for "
+            "single-core or each core's Core/Inc for multicore; with --generate-code-dir, "
+            "Inc and Src for single-core or each core's Inc)",
+            "生成后必须存在的路径（单核默认 Core/Inc 和 Drivers，多核检查各核 Core/Inc；配合 "
+            "--generate-code-dir 时单核为 Inc 和 Src，多核检查各核 Inc）",
         ),
     )
     parser.add_argument(

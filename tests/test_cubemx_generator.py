@@ -510,6 +510,36 @@ class Generation(CubeMXTestCase):
                 timeout=5,
             )
 
+        # 源工程的子工程位于嵌套路径（如 legacy/CM7）时，generate code 仍检查 out/CM7/Inc
+        nested_proj = self.tmp / "nested_proj"
+        nested_proj.mkdir()
+        (nested_proj / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+        (nested_proj / ".mxproject").write_text(
+            MULTICORE_MXPROJECT.replace("..\\CM7\\", "..\\legacy\\CM7\\").replace(
+                "..\\CM4\\", "..\\legacy\\CM4\\"
+            ),
+            encoding="utf-8",
+        )
+        for core in ("CM7", "CM4"):
+            (nested_proj / "legacy" / core / "Core" / "Inc").mkdir(parents=True)
+        self.assertEqual(
+            _default_expect_paths(str(nested_proj / "demo.ioc"), generate_code_dir=str(out_dir)),
+            [os.path.join("CM7", "Inc"), os.path.join("CM4", "Inc")],
+        )
+        nested_out = self.tmp / "nested_out"
+        nested_out.mkdir()
+        res = generate_cubemx_project(
+            project_dir=str(nested_proj),
+            cubemx_cmd=str(self.fake),
+            launch_mode="direct",
+            generate_code_dir=str(nested_out),
+            timeout=5,
+        )
+        self.assertEqual(res.returncode, 0)
+        for core in ("CM7", "CM4"):
+            self.assertTrue((nested_out / core / "Inc").is_dir())
+            self.assertFalse((nested_out / "legacy").exists())
+
     def test_log_dir_failure_removes_temporary_script(self):
         with self.assertRaises(FileExistsError):
             self.generate(log_dir=str(self.project / "demo.ioc"))
