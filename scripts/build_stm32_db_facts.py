@@ -23,7 +23,7 @@ from typing import TypeVar
 _T = TypeVar("_T")
 
 DEFAULT_TARGET = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
     "src",
     "libxr",
     "stm32_db_facts.py",
@@ -542,6 +542,9 @@ def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
             "fsdev_irq_by_family",
             "fsdev_irq_part_overrides",
             "fsdev_irq_remap_overrides",
+            "fsdev_wakeup_irqs",
+            "fsdev_irq_fallback_order",
+            "fsdev_all_irqs",
             "otg_main_irq_prefix_families",
             "otg_phy_parameters",
             "otg_ulpi_modes",
@@ -561,6 +564,9 @@ def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
             ("FSDEV_IRQ_BY_FAMILY", "fsdev_irq_by_family"),
             ("FSDEV_IRQ_PART_OVERRIDES", "fsdev_irq_part_overrides"),
             ("FSDEV_IRQ_REMAP_OVERRIDES", "fsdev_irq_remap_overrides"),
+            ("FSDEV_WAKEUP_IRQS", "fsdev_wakeup_irqs"),
+            ("FSDEV_IRQ_FALLBACK_ORDER", "fsdev_irq_fallback_order"),
+            ("FSDEV_ALL_IRQS", "fsdev_all_irqs"),
             ("OTG_MAIN_IRQ_PREFIX_FAMILIES", "otg_main_irq_prefix_families"),
             ("OTG_PHY_PARAMETERS", "otg_phy_parameters"),
             ("OTG_ULPI_MODES", "otg_ulpi_modes"),

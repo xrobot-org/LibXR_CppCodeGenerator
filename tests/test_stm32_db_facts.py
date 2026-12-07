@@ -442,7 +442,8 @@ class BuildStm32DbFactsScript(unittest.TestCase):
             with self.assertRaises(ValueError):
                 builder.main(["--cubemx-db", str(db), "--allow-partial"])
 
-            # 完整库中哪怕仅删掉单一已支持家族（如 STM32F0），覆盖校验也必须拒绝覆盖并报错
+            # 完整库中哪怕仅删掉单一已支持家族（如 STM32F0）或 FSDEV 唤醒向量（如 USB_FS_WKUP_IRQn），
+            # 覆盖校验都必须拒绝覆盖并报错
             baseline_facts = {
                 "exti_scheme_by_family": dict(facts.EXTI_SCHEME_BY_FAMILY),
                 "exti_scheme_by_family_context": dict(facts.EXTI_SCHEME_BY_FAMILY_CONTEXT),
@@ -451,15 +452,60 @@ class BuildStm32DbFactsScript(unittest.TestCase):
                 "fsdev_irq_by_family": dict(facts.FSDEV_IRQ_BY_FAMILY),
                 "fsdev_irq_part_overrides": dict(facts.FSDEV_IRQ_PART_OVERRIDES),
                 "fsdev_irq_remap_overrides": dict(facts.FSDEV_IRQ_REMAP_OVERRIDES),
+                "fsdev_wakeup_irqs": tuple(facts.FSDEV_WAKEUP_IRQS),
+                "fsdev_irq_fallback_order": tuple(facts.FSDEV_IRQ_FALLBACK_ORDER),
+                "fsdev_all_irqs": set(facts.FSDEV_ALL_IRQS),
                 "otg_main_irq_prefix_families": tuple(facts.OTG_MAIN_IRQ_PREFIX_FAMILIES),
                 "otg_phy_parameters": dict(facts.OTG_PHY_PARAMETERS),
                 "otg_ulpi_modes": set(facts.OTG_ULPI_MODES),
                 "otg_embedded_hs_modes": set(facts.OTG_EMBEDDED_HS_MODES),
             }
-            baseline_facts["exti_scheme_by_family"].pop("STM32F0")
+            missing_f0 = dict(baseline_facts)
+            missing_f0["exti_scheme_by_family"] = dict(facts.EXTI_SCHEME_BY_FAMILY)
+            missing_f0["exti_scheme_by_family"].pop("STM32F0")
             with self.assertRaises(ValueError) as ctx:
-                builder._validate_full_db_coverage(baseline_facts, str(db))
+                builder._validate_full_db_coverage(missing_f0, str(db))
             self.assertIn("STM32F0", str(ctx.exception))
+
+            missing_wkup = dict(baseline_facts)
+            missing_wkup["fsdev_wakeup_irqs"] = tuple(
+                irq for irq in facts.FSDEV_WAKEUP_IRQS if irq != "USB_FS_WKUP_IRQn"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                builder._validate_full_db_coverage(missing_wkup, str(db))
+            self.assertIn("USB_FS_WKUP_IRQn", str(ctx.exception))
+
+            # 从仓库外符号链接启动构建脚本时，DEFAULT_TARGET 仍须解析为仓库内的真实内置事实表
+            with tempfile.TemporaryDirectory() as link_tmp:
+                linked_script = Path(link_tmp) / "build_facts_link.py"
+                script_src = (
+                    Path(__file__).resolve().parents[1] / "scripts" / "build_stm32_db_facts.py"
+                )
+                try:
+                    os.symlink(script_src, linked_script)
+                except OSError:
+                    pass
+                else:
+                    spec = importlib.util.spec_from_file_location(
+                        "build_stm32_db_facts_linked", linked_script
+                    )
+                    linked_mod = importlib.util.module_from_spec(spec)
+                    assert spec.loader is not None
+                    spec.loader.exec_module(linked_mod)
+                    real_target = Path(facts.__file__).resolve()
+                    self.assertEqual(Path(linked_mod.DEFAULT_TARGET).resolve(), real_target)
+                    before_bytes = real_target.read_bytes()
+                    with self.assertRaises(ValueError):
+                        linked_mod.main(
+                            [
+                                "--cubemx-db",
+                                str(db),
+                                "--output",
+                                str(real_target),
+                                "--allow-partial",
+                            ]
+                        )
+                    self.assertEqual(real_target.read_bytes(), before_bytes)
 
             # `--allow-partial` 面对相对路径别名/硬链接/符号链接指向内置目标时，必须拒绝且原文件不被改写
             with tempfile.TemporaryDirectory() as alias_tmp:
