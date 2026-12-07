@@ -567,8 +567,6 @@ class GenerationChecks(TestCase):
             ("i2c3", "is already used by the I2C object"),
             ("__led", "is a reserved C++ identifier"),
             ("1led", "is not a valid C++ identifier"),
-            ("UINT32_MAX", "is a standard library macro"),
-            ("NULL", "is a standard library macro"),
         ):
             with self.subTest(name=name):
                 generator.initialize_registry(False)

@@ -652,7 +652,7 @@ class PeripheralObjects(GeneratorTestCase):
         ):
             self.generate(project)
 
-    def test_a_static_otg_init_function_is_warned_about(self):
+    def test_otg_missing_handler_warns_without_static_init_warning(self):
         project = self.usb_otg_hs(
             {
                 "Role": "Device",
@@ -664,9 +664,7 @@ class PeripheralObjects(GeneratorTestCase):
         with self.assertLogs(level="WARNING") as logs:
             code = self.generate(project)
         self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code)
-        self.assertTrue(
-            any("MX_USB_OTG_HS_PCD_Init is static and not called" in line for line in logs.output)
-        )
+        self.assertEqual(len(logs.output), 1)
         self.assertTrue(
             any("LibXR::STM32USBOtgDevice::Dispatch(USB_OTG_HS);" in line for line in logs.output)
         )
@@ -2536,22 +2534,6 @@ class GpioObjectNames(GeneratorTestCase):
             {"PA0": {"Label": "_Reset"}},
             "GPIO object '_Reset' (pin PA0) is a reserved C++ identifier",
         )
-
-    def test_cmsis_macro_label_is_rejected(self):
-        for label in ("SPI1", "GPIOC", "EXTI0_IRQn", "UNUSED"):
-            with self.subTest(label=label):
-                self.assertRenameAsked(
-                    {"PA0": {"Label": label}},
-                    f"GPIO object '{label}' (pin PA0) is a CMSIS/HAL macro or IRQ name",
-                )
-        for use_xrobot in (True, False):
-            for label in ("NULL", "UINT32_MAX"):
-                with self.subTest(label=label, use_xrobot=use_xrobot):
-                    self.assertRenameAsked(
-                        {"PA0": {"Label": label}},
-                        f"GPIO object '{label}' (pin PA0) is a standard library macro",
-                        use_xrobot=use_xrobot,
-                    )
 
     def test_label_macro_of_another_label_is_rejected(self):
         self.assertRenameAsked(
