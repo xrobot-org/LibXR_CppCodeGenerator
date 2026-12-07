@@ -27,6 +27,18 @@ from xr_syntax.i18n import tr
 from libxr import libxr_config_file, update_notice
 from libxr.libxr_config_file import LibXRConfigError
 from libxr.peripheral_analyzer_stm32 import is_usb_device_middleware, is_usb_middleware_ip
+from libxr.stm32_db_facts import (
+    FSDEV_IRQ_BY_FAMILY,
+    FSDEV_IRQ_FALLBACK_ORDER,
+    FSDEV_IRQ_PART_OVERRIDES,
+    FSDEV_IRQ_REMAP_OVERRIDES,
+    FSDEV_WAKEUP_IRQS,
+    OTG_EMBEDDED_HS_MODES,
+    OTG_MAIN_IRQ_PREFIX_FAMILIES,
+    OTG_PHY_PARAMETERS,
+    OTG_ULPI_MODES,
+    exti_scheme,
+)
 
 # --------------------------
 # 全局配置 / Global Configuration
@@ -907,58 +919,32 @@ def generate_gpio_declaration(
     return var_name, arguments
 
 
-# 各 CubeMX 系列（Mcu.Family）的 EXTI 中断向量，取自器件的向量表。
-# 以下系列共用 EXTI0_1/EXTI2_3/EXTI4_15：
-# EXTI interrupt vectors per CubeMX family (Mcu.Family), from the device
-# vector tables. These families share EXTI0_1/EXTI2_3/EXTI4_15:
-_EXTI_SHARED_LINE_FAMILIES = frozenset({"STM32F0", "STM32G0", "STM32L0", "STM32C0", "STM32U0"})
-# 以下系列每条线一个向量，即 EXTI0_IRQn..EXTI15_IRQn（STM32H7 系列中的 STM32H7R/S 器件
-# 也是如此）；其余系列共用 EXTI9_5 和 EXTI15_10。
-# These have one vector per line, EXTI0_IRQn..EXTI15_IRQn (as do the STM32H7R/S
-# parts of the STM32H7 family); the others share EXTI9_5 and EXTI15_10.
-_EXTI_PER_LINE_FAMILIES = frozenset(
-    {"STM32H5", "STM32U3", "STM32U5", "STM32L5", "STM32WBA", "STM32N6"}
-)
-
-
 def _get_exti_irq(
     pin_num: int, port: str, is_exti: bool, mcu_family: str, mcu_type: str = ""
 ) -> str:
-    """按 MCU 系列返回引脚的 EXTI 中断号名字；不是 EXTI 引脚时为空字符串。
-    The EXTI IRQ name of a pin for its MCU family; an empty string when the pin is not an EXTI
-    pin.
-
-    STM32WB0 的 PA/PB 引脚使用 GPIOA_IRQn/GPIOB_IRQn；共享向量的系列使用 EXTI0_1_IRQn、
-    EXTI2_3_IRQn 和 EXTI4_15_IRQn；每线一个向量的系列以及 STM32H7R/S 使用 EXTI<n>_IRQn；其余系列
-    的 0~4 线使用 EXTI<n>_IRQn，5~9 线和 10~15 线分别使用 EXTI9_5_IRQn 和 EXTI15_10_IRQn。
-    STM32WB0 PA/PB pins use GPIOA_IRQn/GPIOB_IRQn; the shared-vector families use EXTI0_1_IRQn,
-    EXTI2_3_IRQn and EXTI4_15_IRQn; the per-line families and STM32H7R/S use EXTI<n>_IRQn; the
-    other families use EXTI<n>_IRQn for lines 0 to 4, EXTI9_5_IRQn for lines 5 to 9 and
-    EXTI15_10_IRQn for lines 10 to 15.
+    """按 MCU 系列查 `stm32_db_facts` 返回引脚的 EXTI 中断号名字；不是 EXTI 引脚时为空字符串。
+    Look up the EXTI IRQ name of a pin for its MCU family from `stm32_db_facts`; empty when the
+    pin is not an EXTI pin.
     """
     if not is_exti:
         return ""
 
-    if mcu_family.startswith("STM32WB0"):
-        if port.startswith("PA"):
-            return "GPIOA_IRQn"
-        elif port.startswith("PB"):
-            return "GPIOB_IRQn"
-
-    if mcu_family in _EXTI_SHARED_LINE_FAMILIES:
+    scheme = exti_scheme(mcu_family, mcu_type)
+    if scheme == "port_gpio" and port.startswith(("PA", "PB", "PC", "PD")):
+        return f"GPIO{port[1]}_IRQn"
+    if scheme == "shared_0_1_2_3_4_15":
         if pin_num <= 1:
             return "EXTI0_1_IRQn"
         if pin_num <= 3:
             return "EXTI2_3_IRQn"
         return "EXTI4_15_IRQn"
-    elif mcu_family in _EXTI_PER_LINE_FAMILIES or mcu_type.startswith(("STM32H7R", "STM32H7S")):
+    if scheme == "per_line":
         return f"EXTI{pin_num}_IRQn"
-    else:
-        if 5 <= pin_num <= 9:
-            return "EXTI9_5_IRQn"
-        if 10 <= pin_num <= 15:
-            return "EXTI15_10_IRQn"
-        return f"EXTI{pin_num}_IRQn"
+    if 5 <= pin_num <= 9:
+        return "EXTI9_5_IRQn"
+    if 10 <= pin_num <= 15:
+        return "EXTI15_10_IRQn"
+    return f"EXTI{pin_num}_IRQn"
 
 
 # --------------------------
@@ -1019,31 +1005,6 @@ def _pcd_handle(instance: str, config: dict) -> str | None:
     return config.get("PCDHandle") or _DEFAULT_PCD_HANDLES.get(name) or f"hpcd_{name}"
 
 
-# CubeMX 中 OTG_HS 使用外部 ULPI PHY 和内置高速 PHY 的设备模式，取自 CubeMX 数据库中这些模式
-# 的 phy_itface；其余模式（如 Device_Only_FS）使用内置全速 PHY。
-# The OTG_HS device modes in CubeMX that use an external ULPI PHY and the embedded high-speed
-# PHY, from the phy_itface of these modes in the CubeMX database; the other modes (such as
-# Device_Only_FS) use the embedded full-speed PHY.
-_OTG_ULPI_MODES = {"Device_HS", "OTG/Dual_Role_Device_HS", "External_Phy_Device"}
-_OTG_EMBEDDED_HS_MODES = {
-    "Internal_Phy_Device",
-    "Dual_Role_Device",
-    "Dual-Role-Device",
-    "OTG/Dual_Role_Device",
-    "OTG/Dual-Role-Device-HS",
-}
-# 显式写在 .ioc 中的 phy_itface 到 STM32USBOtgDevice::Phy。
-# An explicit phy_itface in the .ioc file to STM32USBOtgDevice::Phy.
-_OTG_PHY_PARAMETERS = {
-    "PCD_PHY_EMBEDDED": "EMBEDDED_FS",
-    "USB_OTG_EMBEDDED_PHY": "EMBEDDED_FS",
-    "USB_OTG_ULPI_PHY": "ULPI",
-    "PCD_PHY_ULPI": "ULPI",
-    "USB_OTG_HS_EMBEDDED_PHY": "EMBEDDED_HS",
-    "PCD_PHY_UTMI": "EMBEDDED_HS",
-}
-
-
 def _otg_hardware(name: str, config: dict) -> dict:
     """OTG 实例的硬件配置，对应 LibXR 的 STM32USBOtgDevice::HardwareConfig：phy（Phy 的枚举名）、
     dma、vbus_sensing 和 high_speed。
@@ -1051,16 +1012,15 @@ def _otg_hardware(name: str, config: dict) -> dict:
     LibXR: phy (the enumerator name of Phy), dma, vbus_sensing and high_speed.
 
     参数取实例的全局参数和设备模式 profile 中的参数。.ioc 只写出与默认值不同的参数，CubeMX 中
-    dma_enable 和 vbus_sensing_enable 默认为 DISABLE。PHY 取显式的 phy_itface，否则按模式：
-    USB_OTG_HS 的 _OTG_ULPI_MODES 为 ULPI，_OTG_EMBEDDED_HS_MODES 为内置高速 PHY，其余为内置全速
-    PHY。高速 PHY 默认以高速枚举，speed 为 *_HIGH_IN_FULL 或 *_FULL 时以全速枚举。
+    dma_enable 和 vbus_sensing_enable 默认为 DISABLE。PHY 查 `stm32_db_facts` 中的显式
+    `OTG_PHY_PARAMETERS`，否则按模式查 `OTG_ULPI_MODES` / `OTG_EMBEDDED_HS_MODES`，其余为内置
+    全速 PHY。高速 PHY 默认以高速枚举，speed 为 *_HIGH_IN_FULL 或 *_FULL 时以全速枚举。
     The parameters are the global ones of the instance and those of its device-mode profile.
     The .ioc file lists only parameters that differ from their defaults; in CubeMX dma_enable
-    and vbus_sensing_enable default to DISABLE. The PHY is the explicit phy_itface, otherwise
-    by mode: on USB_OTG_HS, _OTG_ULPI_MODES use ULPI and _OTG_EMBEDDED_HS_MODES the embedded
-    high-speed PHY; anything else uses the embedded full-speed PHY. A high-speed PHY
-    enumerates at high speed by default and at full speed when speed is *_HIGH_IN_FULL or
-    *_FULL.
+    and vbus_sensing_enable default to DISABLE. The PHY comes from `OTG_PHY_PARAMETERS` in
+    `stm32_db_facts`, otherwise from `OTG_ULPI_MODES` / `OTG_EMBEDDED_HS_MODES` on HS controllers;
+    anything else uses the embedded full-speed PHY. A high-speed PHY enumerates at high speed by
+    default and at full speed when speed is *_HIGH_IN_FULL or *_FULL.
     """
     profiles = config.get("profiles") or {}
     active_mode = str(config.get("ActiveMode") or "").strip()
@@ -1093,12 +1053,12 @@ def _otg_hardware(name: str, config: dict) -> dict:
         if matched_profile is not None:
             params.update(matched_profile)
     mode = active_mode or str(params.get("VirtualMode", ""))
-    phy = _OTG_PHY_PARAMETERS.get(str(params.get("phy_itface", "")))
+    phy = OTG_PHY_PARAMETERS.get(str(params.get("phy_itface", "")))
     if phy is None:
         phy = "EMBEDDED_FS"
-        if name.endswith("_HS") and mode in _OTG_ULPI_MODES:
+        if name.endswith("_HS") and mode in OTG_ULPI_MODES:
             phy = "ULPI"
-        elif name.endswith("_HS") and mode in _OTG_EMBEDDED_HS_MODES:
+        elif name.endswith("_HS") and mode in OTG_EMBEDDED_HS_MODES:
             phy = "EMBEDDED_HS"
     speed = str(params.get("speed", ""))
     return {
@@ -1142,7 +1102,9 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
         return
     if name.startswith("USB_OTG_"):
         stem = name[len("USB_") :]
-        if family.upper() == "STM32WBA" or (vectors and f"USB_{stem}_IRQn" in vectors):
+        if family.upper() in OTG_MAIN_IRQ_PREFIX_FAMILIES or (
+            vectors and f"USB_{stem}_IRQn" in vectors
+        ):
             main_irq = f"USB_{stem}_IRQn"
         else:
             main_irq = f"{stem}_IRQn"
@@ -1430,64 +1392,44 @@ def generatable_usb_cdc_names(data: dict, *, user_settings: dict | None = None) 
 def _fsdev_irq_lines(
     name: str, config: dict, vectors: dict | None, family: str, mcu: str
 ) -> tuple[str, ...]:
-    """根据芯片系列、F3 重映射标记和 .ioc 中断记录选择 FSDEV / DRD 使用的 NVIC 中断线（主线在前）。
-    Select the NVIC IRQ lines (primary first) used by FSDEV or DRD from family, F3 remap flag,
-    and recorded Vectors.
+    """查 `stm32_db_facts` 窄事实表（型号特例、重映射、系列默认、已记录向量回退）选择 FSDEV / DRD
+    使用的 NVIC 中断线（主线在前）。
+    Select NVIC IRQ lines (primary first) used by FSDEV or DRD from `stm32_db_facts` (part
+    overrides, remap overrides, family defaults, and recorded vector fallback).
     """
     fam = family.upper()
     cpn = mcu.upper()
-    if fam == "STM32F1":
-        return ("USB_LP_CAN1_RX0_IRQn", "USB_HP_CAN1_TX_IRQn")
-    if fam == "STM32F3":
-        if cpn.startswith("STM32F373") or config.get("UsbItRemap"):
-            return ("USB_LP_IRQn", "USB_HP_IRQn")
-        if (
+    for prefix, lines in FSDEV_IRQ_PART_OVERRIDES.items():
+        if cpn.startswith(prefix):
+            return lines
+    if fam in FSDEV_IRQ_REMAP_OVERRIDES:
+        remap_lines = FSDEV_IRQ_REMAP_OVERRIDES[fam]
+        default_primary = FSDEV_IRQ_BY_FAMILY.get(fam, ("",))[0]
+        if config.get("UsbItRemap") or (
             not config.get("CodeGenRecorded")
             and vectors
-            and "USB_LP_IRQn" in vectors
-            and "USB_LP_CAN_RX0_IRQn" not in vectors
+            and remap_lines[0] in vectors
+            and default_primary not in vectors
         ):
-            return ("USB_LP_IRQn", "USB_HP_IRQn")
-        return ("USB_LP_CAN_RX0_IRQn", "USB_HP_CAN_TX_IRQn")
-    if fam in ("STM32G4", "STM32WB", "STM32L1"):
-        return ("USB_LP_IRQn", "USB_HP_IRQn")
-    if fam in ("STM32L5", "STM32U3"):
-        return ("USB_FS_IRQn",)
-    if fam == "STM32G0":
-        if cpn.startswith("STM32G0B0"):
-            return ("USB_IRQn",)
-        if vectors and "USB_IRQn" in vectors and "USB_UCPD1_2_IRQn" not in vectors:
-            return ("USB_IRQn",)
-        return ("USB_UCPD1_2_IRQn",)
-    if fam in ("STM32F0", "STM32L0", "STM32L4", "STM32U5"):
-        return ("USB_IRQn",)
-    if (
-        fam in ("STM32H5", "STM32C0", "STM32U0")
-        or name == "USB_DRD_FS"
-        or config.get("PCDHandle") == "hpcd_USB_DRD_FS"
-    ):
+            return remap_lines
+    if fam in FSDEV_IRQ_BY_FAMILY:
+        default_lines = FSDEV_IRQ_BY_FAMILY[fam]
+        if vectors:
+            for prefix, override_lines in FSDEV_IRQ_PART_OVERRIDES.items():
+                if (
+                    prefix.startswith(fam)
+                    and override_lines[0] in vectors
+                    and default_lines[0] not in vectors
+                ):
+                    return override_lines
+        return default_lines
+    if name == "USB_DRD_FS" or config.get("PCDHandle") == "hpcd_USB_DRD_FS":
         return ("USB_DRD_FS_IRQn",)
     if vectors:
-        for pair in (
-            ("USB_LP_CAN1_RX0_IRQn", "USB_HP_CAN1_TX_IRQn"),
-            ("USB_LP_CAN_RX0_IRQn", "USB_HP_CAN_TX_IRQn"),
-            ("USB_LP_IRQn", "USB_HP_IRQn"),
-            ("USB_UCPD1_2_IRQn",),
-            ("USB_FS_IRQn",),
-            ("USB_DRD_FS_IRQn",),
-            ("USB_IRQn",),
-        ):
-            if pair[0] in vectors:
-                return pair
+        for lines in FSDEV_IRQ_FALLBACK_ORDER:
+            if lines[0] in vectors:
+                return lines
     return ()
-
-
-_FSDEV_WAKEUP_IRQS = (
-    "USBWakeUp_IRQn",
-    "USBWakeUp_RMP_IRQn",
-    "USB_FS_WKUP_IRQn",
-    "USB_WKUP_IRQn",
-)
 
 
 def _check_fsdev_vectors(
@@ -1501,7 +1443,7 @@ def _check_fsdev_vectors(
     if not vectors and not config.get("CodeGenRecorded"):
         return
     if vectors:
-        for irq in _FSDEV_WAKEUP_IRQS:
+        for irq in FSDEV_WAKEUP_IRQS:
             if vectors.get(irq, {}).get("Enabled"):
                 raise LibXRConfigError(
                     tr(

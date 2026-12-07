@@ -22,6 +22,8 @@ from typing import Any, TextIO
 import yaml
 from xr_syntax.i18n import tr
 
+from libxr.stm32_db_facts import FSDEV_ALL_IRQS, USB_DRD_FAMILIES, exti_scheme
+
 
 # --------------------------
 # 工具函数 / Utility Functions
@@ -1195,12 +1197,8 @@ class USBParser(PeripheralParser):
     a -<profile> suffix are grouped by profile.
     """
 
-    # 这些系列的 USB IP 是 USB_DRD_FS，CubeMX 把 PCD 句柄命名为 hpcd_USB_DRD_FS。.ioc 中的 IP 名
-    # 是 USB，或者就是 USB_DRD_FS（如 STM32G0B1），后者同样记下 hpcd_USB_DRD_FS。
-    # The USB IP of these families is USB_DRD_FS, whose PCD handle CubeMX names
-    # hpcd_USB_DRD_FS. The IP name in the .ioc file is USB or USB_DRD_FS itself (as on the
-    # STM32G0B1), and the latter records hpcd_USB_DRD_FS as well.
-    _DRD_FAMILIES = {"STM32C0", "STM32G0", "STM32H5", "STM32U0", "STM32U3", "STM32U5"}
+    # USB_DRD_FS 系列（见 libxr.stm32_db_facts.USB_DRD_FAMILIES）的 USB 实例与 IP 名为
+    # USB_DRD_FS 的实例均使用 hpcd_USB_DRD_FS。
     _OTG_INSTANCES = frozenset({"USB_OTG_FS", "USB_OTG_HS", "USB1_OTG_HS", "USB2_OTG_HS"})
 
     def parse(self, p_type: str) -> None:
@@ -1340,7 +1338,7 @@ class USBParser(PeripheralParser):
                 else:
                     active_mode = pmodes[0]
                 cfg["ActiveMode"] = active_mode
-            if usb_name == "USB_DRD_FS" or (usb_name == "USB" and family in self._DRD_FAMILIES):
+            if usb_name == "USB_DRD_FS" or (usb_name == "USB" and family in USB_DRD_FAMILIES):
                 cfg["PCDHandle"] = "hpcd_USB_DRD_FS"
             if usb_name in self._OTG_INSTANCES:
                 self._record_otg_code_generation(usb_name, cfg)
@@ -1487,25 +1485,6 @@ class USBParser(PeripheralParser):
             return "Host"
         return None
 
-    _FSDEV_IRQS = frozenset(
-        {
-            "USB_LP_CAN1_RX0_IRQn",
-            "USB_HP_CAN1_TX_IRQn",
-            "USB_LP_CAN_RX0_IRQn",
-            "USB_HP_CAN_TX_IRQn",
-            "USB_LP_IRQn",
-            "USB_HP_IRQn",
-            "USB_UCPD1_2_IRQn",
-            "USB_FS_IRQn",
-            "USB_DRD_FS_IRQn",
-            "USB_IRQn",
-            "USBWakeUp_IRQn",
-            "USBWakeUp_RMP_IRQn",
-            "USB_FS_WKUP_IRQn",
-            "USB_WKUP_IRQn",
-        }
-    )
-
     def _record_usb_init_function(self, usb_name: str, cfg: dict) -> None:
         """记下 USB 实例在 Project Manager 中初始化函数是否被调用、是否为 static。
         Record whether CubeMX calls MX_<usb>_PCD_Init() and whether it is static.
@@ -1561,7 +1540,7 @@ class USBParser(PeripheralParser):
         vectors = {}
         for key, value in self.raw_map.items():
             root, _, irq = key.partition(".")
-            if re.fullmatch(r"NVIC\d*", root) and irq in self._FSDEV_IRQS:
+            if re.fullmatch(r"NVIC\d*", root) and irq in FSDEV_ALL_IRQS:
                 fields = str(value).replace("\\:", ":").split(":")
                 vectors[irq] = {
                     "Enabled": fields[0] == "true",
@@ -2221,13 +2200,13 @@ def _check_exti_nvic(raw_map: dict[str, str], pins: dict[str, dict], family: str
 
     NVIC 没有开启时 CubeMX 不生成 EXTIx_IRQHandler；LibXR 的 EnableInterrupt() 打开中断后，
     中断会进入 Default_Handler。一个中断可以覆盖多条线，例如 EXTI9_5_IRQn 覆盖 5～9 线。
-    STM32WB0 的引脚中断按端口分（GPIOA_IRQn），不检查。
+    按端口分组引脚中断（port_gpio，如 STM32WB0/WL3/WL4 的 GPIOA_IRQn）不检查。
     Without NVIC enabled CubeMX generates no EXTIx_IRQHandler; once EnableInterrupt() of LibXR
     enables the interrupt, it goes to Default_Handler. One interrupt may cover several lines,
-    e.g. EXTI9_5_IRQn covers lines 5 to 9. STM32WB0 pin interrupts are per port (GPIOA_IRQn)
-    and are not checked.
+    e.g. EXTI9_5_IRQn covers lines 5 to 9. Port-grouped pin interrupts (`port_gpio` in
+    `stm32_db_facts`, such as STM32WB0/WL3/WL4 GPIOA_IRQn) are not checked.
     """
-    if family.startswith("STM32WB0"):
+    if exti_scheme(family) == "port_gpio":
         return
     covered: set[int] = set()
     for key, value in raw_map.items():

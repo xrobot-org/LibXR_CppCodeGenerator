@@ -1,0 +1,216 @@
+"""STM32 `db/mcu` 窄静态事实表（EXTI IRQ、USB FSDEV/DRD/OTG IRQ 与 PHY 别名）及构建脚本测试。
+Tests for narrow static STM32 `db/mcu` fact tables (EXTI IRQs and USB FSDEV/DRD/OTG IRQs & PHY
+aliases) and the offline extractor script `scripts/build_stm32_db_facts.py`.
+"""
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from libxr import generator_code_stm32 as gen
+from libxr import peripheral_analyzer_stm32 as analyzer
+from libxr import stm32_db_facts as facts
+
+
+def _load_builder_module():
+    """加载离线事实表构建脚本模块。
+    Load the offline STM32 `db/mcu` fact-table builder script module.
+    """
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "build_stm32_db_facts.py"
+    spec = importlib.util.spec_from_file_location("build_stm32_db_facts", script_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class Stm32DbFactsTables(unittest.TestCase):
+    """静态事实表不变量与生成/解析调用覆盖。
+    Static fact-table invariants and generator/analyzer lookup coverage.
+    """
+
+    def test_exti_schemes_and_port_gpio_vectors(self):
+        valid_schemes = {"port_gpio", "shared_0_1_2_3_4_15", "per_line", "split_5_9_10_15"}
+        self.assertTrue(set(facts.EXTI_SCHEME_BY_FAMILY.values()) <= valid_schemes)
+        self.assertTrue(set(facts.EXTI_SCHEME_PART_OVERRIDES.values()) <= valid_schemes)
+
+        self.assertEqual(facts.exti_scheme("STM32H7", "STM32H7R3I8Tx"), "per_line")
+        self.assertEqual(facts.exti_scheme("STM32H7", "STM32H743ZITx"), "split_5_9_10_15")
+        self.assertEqual(facts.exti_scheme("STM32WL3"), "port_gpio")
+        self.assertEqual(gen._get_exti_irq(0, "PA0", True, "STM32WB0"), "GPIOA_IRQn")
+        self.assertEqual(gen._get_exti_irq(5, "PB5", True, "STM32WB0"), "GPIOB_IRQn")
+        self.assertEqual(gen._get_exti_irq(2, "PC2", True, "STM32WL4"), "GPIOC_IRQn")
+        # port_gpio 家族不触发 EXTI NVIC 警告
+        with self.assertNoLogs(level="WARNING"):
+            analyzer._check_exti_nvic({}, {"PA0": {"Signal": "GPXTI0"}}, "STM32WL3")
+
+    def test_fsdev_irqs_and_otg_phy_invariants(self):
+        expected_fsdev = set(facts.FSDEV_WAKEUP_IRQS)
+        for lines in facts.FSDEV_IRQ_BY_FAMILY.values():
+            expected_fsdev.update(lines)
+        for lines in facts.FSDEV_IRQ_PART_OVERRIDES.values():
+            expected_fsdev.update(lines)
+        for lines in facts.FSDEV_IRQ_REMAP_OVERRIDES.values():
+            expected_fsdev.update(lines)
+        self.assertEqual(facts.FSDEV_ALL_IRQS, expected_fsdev)
+
+        for fam in ("STM32C0", "STM32G0", "STM32H5", "STM32U0", "STM32U3", "STM32U5", "STM32WBA"):
+            self.assertIn(fam, facts.USB_DRD_FAMILIES)
+
+        self.assertIn("STM32WBA", facts.OTG_MAIN_IRQ_PREFIX_FAMILIES)
+        self.assertEqual(facts.OTG_PHY_PARAMETERS["PCD_HS_PHY_EMBEDDED"], "EMBEDDED_HS")
+        self.assertEqual(facts.OTG_PHY_PARAMETERS["PCD_PHY_ULPI"], "ULPI")
+        self.assertIn("Device_HS", facts.OTG_ULPI_MODES)
+        self.assertIn("Internal_Phy_Device", facts.OTG_EMBEDDED_HS_MODES)
+
+        # G0 无 CPN 且仅记录 USB_IRQn 时通过表驱动回退识别 STM32G0B0
+        self.assertEqual(
+            gen._fsdev_irq_lines(
+                "USB_FS",
+                {"CodeGenRecorded": True},
+                {"USB_IRQn": {"Enabled": True, "Handler": True}},
+                "STM32G0",
+                "",
+            ),
+            ("USB_IRQn",),
+        )
+        # H5 显式 PCD_HS_PHY_EMBEDDED 应映射为 EMBEDDED_HS + 高速
+        hw = gen._otg_hardware("USB_OTG_HS", {"phy_itface": "PCD_HS_PHY_EMBEDDED"})
+        self.assertEqual(hw["phy"], "EMBEDDED_HS")
+        self.assertTrue(hw["high_speed"])
+
+
+class BuildStm32DbFactsScript(unittest.TestCase):
+    """不依赖本地 CubeMX 安装的最小合成 XML 提取测试。
+    Synthetic XML extraction tests that require no local STM32CubeMX installation.
+    """
+
+    def test_extracts_exti_and_usb_facts_from_synthetic_xml(self):
+        builder = _load_builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp)
+            ip = db / "IP"
+            ip.mkdir()
+
+            (ip / "USB-usbfs_v1.0_Cube_Modes.xml").write_text(
+                '<IP Name="USB" Version="usbfs_v1.0_Cube">'
+                '<RefParameter Name="Instance" DefaultValue="USB_DRD_FS"/>'
+                '<RefParameter Name="phy_itface" DefaultValue="PCD_PHY_EMBEDDED">'
+                '<PossibleValue Value="PCD_PHY_EMBEDDED"/>'
+                "</RefParameter></IP>",
+                encoding="utf-8",
+            )
+            (ip / "USB_OTG_HS-otghs1_v3_0_H5_Cube_Modes.xml").write_text(
+                '<IP Name="USB_OTG_HS" Version="otghs1_v3_0_H5_Cube">'
+                '<RefParameter Name="phy_itface" DefaultValue="PCD_HS_PHY_EMBEDDED">'
+                '<PossibleValue Value="PCD_HS_PHY_EMBEDDED"/>'
+                "</RefParameter>"
+                '<RefMode Name="Internal_Phy_Device">'
+                '<Parameter Name="phy_itface"><PossibleValue>PCD_HS_PHY_EMBEDDED</PossibleValue></Parameter>'
+                "</RefMode>"
+                '<RefMode Name="Device_HS">'
+                '<Parameter Name="phy_itface"><PossibleValue>USB_OTG_ULPI_PHY</PossibleValue></Parameter>'
+                "</RefMode></IP>",
+                encoding="utf-8",
+            )
+            (ip / "NVIC-STM32F302_Modes.xml").write_text(
+                '<IP Name="NVIC" Version="STM32F302">'
+                '<RefParameter Name="IRQn">'
+                '<PossibleValue Value="EXTI0_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI9_5_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI15_10_IRQn:Y"/>'
+                '<PossibleValue Value="USB_LP_CAN_RX0_IRQn:Y"/>'
+                '<PossibleValue Value="USB_HP_CAN_TX_IRQn:Y"/>'
+                '<PossibleValue Value="USB_LP_IRQn:Y"/>'
+                '<PossibleValue Value="USB_HP_IRQn:Y"/>'
+                '<PossibleValue Value="USBWakeUp_RMP_IRQn:Y"/>'
+                "</RefParameter></IP>",
+                encoding="utf-8",
+            )
+            (ip / "NVIC-STM32F373_Modes.xml").write_text(
+                '<IP Name="NVIC" Version="STM32F373">'
+                '<RefParameter Name="IRQn">'
+                '<PossibleValue Value="EXTI0_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI9_5_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI15_10_IRQn:Y"/>'
+                '<PossibleValue Value="USB_LP_IRQn:Y"/>'
+                '<PossibleValue Value="USB_HP_IRQn:Y"/>'
+                "</RefParameter></IP>",
+                encoding="utf-8",
+            )
+            (ip / "NVIC-STM32WBA6_Modes.xml").write_text(
+                '<IP Name="NVIC" Version="STM32WBA6">'
+                '<RefParameter Name="IRQn">'
+                '<PossibleValue Value="EXTI0_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI10_IRQn:Y"/>'
+                '<PossibleValue Value="EXTI15_IRQn:Y"/>'
+                '<PossibleValue Value="USB_DRD_FS_IRQn:Y"/>'
+                '<PossibleValue Value="USB_OTG_HS_IRQn:Y"/>'
+                "</RefParameter></IP>",
+                encoding="utf-8",
+            )
+            (db / "STM32F302CBTx.xml").write_text(
+                '<Mcu Family="STM32F3" RefName="STM32F302CBTx">'
+                '<IP Name="USB" Version="usb1_v2_0_STM32F3xx_Cube"/>'
+                '<IP Name="NVIC" Version="STM32F302"/>'
+                "</Mcu>",
+                encoding="utf-8",
+            )
+            (db / "STM32F302RBTx.xml").write_text(
+                '<Mcu Family="STM32F3" RefName="STM32F302RBTx">'
+                '<IP Name="USB" Version="usb1_v2_0_STM32F3xx_Cube"/>'
+                '<IP Name="NVIC" Version="STM32F302"/>'
+                "</Mcu>",
+                encoding="utf-8",
+            )
+            (db / "STM32F373CBTx.xml").write_text(
+                '<Mcu Family="STM32F3" RefName="STM32F373CBTx">'
+                '<IP Name="USB" Version="usb1_v2_0_STM32F3xx_Cube"/>'
+                '<IP Name="NVIC" Version="STM32F373"/>'
+                "</Mcu>",
+                encoding="utf-8",
+            )
+            (db / "STM32WBA65RIx.xml").write_text(
+                '<Mcu Family="STM32WBA" RefName="STM32WBA65RIx">'
+                '<IP Name="USB" Version="usbfs_v1.0_Cube"/>'
+                '<IP Name="USB_OTG_HS" Version="otghs1_v3_0_H5_Cube"/>'
+                '<IP Name="NVIC" Version="STM32WBA6"/>'
+                "</Mcu>",
+                encoding="utf-8",
+            )
+
+            extracted = builder.extract_facts(str(db))
+            self.assertEqual(extracted["exti_scheme_by_family"]["STM32F3"], "split_5_9_10_15")
+            self.assertEqual(extracted["exti_scheme_by_family"]["STM32WBA"], "per_line")
+            self.assertIn("STM32WBA", extracted["usb_drd_families"])
+            self.assertIn("STM32WBA", extracted["otg_main_irq_prefix_families"])
+            self.assertEqual(
+                extracted["fsdev_irq_by_family"]["STM32F3"],
+                ("USB_LP_CAN_RX0_IRQn", "USB_HP_CAN_TX_IRQn"),
+            )
+            self.assertEqual(
+                extracted["fsdev_irq_part_overrides"]["STM32F373"], ("USB_LP_IRQn", "USB_HP_IRQn")
+            )
+            self.assertEqual(
+                extracted["fsdev_irq_remap_overrides"]["STM32F3"], ("USB_LP_IRQn", "USB_HP_IRQn")
+            )
+            self.assertEqual(extracted["otg_phy_parameters"]["PCD_HS_PHY_EMBEDDED"], "EMBEDDED_HS")
+            self.assertIn("Device_HS", extracted["otg_ulpi_modes"])
+            self.assertIn("Internal_Phy_Device", extracted["otg_embedded_hs_modes"])
+
+            out_py = db / "out_facts.py"
+            self.assertEqual(builder.main(["--cubemx-db", str(db), "--output", str(out_py)]), 0)
+            self.assertEqual(
+                builder.main(["--cubemx-db", str(db), "--output", str(out_py), "--check"]), 0
+            )
+            out_py.write_text("# drift\n", encoding="utf-8")
+            self.assertEqual(
+                builder.main(["--cubemx-db", str(db), "--output", str(out_py), "--check"]), 1
+            )
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    unittest.main()
