@@ -360,6 +360,7 @@ class PeripheralObjects(GeneratorTestCase):
         project = self.usb_otg_hs(
             {
                 "Role": "Device",
+                "ActiveMode": "Device_Only_FS",
                 "profiles": {
                     "Device_Only_FS": {"VirtualMode": "Device_Only_FS", "dma_enable": "ENABLE"}
                 },
@@ -605,8 +606,7 @@ class PeripheralObjects(GeneratorTestCase):
 
     def test_an_otg_device_works_with_the_cubemx_defaults(self):
         # CubeMX 默认调用初始化函数并生成中断函数：LibXR 在链接时包装 HAL_PCD_Init() 和
-        # HAL_PCD_IRQHandler()，生成器保持零侵入不生成向量函数；开启 EP1_OUT 且生成 Handler 时
-        # 仅给建议关闭的警告。
+        # HAL_PCD_IRQHandler()，生成器保持零侵入不生成向量函数。
         project = self.usb_otg_hs(
             {
                 "Role": "Device",
@@ -618,11 +618,10 @@ class PeripheralObjects(GeneratorTestCase):
                 },
             }
         )
-        with self.assertLogs(level="WARNING") as logs:
+        with self.assertNoLogs(level="WARNING"):
             code = self.generate(project)
         self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code)
         self.assertNotIn("IRQHandler", code)
-        self.assertTrue(any("OTG_HS_EP1_OUT_IRQn is enabled" in line for line in logs.output))
 
     def test_otg_warns_when_cubemx_handler_is_unticked(self):
         project = self.usb_otg_hs(
@@ -653,7 +652,7 @@ class PeripheralObjects(GeneratorTestCase):
         ):
             self.generate(project)
 
-    def test_a_static_otg_init_function_is_warned_about(self):
+    def test_otg_missing_handler_warns_without_static_init_warning(self):
         project = self.usb_otg_hs(
             {
                 "Role": "Device",
@@ -665,9 +664,7 @@ class PeripheralObjects(GeneratorTestCase):
         with self.assertLogs(level="WARNING") as logs:
             code = self.generate(project)
         self.assertIn("static STM32USBDeviceOtgHS usb_otg_hs(", code)
-        self.assertTrue(
-            any("MX_USB_OTG_HS_PCD_Init is static and not called" in line for line in logs.output)
-        )
+        self.assertEqual(len(logs.output), 1)
         self.assertTrue(
             any("LibXR::STM32USBOtgDevice::Dispatch(USB_OTG_HS);" in line for line in logs.output)
         )
@@ -946,6 +943,7 @@ class PeripheralObjects(GeneratorTestCase):
                 "USB": {
                     "USB_OTG_HS": {
                         "Role": "Device",
+                        "ActiveMode": "Device_Only_FS",
                         "profiles": {
                             "Device_Only_FS": {
                                 "VirtualMode": "Device_Only_FS",
@@ -1679,6 +1677,7 @@ class PeripheralObjects(GeneratorTestCase):
                 with self.assertRaises(LibXRConfigError) as err:
                     self.generate(project, use_xrobot=False)
                 self.assertIn(mw, str(err.exception))
+                self.assertNotIn("enable: false", str(err.exception))
 
         # 多核 USB_HOST_M4 / USBPD_M4 与硬件设备共存时不报未知实例、也不误禁用设备。
         self.setUp()
@@ -2535,22 +2534,6 @@ class GpioObjectNames(GeneratorTestCase):
             {"PA0": {"Label": "_Reset"}},
             "GPIO object '_Reset' (pin PA0) is a reserved C++ identifier",
         )
-
-    def test_cmsis_macro_label_is_rejected(self):
-        for label in ("SPI1", "GPIOC", "EXTI0_IRQn", "UNUSED"):
-            with self.subTest(label=label):
-                self.assertRenameAsked(
-                    {"PA0": {"Label": label}},
-                    f"GPIO object '{label}' (pin PA0) is a CMSIS/HAL macro or IRQ name",
-                )
-        for use_xrobot in (True, False):
-            for label in ("NULL", "UINT32_MAX"):
-                with self.subTest(label=label, use_xrobot=use_xrobot):
-                    self.assertRenameAsked(
-                        {"PA0": {"Label": label}},
-                        f"GPIO object '{label}' (pin PA0) is a standard library macro",
-                        use_xrobot=use_xrobot,
-                    )
 
     def test_label_macro_of_another_label_is_rejected(self):
         self.assertRenameAsked(

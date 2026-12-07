@@ -721,25 +721,13 @@ class Generation(MSPM0TestCase):
             self.failure(root),
         )
 
-    def test_driverlib_and_sysconfig_macros_are_rejected(self):
+    def test_sysconfig_output_macros_are_rejected(self):
         root, _code = self.generate("g3507")
         for bad in (
-            "DL_GPIO_PIN_0",
-            "SYSCFG_DL_init",
-            "IOMUX_PINCM1",
-            "CPUCLK_FREQ",
-            "UART_0_INST",
-            "POWER_STARTUP_DELAY",
-            "UART_0_INST_DMA_TRIGGER",
-            "UART_0_INST_DMA_TRIGGER_0",
-            "I2C_0_BUS_SPEED_HZ",
-            "UART_0_BAUD_RATE",
-            "SYSCONFIG_WEAK",
-            "CONFIG_MSPM0G3507",
-            "GPIO_UART_0_TX_IOMUX_FUNC",
+            "GPIO_LEDS_PIN_LED1_PIN",
+            "GPIO_LEDS_PIN_LED1_IOMUX",
+            "GPIO_KEYS_PORT",
             "DMA_CH_UART0_TX_LIBXR_UART_TX",
-            "NULL",
-            "UINT32_MAX",
         ):
             with self.subTest(name=bad):
                 generator.initialize_registry(False)

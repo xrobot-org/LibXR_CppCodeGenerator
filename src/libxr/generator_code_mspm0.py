@@ -115,37 +115,6 @@ MFCLK_FREQ = 4000000
 LFCLK_FREQ = 32768
 
 DIVIDER_NUMBER = re.compile(r"(?:DIVIDE|RATIO)_(\d+)$")
-MSPM0_SDK_MACROS = frozenset(
-    {
-        "UNUSED",
-        "SYSCONFIG_WEAK",
-        "CPUCLK_FREQ",
-        "ULPCLK_FREQ",
-        "MFCLK_FREQ",
-        "LFCLK_FREQ",
-        "POWER_STARTUP_DELAY",
-    }
-)
-MSPM0_SDK_NAME = re.compile(
-    r"(?:DL_|SYSCFG_|IOMUX_|CONFIG_)\w*"
-    r"|GPIO_[A-Z0-9_]+_(?:PORT|PIN|IOMUX(?:_FUNC)?|II?DX)"
-    r"|.*_INST_DMA_TRIGGER(?:_\d+)?"
-    r"|GPIO[A-Z]"
-    r"|(?:UART|SPI|I2C|TIM[AG]|ADC|DAC|COMP|OPA|WWDT|RTC|CRC|TRNG|AES(?:ADV)?|"
-    r"MATHACL|SYSCTL|FLASHCTL|VREF|DMA|SCB|NVIC|SysTick|MPU|ITM|DWT|CoreDebug)\d*"
-)
-MSPM0_SDK_SUFFIXES = (
-    "_IRQn",
-    "_INT_IRQN",
-    "_INST",
-    "_INST_IRQHandler",
-    "_INST_FREQUENCY",
-    "_INST_CLK_FREQ",
-    "_INST_LOAD_VALUE",
-    "_CHAN_ID",
-    "_BUS_SPEED_HZ",
-    "_BAUD_RATE",
-)
 
 
 def _fail(message: str):
@@ -952,18 +921,13 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
     }
 
     def _mspm0_vendor_problem(name: str) -> str:
-        """MSPM0 DriverLib/CMSIS 及 SysConfig 生成宏的重名检查；不冲突返回空串。
-        Check whether a GPIO name collides with an MSPM0 DriverLib/CMSIS or SysConfig macro.
+        """检查是否与本工程 SysConfig 输出实际定义或派生的宏重名；不冲突返回空串。
+        Check whether a GPIO name collides with a macro emitted in this project's SysConfig output.
         """
-        if (
-            name in MSPM0_SDK_MACROS
-            or name in generated_macros
-            or name.endswith(MSPM0_SDK_SUFFIXES)
-            or MSPM0_SDK_NAME.fullmatch(name)
-        ):
+        if name in generated_macros:
             return tr(
-                "is a macro of MSPM0 DriverLib/CMSIS or SysConfig output",
-                "是 MSPM0 DriverLib/CMSIS 或 SysConfig 输出中的宏",
+                "is a macro of SysConfig output",
+                "是 SysConfig 输出中的宏",
             )
         return ""
 

@@ -705,38 +705,7 @@ CPP_KEYWORDS = frozenset(
     ]
 )
 
-# CMSIS/HAL 的对象式宏；与之同名的 GPIO 对象名会被预处理器展开。
-# Object-like CMSIS/HAL macros a GPIO object name would be expanded into.
 CPP_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
-_CMSIS_INSTANCE_MACRO = re.compile(
-    r"GPIO[A-Z]|(?:ADC|DAC|TIM|LPTIM|HRTIM|SPI|I2S|I2C|I3C|USART|UART|LPUART|"
-    r"CAN|FDCAN|DMA|BDMA|GPDMA|HPDMA|LPDMA|MDMA|DMAMUX|DMA2D|SAI|SDMMC|SDIO|"
-    r"QUADSPI|OCTOSPI|OCTOSPIM|XSPI|FMC|FSMC|COMP|OPAMP|DFSDM|MDF|ADF|IWDG|"
-    r"WWDG|RTC|TAMP|CRC|RNG|HASH|CRYP|AES|SAES|PKA|ETH|LTDC|DCMI|DCMIPP|PSSI|"
-    r"USB_OTG_FS|USB_OTG_HS|USB1_OTG_HS|USB2_OTG_HS|USB|UCPD|TSC|LCD|CEC|SPDIFRX|SWPMI|MDIOS|RCC|PWR|"
-    r"FLASH|EXTI|SYSCFG|DBGMCU|SCB|NVIC|SysTick|MPU|FPU|ITM|DWT|CoreDebug|TPI|"
-    r"ICACHE|DCACHE|GTZC|VREFBUF|CORDIC|FMAC|JPEG|RAMCFG|OTFDEC|IPCC|HSEM)\d*"
-)
-_HAL_MACROS = frozenset({"UNUSED", "UID_BASE"})
-_STD_HEADER_MACROS = frozenset(
-    {
-        "NULL",
-        "EOF",
-        "SIZE_MAX",
-        "INT8_MIN",
-        "INT8_MAX",
-        "UINT8_MAX",
-        "INT16_MIN",
-        "INT16_MAX",
-        "UINT16_MAX",
-        "INT32_MIN",
-        "INT32_MAX",
-        "UINT32_MAX",
-        "INT64_MIN",
-        "INT64_MAX",
-        "UINT64_MAX",
-    }
-)
 _CPP_SIMPLE_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 
@@ -794,9 +763,9 @@ def _gpio_object_name(port: str, gpio_data: dict) -> str:
 
 
 def cpp_name_problem(name: str) -> str:
-    """C++ 对象名因语法、关键字、保留标识符或标准库宏而不能用的原因；可用时为空串。
-    Why a C++ object name cannot be used by language rules (invalid identifier, keyword,
-    reserved identifier, or standard library macro); empty when usable.
+    """C++ 对象名因语法、关键字或保留标识符而不能用的原因；可用时为空串。
+    Why a C++ object name cannot be used by language rules (invalid identifier, keyword, or
+    reserved identifier); empty when usable.
     """
     if not CPP_IDENTIFIER.fullmatch(name):
         return tr("is not a valid C++ identifier", "不是合法的 C++ 标识符")
@@ -804,8 +773,6 @@ def cpp_name_problem(name: str) -> str:
         return tr("is a C++ keyword", "是 C++ 关键字")
     if "__" in name or re.match(r"_[A-Z]", name) or name == "main":
         return tr("is a reserved C++ identifier", "是 C++ 保留标识符")
-    if name in _STD_HEADER_MACROS:
-        return tr("is a standard library macro", "是标准库宏")
     return ""
 
 
@@ -847,16 +814,9 @@ def gpio_name_problems(
 
 
 def check_gpio_names(project_data: dict, generated_code: str, use_xrobot: bool) -> None:
-    """拒绝生成的 app_main 无法声明的 GPIO 对象名。
-    Reject GPIO object names that the generated app_main cannot declare.
-
-    GPIO 对象以其 CubeMX 标签命名。标签若是 C++ 关键字或保留标识符、CMSIS/HAL 宏或 IRQ 名、
-    CubeMX 由其他标签派生的宏，或生成代码中用到的其他名字，就会编译失败或在 app_main 中静默遮蔽
-    该名字。
-    A GPIO object is named after its CubeMX label. A label that is a C++
-    keyword or reserved identifier, a CMSIS/HAL macro or IRQ name, a macro CubeMX derives
-    from another label, or any other name the generated code uses would fail
-    to compile or silently shadow that name inside app_main.
+    """拒绝生成的 app_main 无法声明或与本文件已有标识符冲突的 GPIO 对象名。
+    Reject GPIO object names that the generated app_main cannot declare or that collide with
+    another identifier or label macro generated for this project.
 
     Raises:
         ValueError: 至少一个 GPIO 名字有上述问题；信息列出全部问题。
@@ -877,8 +837,8 @@ def check_gpio_names(project_data: dict, generated_code: str, use_xrobot: bool) 
         )
 
     def _stm32_vendor_problem(name: str) -> str:
-        """STM32 厂商宏、中断名及由其他引脚标签派生宏的重名检查；可用时返回空串。
-        Check whether a GPIO name collides with a CubeMX label macro or STM32 CMSIS/HAL macro.
+        """检查是否与本工程其他引脚标签在 main.h 中派生的宏重名；可用时返回空串。
+        Check whether a GPIO name collides with a CubeMX macro derived from another pin label.
         """
         if name in label_macros:
             label = label_macros[name]
@@ -886,8 +846,6 @@ def check_gpio_names(project_data: dict, generated_code: str, use_xrobot: bool) 
                 f"is the CubeMX macro of GPIO label '{label}'",
                 f"是 GPIO 标签 '{label}' 的 CubeMX 宏",
             )
-        if name in _HAL_MACROS or name.endswith("_IRQn") or _CMSIS_INSTANCE_MACRO.fullmatch(name):
-            return tr("is a CMSIS/HAL macro or IRQ name", "是 CMSIS/HAL 宏或 IRQ 名")
         return ""
 
     problems = gpio_name_problems(
@@ -1132,11 +1090,6 @@ def _otg_hardware(name: str, config: dict) -> dict:
                     ),
                     None,
                 )
-        else:
-            for profile in profiles.values():
-                if "Device" in str(profile.get("VirtualMode", "")):
-                    matched_profile = profile
-                    break
         if matched_profile is not None:
             params.update(matched_profile)
     mode = active_mode or str(params.get("VirtualMode", ""))
@@ -1154,22 +1107,6 @@ def _otg_hardware(name: str, config: dict) -> dict:
         "vbus_sensing": params.get("vbus_sensing_enable") == "ENABLE",
         "high_speed": phy != "EMBEDDED_FS" and not speed.endswith("FULL"),
     }
-
-
-def _warn_static_uncalled_init(name: str, config: dict, instance: str = "") -> None:
-    """初始化函数被取消调用但仍声明为 static 时发出警告。
-    Warn when MX_<instance or name>_PCD_Init is not called while still marked static.
-    """
-    function = f"MX_{instance or name}_PCD_Init"
-    if config.get("InitStatic") and not config.get("InitCalled", True):
-        logging.warning(
-            tr(
-                f"{name}: {function} is static and not called; untick its Visibility (Static) "
-                "in Project Manager > Advanced Settings to avoid an unused-function warning",
-                f"{name}：{function} 是 static 且没有调用；请在 Project Manager > Advanced "
-                "Settings 中取消它的 Visibility (Static)，以免产生未使用函数的警告",
-            )
-        )
 
 
 def _warn_missing_cubemx_handler(name: str, irq: str, dispatch: str) -> None:
@@ -1193,9 +1130,12 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
     Validate the STM32CubeMX NVIC configuration of an OTG instance's main and secondary IRQs.
 
     默认保持 CubeMX 生成 <实例>_IRQHandler() 即可：LibXR 在链接时通过 --wrap=HAL_PCD_Init 与
-    --wrap=HAL_PCD_IRQHandler 接管初始化和中断。主中断缺失或未开启、启用了 *_WKUP_IRQn、或开启
-    了专用 EP1_IN/EP1_OUT 且取消 Generate IRQ handler 时报错；主中断取消生成中断函数或开启了
-    带 Handler 的 EP1_IN/EP1_OUT 时发出提示警告。
+    --wrap=HAL_PCD_IRQHandler 接管初始化和中断。主中断缺失或未开启、启用了 *_WKUP_IRQn、或启
+    用了取消 Generate IRQ handler 的副中断时报错；主中断取消 Generate IRQ handler 时警告。
+    CubeMX can leave <instance>_IRQHandler() generated: LibXR wraps HAL_PCD_Init and
+    HAL_PCD_IRQHandler at link time. Raise when the main IRQ is missing/disabled, any *_WKUP_IRQn
+    is enabled, or an enabled secondary IRQ disables Generate IRQ handler; warn when the main
+    IRQ disables Generate IRQ handler.
     """
     vectors = config.get("Vectors")
     if not vectors and not config.get("CodeGenRecorded"):
@@ -1218,7 +1158,6 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
         )
     if not main.get("Handler"):
         _warn_missing_cubemx_handler(name, main_irq, f"LibXR::STM32USBOtgDevice::Dispatch({name});")
-    _warn_static_uncalled_init(name, config, instance)
     if not vectors:
         return
     for irq in sorted(vectors):
@@ -1234,14 +1173,6 @@ def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str 
                     f"{name}：请在 STM32CubeMX 的 NVIC 中关闭 {irq}",
                 )
             )
-        logging.warning(
-            tr(
-                f"{name}: {irq} is enabled in STM32CubeMX NVIC but unused by LibXR; disable it "
-                "in CubeMX NVIC to save vector code",
-                f"{name}：STM32CubeMX 的 NVIC 中开启了无用的副中断 {irq}；建议在 CubeMX NVIC 中"
-                "关闭它以节省中断向量代码",
-            )
-        )
 
 
 def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfigError:
@@ -1410,11 +1341,11 @@ def _default_usb_enables(peripherals: dict, settings_store: dict | None = None) 
                         f"{libxr_config_origin}: USB.{name.lower()}.enable is true, but CubeMX "
                         f"USB middleware {', '.join(device_middleware)} is enabled and conflicts "
                         "with LibXR's --wrap=HAL_PCD_Init USB device runtime; disable the CubeMX "
-                        f"USB middleware or set USB.{name.lower()}.enable: false",
+                        "USB middleware",
                         f"{libxr_config_origin}：USB.{name.lower()}.enable 为 true，但工程同时"
                         f"启用了 CubeMX 的 USB 中间件 {'、'.join(device_middleware)}，与 LibXR "
                         "通过 --wrap=HAL_PCD_Init 接管 USB 设备冲突；请在 CubeMX 关闭该 USB "
-                        f"中间件，或将 USB.{name.lower()}.enable 设为 false",
+                        "中间件",
                     )
                 )
             continue
@@ -1604,7 +1535,6 @@ def _check_fsdev_vectors(
                 "调，请勿勾选 Do Not Generate Function Call",
             )
         )
-    _warn_static_uncalled_init(name, config, instance)
 
 
 def _usb_settings(instance: str, settings_store: dict | None = None) -> tuple[str, dict] | None:
