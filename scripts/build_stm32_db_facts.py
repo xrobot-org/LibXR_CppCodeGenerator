@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import glob
+import importlib.util
 import os
 import re
 import sys
@@ -510,6 +511,20 @@ def extract_facts(db_mcu_dir: str) -> dict:
     }
 
 
+def _load_bundled_baseline():
+    """加载当前内置 `src/libxr/stm32_db_facts.py` 作为基线覆盖下限（不存在时返回 None）。
+    Load the bundled `src/libxr/stm32_db_facts.py` module as a monotonic coverage baseline.
+    """
+    if not os.path.isfile(DEFAULT_TARGET):
+        return None
+    spec = importlib.util.spec_from_file_location("_stm32_db_facts_baseline", DEFAULT_TARGET)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
     """校验提取结果是否覆盖完整 STM32CubeMX `db/mcu`，防止局部或不完整库覆盖内置事实表。
     Verify extracted tables cover a complete STM32CubeMX `db/mcu` before overwriting
@@ -535,12 +550,47 @@ def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
         if not facts[name]
     ]
     has_wl_ctx = ("STM32WL", "CORTEXM0PLUS") in facts["exti_scheme_by_family_context"]
-    if missing_schemes or missing_families or missing_usb or not has_wl_ctx:
+    baseline_regressions: dict[str, list] = {}
+    baseline = _load_bundled_baseline()
+    if baseline is not None:
+        comparisons = (
+            ("EXTI_SCHEME_BY_FAMILY", "exti_scheme_by_family"),
+            ("EXTI_SCHEME_BY_FAMILY_CONTEXT", "exti_scheme_by_family_context"),
+            ("EXTI_SCHEME_PART_OVERRIDES", "exti_scheme_part_overrides"),
+            ("USB_DRD_FAMILIES", "usb_drd_families"),
+            ("FSDEV_IRQ_BY_FAMILY", "fsdev_irq_by_family"),
+            ("FSDEV_IRQ_PART_OVERRIDES", "fsdev_irq_part_overrides"),
+            ("FSDEV_IRQ_REMAP_OVERRIDES", "fsdev_irq_remap_overrides"),
+            ("OTG_MAIN_IRQ_PREFIX_FAMILIES", "otg_main_irq_prefix_families"),
+            ("OTG_PHY_PARAMETERS", "otg_phy_parameters"),
+            ("OTG_ULPI_MODES", "otg_ulpi_modes"),
+            ("OTG_EMBEDDED_HS_MODES", "otg_embedded_hs_modes"),
+        )
+        for attr, key in comparisons:
+            missing_keys = sorted(set(getattr(baseline, attr)) - set(facts[key]), key=str)
+            if missing_keys:
+                baseline_regressions[attr] = missing_keys
+    if missing_schemes or missing_families or missing_usb or not has_wl_ctx or baseline_regressions:
         raise ValueError(
             f"Incomplete CubeMX db/mcu directory {db_mcu_dir}: "
             f"missing_schemes={missing_schemes}, missing_families={missing_families}, "
-            f"wl_cm0plus_ctx={has_wl_ctx}, empty_usb_tables={missing_usb}"
+            f"wl_cm0plus_ctx={has_wl_ctx}, empty_usb_tables={missing_usb}, "
+            f"baseline_regressions={baseline_regressions}"
         )
+
+
+def _targets_bundled_module(output_path: str) -> bool:
+    """判断输出路径（含符号链接、硬链接、相对或大小写别名）是否指向内置事实表。
+    Return True when `output_path` (including symlinks, hardlinks, and path aliases) resolves
+    to `DEFAULT_TARGET`.
+    """
+    out_real = os.path.realpath(output_path)
+    target_real = os.path.realpath(DEFAULT_TARGET)
+    if out_real == target_real or os.path.normcase(out_real) == os.path.normcase(target_real):
+        return True
+    if os.path.exists(output_path) and os.path.exists(DEFAULT_TARGET):
+        return os.path.samefile(output_path, DEFAULT_TARGET)
+    return False
 
 
 def _render_module(facts: dict) -> str:
@@ -813,7 +863,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.allow_partial and os.path.abspath(args.output) == os.path.abspath(DEFAULT_TARGET):
+    if args.allow_partial and _targets_bundled_module(args.output):
         raise ValueError("Refusing --allow-partial when targeting bundled stm32_db_facts.py")
 
     db_dir = os.path.abspath(args.cubemx_db) if args.cubemx_db else _default_cubemx_db()

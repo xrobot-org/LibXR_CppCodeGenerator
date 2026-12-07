@@ -4,6 +4,7 @@ aliases) and the offline extractor script `scripts/build_stm32_db_facts.py`.
 """
 
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
@@ -440,6 +441,58 @@ class BuildStm32DbFactsScript(unittest.TestCase):
                 builder.main(["--cubemx-db", str(db), "--output", str(db / "partial.py")])
             with self.assertRaises(ValueError):
                 builder.main(["--cubemx-db", str(db), "--allow-partial"])
+
+            # 完整库中哪怕仅删掉单一已支持家族（如 STM32F0），覆盖校验也必须拒绝覆盖并报错
+            baseline_facts = {
+                "exti_scheme_by_family": dict(facts.EXTI_SCHEME_BY_FAMILY),
+                "exti_scheme_by_family_context": dict(facts.EXTI_SCHEME_BY_FAMILY_CONTEXT),
+                "exti_scheme_part_overrides": dict(facts.EXTI_SCHEME_PART_OVERRIDES),
+                "usb_drd_families": tuple(facts.USB_DRD_FAMILIES),
+                "fsdev_irq_by_family": dict(facts.FSDEV_IRQ_BY_FAMILY),
+                "fsdev_irq_part_overrides": dict(facts.FSDEV_IRQ_PART_OVERRIDES),
+                "fsdev_irq_remap_overrides": dict(facts.FSDEV_IRQ_REMAP_OVERRIDES),
+                "otg_main_irq_prefix_families": tuple(facts.OTG_MAIN_IRQ_PREFIX_FAMILIES),
+                "otg_phy_parameters": dict(facts.OTG_PHY_PARAMETERS),
+                "otg_ulpi_modes": set(facts.OTG_ULPI_MODES),
+                "otg_embedded_hs_modes": set(facts.OTG_EMBEDDED_HS_MODES),
+            }
+            baseline_facts["exti_scheme_by_family"].pop("STM32F0")
+            with self.assertRaises(ValueError) as ctx:
+                builder._validate_full_db_coverage(baseline_facts, str(db))
+            self.assertIn("STM32F0", str(ctx.exception))
+
+            # `--allow-partial` 面对相对路径别名/硬链接/符号链接指向内置目标时，必须拒绝且原文件不被改写
+            with tempfile.TemporaryDirectory() as alias_tmp:
+                alias_dir = Path(alias_tmp)
+                bundled_copy = alias_dir / "bundled_facts.py"
+                bundled_copy.write_text("# bundled sentinel\n", encoding="utf-8")
+                hardlink_alias = alias_dir / "hardlink_facts.py"
+                os.link(bundled_copy, hardlink_alias)
+                rel_alias = alias_dir / "sub" / ".." / "bundled_facts.py"
+                (alias_dir / "sub").mkdir()
+                aliases = [hardlink_alias, rel_alias]
+                symlink_alias = alias_dir / "symlink_facts.py"
+                try:
+                    os.symlink(bundled_copy, symlink_alias)
+                except OSError:
+                    pass
+                else:
+                    aliases.append(symlink_alias)
+                with mock.patch.object(builder, "DEFAULT_TARGET", str(bundled_copy)):
+                    for alias in aliases:
+                        with self.assertRaises(ValueError):
+                            builder.main(
+                                [
+                                    "--cubemx-db",
+                                    str(db),
+                                    "--output",
+                                    str(alias),
+                                    "--allow-partial",
+                                ]
+                            )
+                        self.assertEqual(
+                            bundled_copy.read_text(encoding="utf-8"), "# bundled sentinel\n"
+                        )
             sys.stdout.flush()
 
 
