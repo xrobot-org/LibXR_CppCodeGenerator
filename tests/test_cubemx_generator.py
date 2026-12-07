@@ -31,11 +31,13 @@ from libxr.cubemx_generator import (
 )
 
 # 假 CubeMX 按真实的 `-sj` 输出每条脚本命令及对应的 JSON 对象（exit 打印 Bye bye）：
-# ok（默认）生成 Core/Inc 和 Drivers（若命令为 generate code <dir> 则写入目标 <dir>）；
+# ok（默认）对 project generate 生成 Core/Inc 和 Drivers，对 generate code <dir> 生成目标
+# 目录下的 Inc 和 Src；
 # missing-fw 以退出码 0 模拟 project generate noFirmwareDownload 返回 FIRMWARE_PACKAGE_UNAVAILABLE；
 # status-failure 模拟 commands 全 success 但 status.generationStatus == "failure"；
-# incomplete 模拟遗漏末尾命令的 JSON 输出；fail 以 23 退出；no-output 不建输出目录；
-# timeout 启动持续写心跳文件的子进程并等待。
+# incomplete 模拟遗漏末尾 status JSON 输出；
+# duplicate-skip-status 模拟重复输出 config load 且省略 status，使 JSON 总数仍等于命令数；
+# fail 以 23 退出；no-output 不建输出目录；timeout 启动持续写心跳文件的子进程并等待。
 FAKE_CUBEMX = r"""
 import json
 import os
@@ -77,11 +79,14 @@ def main() -> int:
 
     lines = [line.strip() for line in script_text.splitlines() if line.strip()]
     out_dir = os.getcwd()
+    gen_cmd = "project generate"
     for line in lines:
         if line.startswith("generate code "):
             out_dir = line[len("generate code ") :].strip().strip('"')
+            gen_cmd = "generate code"
         elif line.startswith("project generate"):
             out_dir = os.getcwd()
+            gen_cmd = "project generate"
 
     for line in lines:
         print(line)
@@ -93,13 +98,13 @@ def main() -> int:
         elif line.startswith("generate code"):
             cmd = "generate code"
         elif line.startswith("config load"):
-            cmd = "config load"
+            cmd = line
         elif line.startswith("swmgr "):
             cmd = line.split()[0] + " " + line.split()[1]
         else:
             cmd = line
 
-        if mode == "incomplete" and cmd == "status":
+        if mode in ("incomplete", "duplicate-skip-status") and cmd == "status":
             continue
 
         if cmd == "status":
@@ -112,14 +117,14 @@ def main() -> int:
                     "modelLoaded": True,
                     "generationStatus": gen_status,
                     "lastGeneration": {
-                        "command": "project generate",
+                        "command": gen_cmd,
                         "result": gen_status,
                         "message": "status reported failure" if gen_status == "failure" else "ok",
                     },
                 },
                 "error": None,
             }
-        elif cmd in ("project generate", "generate code") and mode == "missing-fw":
+        elif cmd == "project generate" and mode == "missing-fw":
             payload = {
                 "command": cmd,
                 "result": "failure",
@@ -135,10 +140,16 @@ def main() -> int:
         else:
             payload = {"command": cmd, "result": "success", "data": {}, "error": None}
         print(json.dumps(payload))
+        if mode == "duplicate-skip-status" and line.startswith("config load"):
+            print(json.dumps(payload))
 
-    if mode in ("ok", "incomplete"):
-        os.makedirs(os.path.join(out_dir, "Core", "Inc"), exist_ok=True)
-        os.makedirs(os.path.join(out_dir, "Drivers"), exist_ok=True)
+    if mode in ("ok", "incomplete", "duplicate-skip-status"):
+        if gen_cmd == "generate code":
+            os.makedirs(os.path.join(out_dir, "Inc"), exist_ok=True)
+            os.makedirs(os.path.join(out_dir, "Src"), exist_ok=True)
+        else:
+            os.makedirs(os.path.join(out_dir, "Core", "Inc"), exist_ok=True)
+            os.makedirs(os.path.join(out_dir, "Drivers"), exist_ok=True)
     return 0
 
 
@@ -346,11 +357,16 @@ class DefaultExpectPaths(TestCase):
         return str(self.project / "demo.ioc")
 
     def test_a_multicore_project_expects_every_cores_core_inc(self):
+        ioc = self.write_multicore()
         expected = [
             os.path.join(os.path.realpath(self.project / core), "Core", "Inc")
             for core in ("CM7", "CM4")
         ]
-        self.assertEqual(_default_expect_paths(self.write_multicore()), expected)
+        self.assertEqual(_default_expect_paths(ioc), expected)
+        self.assertEqual(
+            _default_expect_paths(ioc, generate_code_dir=str(self.project / "out")),
+            [os.path.join(core, "Inc") for core in ("CM7", "CM4")],
+        )
 
     def test_a_single_core_project_expects_the_root_paths(self):
         (self.project / "demo.ioc").write_text("Mcu.Name=STM32F103\n", encoding="utf-8")
@@ -398,9 +414,32 @@ class Generation(CubeMXTestCase):
         out_dir.mkdir()
         result = self.generate(generate_code_dir=str(out_dir))
         self.assertEqual(result.returncode, 0)
-        self.assertTrue((out_dir / "Core" / "Inc").is_dir())
-        self.assertTrue((out_dir / "Drivers").is_dir())
+        self.assertTrue((out_dir / "Inc").is_dir())
+        self.assertTrue((out_dir / "Src").is_dir())
+        self.assertFalse((out_dir / "Core").exists())
         self.assertFalse((self.project / "Core").exists())
+        self.assertFalse((self.project / "Inc").exists())
+
+    def test_multicore_generate_code_dir_checks_target_dir_not_source_project(self):
+        (self.project / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+        (self.project / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
+        for core in ("CM7", "CM4"):
+            (self.project / core / "Core" / "Inc").mkdir(parents=True)
+        out_dir = self.tmp / "empty_multicore_out"
+        out_dir.mkdir()
+        expected_missing = ", ".join(
+            os.path.abspath(os.path.join(str(out_dir), core, "Inc")) for core in ("CM7", "CM4")
+        )
+        with self.assertRaisesMessage(
+            RuntimeError,
+            f"STM32CubeMX finished but expected paths are still missing: {expected_missing}",
+        ):
+            self.generate("no-output", generate_code_dir=str(out_dir))
+
+    def test_log_dir_failure_removes_temporary_script(self):
+        with self.assertRaises(FileExistsError):
+            self.generate(log_dir=str(self.project / "demo.ioc"))
+        self.assertEqual([p.name for p in self.project.iterdir()], ["demo.ioc"])
 
     def test_missing_firmware_json_failure_raises_even_on_zero_exit(self):
         with self.assertRaises(RuntimeError) as ctx:
@@ -420,6 +459,14 @@ class Generation(CubeMXTestCase):
         with self.assertRaises(RuntimeError) as ctx:
             self.generate("incomplete")
         self.assertIn("STM32CubeMX did not complete all script commands (2/3)", str(ctx.exception))
+
+    def test_duplicate_json_command_with_missing_status_raises(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.generate("duplicate-skip-status")
+        self.assertIn(
+            "STM32CubeMX JSON command mismatch at step 2: expected 'project generate', got 'config load",
+            str(ctx.exception),
+        )
 
     def test_missing_expected_paths_fail_the_run(self):
         missing = ", ".join(

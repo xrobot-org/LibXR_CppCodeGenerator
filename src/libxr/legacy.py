@@ -305,10 +305,9 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
         "--auto-confirm",
         action="store_true",
         help=tr(
-            "Confirm migration, download and license dialogs "
-            "(libxr stm32 cubemx-gen --firmware migrate --download)",
-            "确认迁移、下载和许可协议对话框（即 libxr stm32 cubemx-gen --firmware migrate "
-            "--download）",
+            "Install missing firmware package automatically via swmgr "
+            "(libxr stm32 cubemx-gen --download)",
+            "自动通过 swmgr 安装缺少的固件包（即 libxr stm32 cubemx-gen --download）",
         ),
     )
     parser.add_argument(
@@ -321,7 +320,7 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
         ),
     )
     args = parser.parse_args(argv)
-    args.firmware = "migrate" if args.auto_confirm else None
+    args.firmware = None
     args.download = args.auto_confirm
     if not args.ioc and os.path.isdir(args.directory):
         ioc_files = sorted(name for name in os.listdir(args.directory) if name.endswith(".ioc"))

@@ -33,6 +33,7 @@ from xr_syntax.i18n import tr
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_EXPECT_PATHS = ("Core/Inc", "Drivers")
+DEFAULT_GENERATE_CODE_EXPECT_PATHS = ("Inc", "Src")
 
 _FW_PACKAGE_RE = re.compile(r"STM32Cube\s+FW_([A-Za-z0-9]+)\s+V?(\d+(?:\.\d+)+)")
 
@@ -234,8 +235,11 @@ def build_cubemx_script(
     download: bool = False,
 ) -> str:
     """构造 CubeMX 脚本：可选先用 swmgr 安装固件包，再加载 .ioc、生成代码、检查 status 后 exit。
+    注意 `generate code <目录>` 只向目标目录输出 Inc/ 与 Src/，不生成完整工具链工程，也不接受
+    noFirmwareDownload。
     Build the CubeMX script: optionally install the firmware package via swmgr, load the .ioc,
-    generate code, query status, and exit.
+    generate code, query status, and exit. Note that `generate code <dir>` emits only `Inc/` and
+    `Src/` directly into `<dir>` rather than a full toolchain project, and ignores firmware checks.
     """
     script_lines: list[str] = []
     if download:
@@ -502,11 +506,13 @@ def _prepare_script_path(project_dir: str, script_path: str, keep_script: bool) 
     return name, True
 
 
-def _default_expect_paths(ioc_file: str) -> Sequence[str]:
-    """默认的生成结果检查路径：单核工程为根目录的 Core/Inc 和 Drivers，多核工程为每个核
-    子工程的 Core/Inc。
-    The default paths generation must produce: Core/Inc and Drivers of the root for a
-    single-core project, and the Core/Inc of every core's subproject for a multicore one.
+def _default_expect_paths(ioc_file: str, *, generate_code_dir: str = "") -> Sequence[str]:
+    """默认的生成结果检查路径：未指定 generate_code_dir 时（project generate），单核为根目录
+    的 Core/Inc 和 Drivers，多核为各核子工程的 Core/Inc；指定 generate_code_dir 时
+    （generate code），单核为目标目录下的 Inc 和 Src，多核为相对于 .ioc 目录的各核 Inc。
+    The default paths generation must produce: for `project generate`, Core/Inc and Drivers on
+    single-core or every core's Core/Inc on multicore; for `generate code <dir>`, Inc and Src on
+    single-core or every core's relative Inc path on multicore.
     """
     from libxr.config_cubemx_project import select_cube_contexts
 
@@ -515,8 +521,14 @@ def _default_expect_paths(ioc_file: str) -> Sequence[str]:
     except (OSError, ValueError):
         contexts = []
     if contexts:
+        if generate_code_dir:
+            ioc_dir = os.path.dirname(os.path.realpath(ioc_file))
+            return [
+                os.path.join(os.path.relpath(context["project_dir"], ioc_dir), "Inc")
+                for context in contexts
+            ]
         return [os.path.join(context["project_dir"], "Core", "Inc") for context in contexts]
-    return DEFAULT_EXPECT_PATHS
+    return DEFAULT_GENERATE_CODE_EXPECT_PATHS if generate_code_dir else DEFAULT_EXPECT_PATHS
 
 
 def _normalize_expect_paths(base_dir: str, expect_paths: Sequence[str]) -> list[str]:
@@ -532,11 +544,36 @@ def _normalize_expect_paths(base_dir: str, expect_paths: Sequence[str]) -> list[
     return resolved
 
 
+def _expected_command_prefix(script_line: str) -> str:
+    """提取脚本行对应的 JSON `command` 前缀，便于逐条校验 `-sj` 输出顺序。
+    Extract the expected JSON `command` prefix for a script line to verify `-sj` ordering.
+    """
+    if script_line.startswith("config load"):
+        return "config load"
+    if script_line.startswith("project generate"):
+        return "project generate"
+    if script_line.startswith("generate code"):
+        return "generate code"
+    if script_line.startswith("swmgr "):
+        parts = script_line.split(maxsplit=2)
+        if len(parts) >= 2:
+            return f"{parts[0]} {parts[1]}"
+    return script_line
+
+
+def _command_matches(actual_command: str, script_line: str) -> bool:
+    """判断实际 JSON `command` 字段是否与脚本行的命令前缀一致。
+    Return True when an emitted JSON `command` matches the expected script line prefix.
+    """
+    prefix = _expected_command_prefix(script_line)
+    return actual_command == prefix or actual_command.startswith(prefix + " ")
+
+
 def _check_script_json_results(script_text: str, stdout_text: str) -> None:
-    """解析 STM32CubeMX `-sj` 输出中的逐命令 JSON 与末尾 `status`，任一命令失败、脚本未完成或
-    `generationStatus == "failure"` 时抛出 RuntimeError。
+    """解析 STM32CubeMX `-sj` 输出中的逐命令 JSON 与末尾 `status`，任一命令失败、命令序列或
+    数量不匹配，或 `generationStatus == "failure"` 时抛出 RuntimeError。
     Parse per-command JSON objects and the trailing `status` object from CubeMX `-sj` stdout;
-    raise RuntimeError when any command fails, execution stops early, or generation fails.
+    raise RuntimeError when any command fails, the JSON sequence/count mismatches, or generation fails.
     """
     commands = [line.strip() for line in script_text.splitlines() if line.strip()]
     commands = [command for command in commands if command != "exit"]
@@ -594,9 +631,40 @@ def _check_script_json_results(script_text: str, stdout_text: str) -> None:
             + "\n"
             + _tail_text(stdout_text, 15)
         )
+    if len(records) > len(commands):
+        raise RuntimeError(
+            tr(
+                f"STM32CubeMX returned unexpected extra JSON records ({len(records)}/{len(commands)})",
+                f"STM32CubeMX 返回了多余的 JSON 命令记录（{len(records)}/{len(commands)}）",
+            )
+            + "\n"
+            + _tail_text(stdout_text, 15)
+        )
 
-    status_record = next((r for r in reversed(records) if r.get("command") == "status"), None)
-    if status_record is not None:
+    for index, (script_line, record) in enumerate(zip(commands, records, strict=True), start=1):
+        actual_command = str(record.get("command") or "")
+        if not _command_matches(actual_command, script_line):
+            expected_prefix = _expected_command_prefix(script_line)
+            raise RuntimeError(
+                tr(
+                    f"STM32CubeMX JSON command mismatch at step {index}: "
+                    f"expected '{expected_prefix}', got '{actual_command}'",
+                    f"STM32CubeMX 第 {index} 步 JSON 命令不匹配：预期 '{expected_prefix}'，"
+                    f"实际 '{actual_command}'",
+                )
+                + "\n"
+                + _tail_text(stdout_text, 15)
+            )
+
+    if "status" in commands:
+        status_record = next((r for r in reversed(records) if r.get("command") == "status"), None)
+        if status_record is None:
+            raise RuntimeError(
+                tr(
+                    "STM32CubeMX did not return a status JSON record",
+                    "STM32CubeMX 未返回 status JSON 记录",
+                )
+            )
         status_data = (
             status_record.get("data") if isinstance(status_record.get("data"), dict) else {}
         )
@@ -643,10 +711,14 @@ def generate_cubemx_project(
     Args:
         launch_mode: auto、direct 或 java，含义见 build_cubemx_command。
             auto, direct or java, as described in build_cubemx_command.
-        generate_code_dir: 给出时脚本执行 generate code <目录>，相对 expect_paths 也以此目录为基准。
-            When given, runs `generate code <dir>` and resolves relative `expect_paths` against it.
-        expect_paths: 生成后必须存在的路径；None 时为默认路径。
-            Paths that must exist after generation; defaults to Core/Inc and Drivers.
+        generate_code_dir: 给出时脚本执行 `generate code <目录>`（向目标目录输出 Inc/ 和 Src/），
+            相对 expect_paths 也以此目录为基准。
+            When given, runs `generate code <dir>` (which emits `Inc/` and `Src/`) and resolves
+            relative `expect_paths` against it.
+        expect_paths: 生成后必须存在的路径；None 时为默认路径（`project generate` 为 Core/Inc 和
+            Drivers 或多核各核 Core/Inc，`generate code` 为 Inc 和 Src 或多核相对 Inc）。
+            Paths that must exist after generation; defaults to Core/Inc and Drivers (or each
+            core's Core/Inc) for `project generate`, or Inc and Src for `generate code`.
         script_path, keep_script: 脚本位置，见 _prepare_script_path；默认用运行后删除的临时文件。
             Where the script goes, see _prepare_script_path; deleted after the run by default.
         silent: 为兼容保留（`-sj` 模式始终为机器可读 JSON 输出，不再传 `-s`）。
@@ -699,57 +771,58 @@ def generate_cubemx_project(
             java_cmd=java_cmd,
             silent=silent,
         )
-    except Exception:
-        if should_cleanup_script:
-            with contextlib.suppress(OSError):
-                os.remove(actual_script_path)
-        raise
+        script_text = build_cubemx_script(ioc_path, generate_code_dir, download=download)
+        _write_text_file(actual_script_path, script_text)
 
-    script_text = build_cubemx_script(ioc_path, generate_code_dir, download=download)
-    _write_text_file(actual_script_path, script_text)
-
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
-        _write_text_file(os.path.join(log_dir, "cubemx_generate.txt"), script_text)
-    command_line = _shell_join(command)
-    LOGGER.info(tr(f"Running CubeMX command: {command_line}", f"运行 CubeMX 命令：{command_line}"))
-
-    stdout_lines: list[str] = []
-    stderr_lines: list[str] = []
-
-    with contextlib.ExitStack() as logs:
-        stdout_handle = None
-        stderr_handle = None
         if log_dir:
-            stdout_handle = logs.enter_context(
-                open(
-                    os.path.join(log_dir, "cubemx_stdout.log"), "w", encoding="utf-8", newline="\n"
-                )
-            )
-            stderr_handle = logs.enter_context(
-                open(
-                    os.path.join(log_dir, "cubemx_stderr.log"), "w", encoding="utf-8", newline="\n"
-                )
-            )
-            _write_text_file(
-                os.path.join(log_dir, "cubemx_command.txt"), _shell_join(command) + "\n"
-            )
+            os.makedirs(log_dir, exist_ok=True)
+            _write_text_file(os.path.join(log_dir, "cubemx_generate.txt"), script_text)
+        command_line = _shell_join(command)
+        LOGGER.info(
+            tr(f"Running CubeMX command: {command_line}", f"运行 CubeMX 命令：{command_line}")
+        )
 
-        def consume_stream(stream, sink: list[str], handle) -> None:
-            """逐行读取子进程的输出流存入 sink，给出 handle 时同时写入日志文件；读完后关闭流。
-            Read a child process stream line by line into sink, also writing each line to handle
-            when given; the stream is closed at the end.
-            """
-            try:
-                for line in iter(stream.readline, ""):
-                    sink.append(line)
-                    if handle is not None:
-                        handle.write(line)
-                        handle.flush()
-            finally:
-                stream.close()
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
 
-        try:
+        with contextlib.ExitStack() as logs:
+            stdout_handle = None
+            stderr_handle = None
+            if log_dir:
+                stdout_handle = logs.enter_context(
+                    open(
+                        os.path.join(log_dir, "cubemx_stdout.log"),
+                        "w",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                )
+                stderr_handle = logs.enter_context(
+                    open(
+                        os.path.join(log_dir, "cubemx_stderr.log"),
+                        "w",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                )
+                _write_text_file(
+                    os.path.join(log_dir, "cubemx_command.txt"), _shell_join(command) + "\n"
+                )
+
+            def consume_stream(stream, sink: list[str], handle) -> None:
+                """逐行读取子进程的输出流存入 sink，给出 handle 时同时写入日志文件；读完后关闭流。
+                Read a child process stream line by line into sink, also writing each line to
+                handle when given; the stream is closed at the end.
+                """
+                try:
+                    for line in iter(stream.readline, ""):
+                        sink.append(line)
+                        if handle is not None:
+                            handle.write(line)
+                            handle.flush()
+                finally:
+                    stream.close()
+
             popen_kwargs = {}
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
@@ -769,52 +842,51 @@ def generate_cubemx_project(
                 shell=False,
                 **popen_kwargs,
             )
-        except Exception:
-            if should_cleanup_script:
-                with contextlib.suppress(OSError):
-                    os.remove(actual_script_path)
-            raise
 
-        stdout_thread = threading.Thread(
-            target=consume_stream, args=(process.stdout, stdout_lines, stdout_handle), daemon=True
-        )
-        stderr_thread = threading.Thread(
-            target=consume_stream, args=(process.stderr, stderr_lines, stderr_handle), daemon=True
-        )
-        stdout_thread.start()
-        stderr_thread.start()
-
-        timeout_error: TimeoutError | None = None
-        try:
-            returncode = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _terminate_process_tree(process)
-            returncode = process.wait(timeout=5)
-            timeout_error = TimeoutError(
-                tr(
-                    f"STM32CubeMX timed out after {timeout} seconds",
-                    f"STM32CubeMX 运行超过 {timeout} 秒，已超时",
-                )
+            stdout_thread = threading.Thread(
+                target=consume_stream,
+                args=(process.stdout, stdout_lines, stdout_handle),
+                daemon=True,
             )
+            stderr_thread = threading.Thread(
+                target=consume_stream,
+                args=(process.stderr, stderr_lines, stderr_handle),
+                daemon=True,
+            )
+            stdout_thread.start()
+            stderr_thread.start()
 
-        stdout_thread.join(timeout=2.0)
-        stderr_thread.join(timeout=2.0)
+            timeout_error: TimeoutError | None = None
+            try:
+                returncode = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(process)
+                returncode = process.wait(timeout=5)
+                timeout_error = TimeoutError(
+                    tr(
+                        f"STM32CubeMX timed out after {timeout} seconds",
+                        f"STM32CubeMX 运行超过 {timeout} 秒，已超时",
+                    )
+                )
 
-        stdout_text = "".join(stdout_lines)
-        stderr_text = "".join(stderr_lines)
+            stdout_thread.join(timeout=2.0)
+            stderr_thread.join(timeout=2.0)
 
-    result = CubeMXRunResult(
-        command=command,
-        script_path=actual_script_path,
-        stdout=stdout_text,
-        stderr=stderr_text,
-        returncode=returncode,
-        log_dir=os.path.abspath(log_dir) if log_dir else "",
-    )
+            stdout_text = "".join(stdout_lines)
+            stderr_text = "".join(stderr_lines)
 
-    if should_cleanup_script:
-        with contextlib.suppress(OSError):
-            os.remove(actual_script_path)
+        result = CubeMXRunResult(
+            command=command,
+            script_path=actual_script_path,
+            stdout=stdout_text,
+            stderr=stderr_text,
+            returncode=returncode,
+            log_dir=os.path.abspath(log_dir) if log_dir else "",
+        )
+    finally:
+        if should_cleanup_script:
+            with contextlib.suppress(OSError):
+                os.remove(actual_script_path)
 
     if timeout_error is not None:
         raise timeout_error
@@ -834,7 +906,9 @@ def generate_cubemx_project(
     _check_script_json_results(script_text, stdout_text)
 
     effective_expect_paths = (
-        _default_expect_paths(ioc_path) if expect_paths is None else expect_paths
+        _default_expect_paths(ioc_path, generate_code_dir=generate_code_dir)
+        if expect_paths is None
+        else expect_paths
     )
     expect_base_dir = os.path.abspath(generate_code_dir) if generate_code_dir else project_dir
     missing_paths = [
