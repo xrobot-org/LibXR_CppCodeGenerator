@@ -214,9 +214,9 @@ def _cubemx_cfg(prog: str, argv: list[str]) -> None:
 
 def _cubemx_generate(prog: str, argv: list[str]) -> None:
     """xr_cubemx_generate：-d 必须给出；没有 --ioc 时用按文件名排序的第一个 .ioc；
-    --auto-confirm 确认迁移、下载和许可协议（即 --firmware migrate --download）。
+    --auto-confirm 通过 swmgr 自动安装缺少的固件包（即 --download）。
     xr_cubemx_generate: -d is required; without --ioc, the first .ioc by file name is used;
-    --auto-confirm confirms migration, downloads and licenses (--firmware migrate --download).
+    --auto-confirm installs missing firmware packages automatically via swmgr (--download).
     """
     parser = _parser(
         prog,
@@ -268,8 +268,10 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
         action="append",
         default=None,
         help=tr(
-            "Path that must exist after generation (default: Core/Inc and Drivers)",
-            "生成后必须存在的路径（默认：Core/Inc 和 Drivers）",
+            "Path that must exist after generation (default: Core/Inc and Drivers, or Inc and "
+            "Src with --generate-code-dir)",
+            "生成后必须存在的路径（默认：Core/Inc 和 Drivers；配合 --generate-code-dir 时为 "
+            "Inc 和 Src）",
         ),
     )
     parser.add_argument(
@@ -299,7 +301,10 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
     parser.add_argument(
         "--silent",
         action="store_true",
-        help=tr("Pass -s to STM32CubeMX", "向 STM32CubeMX 传入 -s"),
+        help=tr(
+            "Kept for compatibility; STM32CubeMX runs in -sj mode without -s",
+            "仅作兼容保留；STM32CubeMX 始终以 -sj 模式运行，不再传入 -s",
+        ),
     )
     parser.add_argument(
         "--auto-confirm",

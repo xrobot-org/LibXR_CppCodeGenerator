@@ -845,8 +845,9 @@ def _add_stm32_cubemx_gen(commands) -> None:
         default=None,
         help=tr(
             "path that must exist after generation; may be repeated (default: Core/Inc and "
-            "Drivers)",
-            "生成后必须存在的路径，可重复给出（默认：Core/Inc 和 Drivers）",
+            "Drivers, or Inc and Src with --generate-code-dir)",
+            "生成后必须存在的路径，可重复给出（默认：Core/Inc 和 Drivers；配合 "
+            "--generate-code-dir 时为 Inc 和 Src）",
         ),
     )
     parser.add_argument(

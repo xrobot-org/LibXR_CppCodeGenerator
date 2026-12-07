@@ -506,15 +506,45 @@ def _prepare_script_path(project_dir: str, script_path: str, keep_script: bool) 
     return name, True
 
 
+def _simple_cortex_m_folder(context: dict) -> str:
+    """从简单 Cortex-M 上下文（如 CORTEXM7、CORTEXM0PLUS）推导 CubeMX 子目录名（CM7、CM0PLUS）。
+    Derive CubeMX's core subfolder name (e.g. CM7, CM0PLUS) from a simple Cortex-M context.
+    """
+    return f"CM{context['normalized'][len('CORTEXM') :]}"
+
+
+def _relative_context_subdir(ioc_file: str, context: dict) -> str:
+    """按 .ioc 所在工程根目录（与 select_cube_contexts 一致）计算子工程相对目录；若符号链接
+    导致跨盘或越出工程根，则退回规范核名目录，绝不越出 --generate-code-dir。
+    Resolve a multicore subproject path relative to the .ioc project root (matching
+    select_cube_contexts); fall back to its canonical core folder if a symlink crosses drives
+    or escapes the root so expectation paths never escape --generate-code-dir.
+    """
+    project_root = os.path.realpath(os.path.dirname(os.path.abspath(ioc_file)))
+    subproject = os.path.realpath(context["project_dir"])
+    try:
+        if os.path.commonpath([project_root, subproject]) == project_root:
+            return os.path.relpath(subproject, project_root)
+    except ValueError:
+        pass
+    return _simple_cortex_m_folder(context)
+
+
 def _default_expect_paths(ioc_file: str, *, generate_code_dir: str = "") -> Sequence[str]:
     """默认的生成结果检查路径：未指定 generate_code_dir 时（project generate），单核为根目录
     的 Core/Inc 和 Drivers，多核为各核子工程的 Core/Inc；指定 generate_code_dir 时
-    （generate code），单核为目标目录下的 Inc 和 Src，多核为相对于 .ioc 目录的各核 Inc。
+    （generate code），单核为目标目录下的 Inc 和 Src，多核（含尚无 .mxproject 的首次生成）
+    为相对于目标目录的各核 Inc。
     The default paths generation must produce: for `project generate`, Core/Inc and Drivers on
     single-core or every core's Core/Inc on multicore; for `generate code <dir>`, Inc and Src on
-    single-core or every core's relative Inc path on multicore.
+    single-core or every core's relative Inc path (including first-time generation without
+    `.mxproject`) on multicore.
     """
-    from libxr.config_cubemx_project import select_cube_contexts
+    from libxr.config_cubemx_project import (
+        _is_simple_cortex_m_context,
+        detect_cube_contexts,
+        select_cube_contexts,
+    )
 
     try:
         contexts = select_cube_contexts(ioc_file)
@@ -522,13 +552,24 @@ def _default_expect_paths(ioc_file: str, *, generate_code_dir: str = "") -> Sequ
         contexts = []
     if contexts:
         if generate_code_dir:
-            ioc_dir = os.path.dirname(os.path.realpath(ioc_file))
             return [
-                os.path.join(os.path.relpath(context["project_dir"], ioc_dir), "Inc")
+                os.path.join(_relative_context_subdir(ioc_file, context), "Inc")
                 for context in contexts
             ]
         return [os.path.join(context["project_dir"], "Core", "Inc") for context in contexts]
-    return DEFAULT_GENERATE_CODE_EXPECT_PATHS if generate_code_dir else DEFAULT_EXPECT_PATHS
+    if generate_code_dir:
+        try:
+            raw_contexts = detect_cube_contexts(ioc_file)
+        except (OSError, ValueError):
+            raw_contexts = []
+        if len(raw_contexts) >= 2 and all(
+            _is_simple_cortex_m_context(context) for context in raw_contexts
+        ):
+            return [
+                os.path.join(_simple_cortex_m_folder(context), "Inc") for context in raw_contexts
+            ]
+        return DEFAULT_GENERATE_CODE_EXPECT_PATHS
+    return DEFAULT_EXPECT_PATHS
 
 
 def _normalize_expect_paths(base_dir: str, expect_paths: Sequence[str]) -> list[str]:
@@ -673,7 +714,9 @@ def _check_script_json_results(script_text: str, stdout_text: str) -> None:
             if isinstance(status_data.get("lastGeneration"), dict)
             else {}
         )
-        if status_data.get("generationStatus") == "failure" or last_gen.get("result") == "failure":
+        gen_status = status_data.get("generationStatus")
+        last_result = last_gen.get("result")
+        if gen_status == "failure" or last_result == "failure":
             gen_msg = str(last_gen.get("message") or "")
             raise RuntimeError(
                 tr(
@@ -684,6 +727,28 @@ def _check_script_json_results(script_text: str, stdout_text: str) -> None:
                 else tr(
                     "STM32CubeMX reported generationStatus=failure",
                     "STM32CubeMX 返回 generationStatus=failure",
+                )
+            )
+        expected_gen = next(
+            (
+                _expected_command_prefix(c)
+                for c in commands
+                if c.startswith(("project generate", "generate code"))
+            ),
+            None,
+        )
+        last_cmd = last_gen.get("command")
+        if (
+            gen_status not in ("success", "warning")
+            or last_result not in ("success", "warning")
+            or (expected_gen is not None and last_cmd != expected_gen)
+        ):
+            raise RuntimeError(
+                tr(
+                    "STM32CubeMX status did not confirm generation success "
+                    f"(generationStatus={gen_status!r}, lastGeneration={last_gen!r})",
+                    "STM32CubeMX 的 status 未确认生成成功"
+                    f"（generationStatus={gen_status!r}, lastGeneration={last_gen!r}）",
                 )
             )
 
