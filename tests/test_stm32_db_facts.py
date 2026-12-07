@@ -492,7 +492,9 @@ class BuildStm32DbFactsScript(unittest.TestCase):
                     linked_mod = importlib.util.module_from_spec(spec)
                     assert spec.loader is not None
                     spec.loader.exec_module(linked_mod)
-                    real_target = Path(facts.__file__).resolve()
+                    real_target = (
+                        script_src.parents[1] / "src" / "libxr" / "stm32_db_facts.py"
+                    ).resolve()
                     self.assertEqual(Path(linked_mod.DEFAULT_TARGET).resolve(), real_target)
                     before_bytes = real_target.read_bytes()
                     with self.assertRaises(ValueError):
