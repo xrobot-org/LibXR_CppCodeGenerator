@@ -39,6 +39,7 @@ from libxr.stm32_db_facts import (
     OTG_ULPI_MODES,
     exti_scheme,
     fsdev_part_override_irqs,
+    port_gpio_ports,
 )
 
 # --------------------------
@@ -938,13 +939,24 @@ def _get_exti_irq(
 
     scheme = exti_scheme(mcu_family, mcu_type, context)
     if scheme == "port_gpio":
-        mcu_label = mcu_family or mcu_type
+        mcu_label = mcu_type or mcu_family
+        allowed_ports = port_gpio_ports(mcu_family, mcu_type)
+        port_upper = port.upper()
+        port_letter = port_upper[1] if len(port_upper) >= 2 and port_upper[0] == "P" else ""
+        if port_letter in allowed_ports:
+            return f"GPIO{port_letter}_IRQn"
+        if allowed_ports:
+            allowed_str = "/".join(f"GPIO{p}_IRQn" for p in allowed_ports)
+            raise LibXRConfigError(
+                tr(
+                    f"{mcu_label} port EXTI only supports {allowed_str}, got {port}",
+                    f"{mcu_label} 的端口 EXTI 仅支持 {allowed_str}，实际收到 {port}",
+                )
+            )
         raise LibXRConfigError(
             tr(
-                f"{mcu_label} GPIO EXTI uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
-                "uint16_t) and conflicts with current LibXR stm32_gpio.cpp",
-                f"{mcu_label} 的 GPIO EXTI 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
-                "uint16_t)，与当前 LibXR stm32_gpio.cpp 冲突",
+                f"No port EXTI IRQs recorded for {mcu_label} (got {port})",
+                f"未找到 {mcu_label} 的端口 EXTI 中断定义（收到 {port}）",
             )
         )
     if scheme == "shared_0_1_2_3_4_15":
@@ -1791,6 +1803,8 @@ _NO_DCACHE_FAMILIES = frozenset(
         "STM32WB0",
         "STM32WBA",
         "STM32WL",
+        "STM32WL3",
+        "STM32WL4",
     }
 )
 # Cortex-M7 和 Cortex-M55 的数据 cache 行固定为 32 字节（CMSIS 的 __SCB_DCACHE_LINE_SIZE）。
@@ -4205,21 +4219,6 @@ def generate_full_code(
     if use_xrobot:
         reject_user_xrobot_main(existing_code)
         existing_code = _without_default_loop(existing_code)
-    mcu_info = project_data.get("Mcu", {})
-    mcu_family = mcu_info.get("Family") or ""
-    mcu_type = mcu_info.get("Type") or ""
-    if (mcu_family or mcu_type) and (
-        exti_scheme(mcu_family, mcu_type, mcu_info.get("Context") or "") == "port_gpio"
-    ):
-        mcu_label = mcu_family or mcu_type
-        raise LibXRConfigError(
-            tr(
-                f"{mcu_label} HAL uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t) "
-                "and conflicts with current LibXR stm32_gpio.cpp",
-                f"{mcu_label} 的 HAL 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t)，"
-                "与当前 LibXR stm32_gpio.cpp 冲突",
-            )
-        )
     _default_usb_enables(project_data.get("Peripherals", {}))
     # DMA 缓冲区先登记，外设对象才能按缓冲区的存储方式引用它们。
     # The DMA buffers are registered first, so that the peripheral objects can refer to them

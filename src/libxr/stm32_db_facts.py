@@ -59,6 +59,14 @@ EXTI_SCHEME_PART_OVERRIDES: MappingProxyType[str, str] = MappingProxyType(
     }
 )
 
+PORT_GPIO_PORTS_BY_FAMILY: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "STM32WB0": ("A", "B"),
+        "STM32WL3": ("A", "B"),
+        "STM32WL4": ("A", "B", "C", "D"),
+    }
+)
+
 
 def _normalize_exti_context(context: str) -> str:
     """把调用方传入的核上下文（如 CortexM0+、CM0+、CM0PLUS）归一化为 CORTEXM0PLUS。
@@ -70,17 +78,26 @@ def _normalize_exti_context(context: str) -> str:
     return cleaned
 
 
+def _resolve_exti_family(mcu_family: str, mcu_type: str = "") -> str:
+    """结合型号前缀收窄宽泛或缺失的系列名（如 STM32WL + STM32WL4* -> STM32WL4）。
+    Resolve/narrow a missing or broad MCU family from known EXTI family prefixes in `mcu_type`.
+    """
+    family = mcu_family.upper()
+    part = mcu_type.upper()
+    if part:
+        for fam in sorted(EXTI_SCHEME_BY_FAMILY, key=lambda f: (-len(f), f)):
+            if part.startswith(fam) and (not family or len(fam) > len(family)):
+                family = fam
+                break
+    return family
+
+
 def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:
     """按上下文、型号前缀和系列查表返回 EXTI 向量分组规则。
     Look up the EXTI vector grouping scheme by context, part prefix, and MCU family.
     """
-    family = mcu_family.upper()
+    family = _resolve_exti_family(mcu_family, mcu_type)
     part = mcu_type.upper()
-    if not family and part:
-        for fam in sorted(EXTI_SCHEME_BY_FAMILY, key=lambda f: (-len(f), f)):
-            if part.startswith(fam):
-                family = fam
-                break
     if context:
         norm_ctx = _normalize_exti_context(context)
         if (family, norm_ctx) in EXTI_SCHEME_BY_FAMILY_CONTEXT:
@@ -94,6 +111,19 @@ def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:
         if scheme == "port_gpio" and family.startswith(fam):
             return scheme
     return "split_5_9_10_15"
+
+
+def port_gpio_ports(mcu_family: str, mcu_type: str = "") -> tuple[str, ...]:
+    """按系列与型号前缀返回 `port_gpio` 家族支持端口级 EXTI 中断的端口字母元组。
+    Return the tuple of GPIO port letters with port-level EXTI IRQs for a `port_gpio` MCU.
+    """
+    family = _resolve_exti_family(mcu_family, mcu_type)
+    if family in PORT_GPIO_PORTS_BY_FAMILY:
+        return PORT_GPIO_PORTS_BY_FAMILY[family]
+    for fam, ports in PORT_GPIO_PORTS_BY_FAMILY.items():
+        if family.startswith(fam):
+            return ports
+    return ()
 
 
 # 2. USB (FSDEV / USB_DRD_FS / OTG) 窄事实表

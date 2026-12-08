@@ -55,12 +55,35 @@ class Stm32DbFactsTables(unittest.TestCase):
         self.assertEqual(
             facts.exti_scheme("", "STM32WL55JCI6", "CortexM0Plus"), "grouped_1_0_3_2_15_4"
         )
-        # port_gpio 家族统一识别（WB0/WL3/WL4），但因 ST HAL 使用双参回调，代码生成阶段显式拦截
-        for fam in ("STM32WB0", "STM32WL3", "STM32WL4"):
+        # port_gpio 家族（WB0/WL3/WL4）由 db 事实表给出允许端口（WB0/WL3: A..B，WL4: A..D）
+        self.assertEqual(facts.PORT_GPIO_PORTS_BY_FAMILY["STM32WB0"], ("A", "B"))
+        self.assertEqual(facts.PORT_GPIO_PORTS_BY_FAMILY["STM32WL3"], ("A", "B"))
+        self.assertEqual(facts.PORT_GPIO_PORTS_BY_FAMILY["STM32WL4"], ("A", "B", "C", "D"))
+        self.assertEqual(facts.port_gpio_ports("STM32WL", "STM32WL43CCVx"), ("A", "B", "C", "D"))
+        self.assertEqual(facts.port_gpio_ports("", "STM32WB09KEVx"), ("A", "B"))
+
+        for fam in ("STM32WB0", "STM32WL3"):
             self.assertEqual(facts.exti_scheme(fam), "port_gpio")
-            with self.assertRaises(gen.LibXRConfigError) as ctx:
-                gen._get_exti_irq(0, "PA0", True, fam)
-            self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
+            self.assertEqual(gen._get_exti_irq(0, "PA0", True, fam), "GPIOA_IRQn")
+            self.assertEqual(gen._get_exti_irq(0, "pa0", True, fam), "GPIOA_IRQn")
+            self.assertEqual(gen._get_exti_irq(15, "PB15", True, fam), "GPIOB_IRQn")
+            with self.assertRaises(gen.LibXRConfigError):
+                gen._get_exti_irq(0, "PC0", True, fam)
+
+        self.assertEqual(facts.exti_scheme("STM32WL4"), "port_gpio")
+        for port, expected_irq in (
+            ("PA0", "GPIOA_IRQn"),
+            ("PB1", "GPIOB_IRQn"),
+            ("PC2", "GPIOC_IRQn"),
+            ("PD3", "GPIOD_IRQn"),
+        ):
+            self.assertEqual(
+                gen._get_exti_irq(int(port[2:]), port, True, "STM32WL4"),
+                expected_irq,
+            )
+        with self.assertRaises(gen.LibXRConfigError):
+            gen._get_exti_irq(0, "PE0", True, "STM32WL4")
+
         for mcu_cfg in (
             {"Family": "STM32WB0", "Type": "STM32WB09KEVx"},
             {"Family": "STM32WL3", "Type": "STM32WL33KCVx"},
@@ -69,21 +92,52 @@ class Stm32DbFactsTables(unittest.TestCase):
         ):
             gen.reset_settings()
             gen.initialize_registry(False)
-            with self.assertRaises(gen.LibXRConfigError) as ctx:
-                gen.generate_full_code({"Mcu": mcu_cfg, "Peripherals": {}}, False, "")
-            self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
-        self.assertIn("STM32WB09KEVx", str(ctx.exception))
-        # 仅提供 Mcu.Type 省略 Mcu.Family 时，GPIO 声明路径也必须按型号识别 port_gpio 并拦截
+            code = gen.generate_full_code({"Mcu": mcu_cfg, "Peripherals": {}}, False, "")
+            self.assertIn("app_main", code)
+
+        # 仅提供 Mcu.Type 省略 Mcu.Family 时，GPIO 声明路径也能按型号识别 port_gpio 并生成端口 IRQ
         gen.reset_settings()
         gen.initialize_registry(False)
+        _, wb0_args = gen.generate_gpio_declaration(
+            "PA5",
+            {"GPXTI": True},
+            {"Mcu": {"Type": "STM32WB09KEVx"}},
+        )
+        self.assertIn("GPIOA_IRQn", wb0_args)
+
+        gen.reset_settings()
+        gen.initialize_registry(False)
+        _, wl4_args = gen.generate_gpio_declaration(
+            "PD3",
+            {"GPXTI": True},
+            {"Mcu": {"Type": "STM32WL43CCVx"}},
+        )
+        self.assertIn("GPIOD_IRQn", wl4_args)
+
+        # Mcu.Family 为宽泛系列（如 STM32WL/STM32WB）时，更具体的 port_gpio 型号前缀仍需覆盖生效
+        self.assertEqual(facts.exti_scheme("STM32WL", "STM32WL43CCVx"), "port_gpio")
+        self.assertEqual(facts.exti_scheme("STM32WL", "STM32WL33KCVx"), "port_gpio")
+        self.assertEqual(facts.exti_scheme("STM32WB", "STM32WB09KEVx"), "port_gpio")
+        self.assertEqual(
+            gen._get_exti_irq(3, "PD3", True, "STM32WL", "STM32WL43CCVx"),
+            "GPIOD_IRQn",
+        )
+        gen.reset_settings()
+        gen.initialize_registry(False)
+        _, wl4_broad_args = gen.generate_gpio_declaration(
+            "PD3",
+            {"GPXTI": True},
+            {"Mcu": {"Family": "STM32WL", "Type": "STM32WL43CCVx"}},
+        )
+        self.assertIn("GPIOD_IRQn", wl4_broad_args)
         with self.assertRaises(gen.LibXRConfigError) as ctx:
-            gen.generate_gpio_declaration(
-                "PA5",
-                {"GPXTI": True},
-                {"Mcu": {"Type": "STM32WB09KEVx"}},
-            )
-        self.assertIn("HAL_GPIO_EXTI_Callback", str(ctx.exception))
-        self.assertIn("STM32WB09KEVx", str(ctx.exception))
+            gen._get_exti_irq(0, "PE0", True, "STM32WL", "STM32WL43CCVx")
+        self.assertIn("STM32WL43CCVx", str(ctx.exception))
+
+        # STM32WL3（M0+）与 STM32WL4（M33，仅有 ICACHE、无 L1 D-Cache）不应触发未知 D-Cache 告警
+        for no_dcache_fam in ("STM32WL3", "STM32WL4"):
+            with self.assertNoLogs(level="WARNING"):
+                self.assertEqual(gen._dcache_line_size({"Mcu": {"Family": no_dcache_fam}}), 0)
         # exti_scheme 重叠型号前缀按最长前缀优先匹配，即使短前缀插在前面也不误匹配
         with mock.patch.object(
             facts,
@@ -97,6 +151,7 @@ class Stm32DbFactsTables(unittest.TestCase):
             facts.EXTI_SCHEME_BY_FAMILY,
             facts.EXTI_SCHEME_BY_FAMILY_CONTEXT,
             facts.EXTI_SCHEME_PART_OVERRIDES,
+            facts.PORT_GPIO_PORTS_BY_FAMILY,
             facts.FSDEV_IRQ_BY_FAMILY,
             facts.FSDEV_IRQ_PART_OVERRIDES,
             facts.FSDEV_IRQ_REMAP_OVERRIDES,
@@ -468,6 +523,7 @@ class BuildStm32DbFactsScript(unittest.TestCase):
                 "exti_scheme_by_family": dict(facts.EXTI_SCHEME_BY_FAMILY),
                 "exti_scheme_by_family_context": dict(facts.EXTI_SCHEME_BY_FAMILY_CONTEXT),
                 "exti_scheme_part_overrides": dict(facts.EXTI_SCHEME_PART_OVERRIDES),
+                "port_gpio_ports_by_family": dict(facts.PORT_GPIO_PORTS_BY_FAMILY),
                 "usb_drd_families": tuple(facts.USB_DRD_FAMILIES),
                 "fsdev_irq_by_family": dict(facts.FSDEV_IRQ_BY_FAMILY),
                 "fsdev_irq_part_overrides": dict(facts.FSDEV_IRQ_PART_OVERRIDES),
