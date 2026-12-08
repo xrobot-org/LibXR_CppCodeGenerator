@@ -22,7 +22,6 @@ dependencies = [
     "packaging",
     "ruamel.yaml>=0.17.21",
     "xr-syntax==0.3.0",
-    "python-xlib; sys_platform == 'linux'"
 ]
 
 [project.urls]

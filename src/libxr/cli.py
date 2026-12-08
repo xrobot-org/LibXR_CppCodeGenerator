@@ -786,8 +786,8 @@ def _add_stm32_cubemx_gen(commands) -> None:
         commands,
         "cubemx-gen",
         tr(
-            "run STM32CubeMX in script mode to generate the project",
-            "以脚本模式运行 STM32CubeMX 生成工程",
+            "run STM32CubeMX (>= 6.19.0) in script mode to generate the project",
+            "以脚本模式运行 STM32CubeMX（>= 6.19.0）生成工程",
         ),
         cmd_stm32_cubemx_gen,
     )
@@ -845,8 +845,10 @@ def _add_stm32_cubemx_gen(commands) -> None:
         default=None,
         help=tr(
             "path that must exist after generation; may be repeated (default: Core/Inc and "
-            "Drivers)",
-            "生成后必须存在的路径，可重复给出（默认：Core/Inc 和 Drivers）",
+            "Drivers for single-core or each core's Core/Inc for multicore; with "
+            "--generate-code-dir, Inc and Src for single-core or each core's Inc)",
+            "生成后必须存在的路径，可重复给出（单核默认 Core/Inc 和 Drivers，多核检查各核 "
+            "Core/Inc；配合 --generate-code-dir 时单核为 Inc 和 Src，多核检查各核 Inc）",
         ),
     )
     parser.add_argument(
@@ -876,26 +878,26 @@ def _add_stm32_cubemx_gen(commands) -> None:
     parser.add_argument(
         "--silent",
         action="store_true",
-        help=tr("pass -s to STM32CubeMX", "向 STM32CubeMX 传入 -s"),
+        help=tr(
+            "kept for compatibility; STM32CubeMX now runs in -sj (--script-json) mode",
+            "保留兼容性；STM32CubeMX 现固定以 -sj（--script-json）模式运行",
+        ),
     )
     parser.add_argument(
         "--firmware",
         choices=("keep", "migrate"),
         default=None,
         help=tr(
-            "answer when the project was saved by another STM32CubeMX version: keep its "
-            "firmware package (Continue) or migrate the project (default: stop)",
-            "工程由另一版本的 STM32CubeMX 保存时的回答：keep 沿用它的固件包（Continue），"
-            "migrate 迁移工程（默认：停止）",
+            "kept for compatibility with legacy dialog invocations",
+            "保留兼容性（旧版弹窗处理参数）",
         ),
     )
     parser.add_argument(
         "--download",
         action="store_true",
         help=tr(
-            "let STM32CubeMX download a missing firmware package and accept its license "
-            "(default: stop)",
-            "允许 STM32CubeMX 下载缺少的固件包并接受其许可协议（默认：停止）",
+            "install the firmware package declared in .ioc via CubeMX swmgr before generating",
+            "生成前先通过 CubeMX swmgr 自动安装 .ioc 声明的固件包并接受许可协议",
         ),
     )
     parser.add_argument(

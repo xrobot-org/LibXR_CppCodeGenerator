@@ -1,8 +1,10 @@
-"""libxr stm32 cubemx-gen（libxr.cubemx_generator）：命令组装，用 Python 写的假 STM32CubeMX
-运行（成功、失败的脚本命令、缺少输出、非零退出码、超时），以及对话框的回答规则。
-libxr stm32 cubemx-gen (libxr.cubemx_generator): command building, runs with a fake STM32CubeMX
-written in Python (success, a failed script command, missing output, a non-zero exit code, a
-timeout), and the rules that answer dialogs.
+"""libxr stm32 cubemx-gen（libxr.cubemx_generator）：命令行组装、脚本构建，以及用假 STM32CubeMX
+运行 -sj（--script-json）测试（成功、命令 JSON 失败、缺包与 status 失败、--generate-code-dir
+路径检查、缺少输出、非零退出码、超时）。
+libxr stm32 cubemx-gen (libxr.cubemx_generator): command/script building and -sj
+(--script-json) runs with a fake STM32CubeMX in Python (success, JSON command failure,
+missing firmware package / status failure, --generate-code-dir expectation base, missing output,
+non-zero exit code, timeout).
 """
 
 import os
@@ -12,7 +14,6 @@ import sys
 import tempfile
 import textwrap
 import time
-import types
 import unittest
 import zipfile
 from pathlib import Path
@@ -21,29 +22,28 @@ from unittest import mock
 from fixtures import MULTICORE_IOC, MULTICORE_MXPROJECT, TestCase
 
 from libxr.cubemx_generator import (
-    ACCESS_BRIDGE_OPTION,
     DEFAULT_EXPECT_PATHS,
-    FIRMWARE_TITLE,
-    LICENSE_AGREE,
-    WAIT,
-    Dialog,
-    DialogAnswer,
-    DialogStopped,
     _default_expect_paths,
-    _x11_dialog_titles,
-    answer_dialog,
+    _ioc_firmware_package,
     build_cubemx_command,
+    build_cubemx_script,
     generate_cubemx_project,
 )
 
-# 假 CubeMX 像真的一样回显每条脚本命令并打印 OK（exit 打印 Bye bye），按 FAKE_CUBEMX_MODE 行为：
-# ok（默认）为 project generate 脚本创建 Core/Inc 和 Drivers，ko 对 project generate 打印 KO，
-# fail 以 23 退出，no-output 什么都不生成，timeout 启动一个持续写心跳文件的子进程后等待。
-# Like the real one, the fake CubeMX echoes each script command and prints OK (Bye bye for exit),
-# and acts on FAKE_CUBEMX_MODE: ok, the default, creates Core/Inc and Drivers for a project
-# generate script, ko prints KO for project generate, fail exits with 23, no-output creates
-# nothing, and timeout starts a child that keeps writing a heartbeat file, then waits.
+# 假 CubeMX 按真实的 `-sj` 输出每条脚本命令及对应的 JSON 对象（exit 打印 Bye bye）：
+# ok（默认）对 project generate 生成 Core/Inc 和 Drivers，对 generate code <dir> 生成目标
+# 目录下的 Inc 和 Src（若 .ioc 含多核 Mcu.Context 则按 CM7/CM4 等子目录输出）；
+# missing-fw 以退出码 0 模拟 project generate noFirmwareDownload 返回 FIRMWARE_PACKAGE_UNAVAILABLE；
+# status-failure 模拟 commands 全 success 但 status.generationStatus == "failure"；
+# warning 模拟生成命令返回 "result": "warning" 且 lastGeneration.command 带子参数；
+# no-json 模拟旧版 CubeMX 仅输出普通文本而无 JSON 记录；
+# license-prompt 模拟 swmgr install 弹出许可确认事件后从 stdin 读取 yes/no；
+# empty-status 模拟 status 返回空 data={}；
+# incomplete 模拟遗漏末尾 status JSON 输出；
+# duplicate-skip-status 模拟重复输出 config load 且省略 status，使 JSON 总数仍等于命令数；
+# fail 以 23 退出；no-output 不建输出目录；timeout 启动持续写心跳文件的子进程并等待。
 FAKE_CUBEMX = r"""
+import json
 import os
 import subprocess
 import sys
@@ -51,11 +51,11 @@ import time
 
 
 def main() -> int:
-    if "-q" not in sys.argv:
-        print("missing -q", file=sys.stderr)
+    if "-sj" not in sys.argv:
+        print("missing -sj", file=sys.stderr)
         return 2
 
-    script_path = sys.argv[sys.argv.index("-q") + 1]
+    script_path = sys.argv[sys.argv.index("-sj") + 1]
     with open(script_path, "r", encoding="utf-8") as script_file:
         script_text = script_file.read()
 
@@ -63,6 +63,9 @@ def main() -> int:
     if mode == "fail":
         print("fake CubeMX failure", file=sys.stderr)
         return 23
+    if mode == "no-json":
+        print("STM32CubeMX legacy output without -sj JSON records")
+        return 0
 
     if mode == "timeout":
         heartbeat_file = os.environ["FAKE_CUBEMX_HEARTBEAT_FILE"]
@@ -81,20 +84,153 @@ def main() -> int:
         time.sleep(30)
         return 0
 
-    if "project generate" not in script_text:
-        print("unexpected script body", file=sys.stderr)
-        return 3
-    for line in script_text.splitlines():
+    lines = [line.strip() for line in script_text.splitlines() if line.strip()]
+    out_dir = os.getcwd()
+    gen_cmd = "project generate"
+    ioc_path = ""
+    for line in lines:
+        if line.startswith("config load "):
+            ioc_path = line[len("config load ") :].strip().strip('"')
+        elif line.startswith("generate code "):
+            out_dir = line[len("generate code ") :].strip().strip('"')
+            gen_cmd = "generate code"
+        elif line.startswith("project generate"):
+            out_dir = os.getcwd()
+            gen_cmd = "project generate"
+
+    multicore_dirs = []
+    if ioc_path and os.path.isfile(ioc_path):
+        with open(ioc_path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if s.startswith("Mcu.Context") and "=" in s and not s.startswith("Mcu.ContextNb"):
+                    ctx = s.split("=", 1)[1].strip().upper().replace("+", "PLUS")
+                    if ctx.startswith("CORTEXM"):
+                        multicore_dirs.append("CM" + ctx[len("CORTEXM") :])
+
+    for line in lines:
         print(line)
         if line == "exit":
             print("Bye bye")
-        elif line == "project generate" and mode == "ko":
-            print("KO")
+            continue
+        if line.startswith("project generate"):
+            cmd = "project generate"
+        elif line.startswith("generate code"):
+            cmd = "generate code"
+        elif line.startswith("config load"):
+            cmd = line
+        elif line.startswith("swmgr "):
+            cmd = line.split()[0] + " " + line.split()[1]
         else:
-            print("OK")
-    if mode in ("ok", "ko"):
-        os.makedirs(os.path.join(os.getcwd(), "Core", "Inc"), exist_ok=True)
-        os.makedirs(os.path.join(os.getcwd(), "Drivers"), exist_ok=True)
+            cmd = line
+
+        if mode in ("incomplete", "duplicate-skip-status") and cmd == "status":
+            continue
+
+        if cmd == "status":
+            if mode == "empty-status":
+                payload = {"command": "status", "result": "success", "data": {}, "error": None}
+            else:
+                gen_status = (
+                    "failure"
+                    if mode in ("missing-fw", "status-failure")
+                    else ("warning" if mode == "warning" else "success")
+                )
+                last_gen_cmd = (
+                    f"{gen_cmd} noFirmwareDownload"
+                    if mode == "warning" and gen_cmd == "project generate"
+                    else gen_cmd
+                )
+                payload = {
+                    "command": "status",
+                    "result": "success",
+                    "data": {
+                        "version": "6.19.0",
+                        "modelLoaded": True,
+                        "generationStatus": gen_status,
+                        "lastGeneration": {
+                            "command": last_gen_cmd,
+                            "result": gen_status,
+                            "message": (
+                                "status reported failure" if gen_status == "failure" else "ok"
+                            ),
+                        },
+                    },
+                    "error": None,
+                }
+        elif cmd == "swmgr install" and mode == "license-prompt":
+            print(
+                json.dumps(
+                    {
+                        "event": "license_prompt",
+                        "ok": True,
+                        "message": "Licence acceptance required for CubeFw F1 1.8.0.",
+                        "product": "CubeFw F1 1.8.0",
+                        "licenseFile": "/tmp/License.md",
+                    }
+                ),
+                flush=True,
+            )
+            answer = sys.stdin.readline().strip().lower()
+            if answer != "yes":
+                print(
+                    json.dumps(
+                        {
+                            "command": "swmgr install",
+                            "result": "failure",
+                            "data": {},
+                            "error": {"code": "LICENSE_REFUSED", "message": "License refused"},
+                        }
+                    ),
+                    flush=True,
+                )
+                return 1
+            payload = {"command": cmd, "result": "success", "data": {}, "error": None}
+        elif cmd == "project generate" and mode == "missing-fw":
+            payload = {
+                "command": cmd,
+                "result": "failure",
+                "data": {
+                    "option": "noFirmwareDownload",
+                    "suggestedCommand": "swmgr install stm32cube_f1_1.8.6 accept",
+                },
+                "error": {
+                    "code": "FIRMWARE_PACKAGE_UNAVAILABLE",
+                    "message": "Firmware package STM32Cube FW_F1 V1.8.6 is unavailable.",
+                },
+            }
+        elif cmd == "project generate" and mode == "warning":
+            payload = {
+                "command": cmd,
+                "result": "warning",
+                "data": {"warnings": "SysTick used as FreeRTOS timebase"},
+                "error": None,
+            }
+        else:
+            payload = {"command": cmd, "result": "success", "data": {}, "error": None}
+        print(json.dumps(payload))
+        if mode == "duplicate-skip-status" and line.startswith("config load"):
+            print(json.dumps(payload))
+
+    if mode in (
+        "ok",
+        "warning",
+        "license-prompt",
+        "incomplete",
+        "duplicate-skip-status",
+        "empty-status",
+    ):
+        if gen_cmd == "generate code":
+            if len(multicore_dirs) >= 2:
+                for core in multicore_dirs:
+                    os.makedirs(os.path.join(out_dir, core, "Inc"), exist_ok=True)
+                    os.makedirs(os.path.join(out_dir, core, "Src"), exist_ok=True)
+            else:
+                os.makedirs(os.path.join(out_dir, "Inc"), exist_ok=True)
+                os.makedirs(os.path.join(out_dir, "Src"), exist_ok=True)
+        else:
+            os.makedirs(os.path.join(out_dir, "Core", "Inc"), exist_ok=True)
+            os.makedirs(os.path.join(out_dir, "Drivers"), exist_ok=True)
     return 0
 
 
@@ -121,7 +257,8 @@ class CubeMXTestCase(TestCase):
         self.project = self.tmp / "project"
         self.project.mkdir()
         (self.project / "demo.ioc").write_text(
-            "ProjectManager.ProjectName=demo\n", encoding="utf-8"
+            "ProjectManager.ProjectName=demo\nProjectManager.FirmwarePackage=STM32Cube FW_F1 V1.8.6\n",
+            encoding="utf-8",
         )
 
     def generate(self, mode="ok", **options):
@@ -136,11 +273,11 @@ class CubeMXTestCase(TestCase):
 
 
 class CommandLine(CubeMXTestCase):
-    """启动 CubeMX 的命令行。
-    The command line that starts CubeMX.
+    """启动 CubeMX 的命令行与脚本生成。
+    The command line and script built for STM32CubeMX.
     """
 
-    def test_launch_modes(self):
+    def test_launch_modes_use_sj_and_ignore_silent_flag(self):
         script = str(self.tmp / "cubemx script.txt")
         exe = str(self.tmp / "STM32CubeMX.exe")
         jar = str(self.tmp / "STM32CubeMX.jar")
@@ -148,7 +285,7 @@ class CommandLine(CubeMXTestCase):
         Path(jar).write_text("", encoding="utf-8")
         with self.assertLogs(level="WARNING") as logs:
             self.assertEqual(
-                build_cubemx_command(exe, script, launch_mode="auto"), [exe, "-q", script]
+                build_cubemx_command(exe, script, launch_mode="auto"), [exe, "-sj", script]
             )
         self.assertEqual(
             logs.output,
@@ -159,10 +296,10 @@ class CommandLine(CubeMXTestCase):
         )
         java = build_cubemx_command(jar, script, launch_mode="auto", java_cmd=sys.executable)
         index = java.index("-jar")
-        self.assertEqual(java[index + 1 : index + 4], [jar, "-q", script])
+        self.assertEqual(java[index + 1 : index + 4], [jar, "-sj", script])
         self.assertEqual(
             build_cubemx_command(str(self.fake), script, launch_mode="direct", silent=True),
-            [sys.executable, str(self.fake), "-q", script, "-s"],
+            [sys.executable, str(self.fake), "-sj", script],
         )
         with self.assertRaisesMessage(
             ValueError,
@@ -171,7 +308,7 @@ class CommandLine(CubeMXTestCase):
         ):
             build_cubemx_command(exe, script, launch_mode="java", java_cmd=sys.executable)
 
-    def test_an_installation_is_started_through_its_own_java(self):
+    def test_an_installation_is_started_through_its_own_java_without_access_bridge(self):
         install = self.tmp / "STM32CubeMX"
         java = install / "jre" / "bin" / ("java.exe" if os.name == "nt" else "java")
         java.parent.mkdir(parents=True)
@@ -186,32 +323,77 @@ class CommandLine(CubeMXTestCase):
         command = build_cubemx_command(str(exe), "script.txt")
         self.assertEqual(command[0], str(java))
         jvm = command[command.index("-Dfile.encoding=UTF8") : command.index("-jar")]
-        expected = ["-Dfile.encoding=UTF8", "--add-opens", "java.desktop/java.awt=ALL-UNNAMED"]
-        if os.name == "nt":
-            expected.append(ACCESS_BRIDGE_OPTION)
-        self.assertEqual(jvm, expected)
+        self.assertEqual(
+            jvm, ["-Dfile.encoding=UTF8", "--add-opens", "java.desktop/java.awt=ALL-UNNAMED"]
+        )
         self.assertEqual(
             command[command.index("-jar") :],
-            ["-jar", str(install / "STM32CubeMX.jar"), "-q", "script.txt"],
+            ["-jar", str(install / "STM32CubeMX.jar"), "-sj", "script.txt"],
         )
 
-        # CubeMX 6.18 起没有单独的 STM32CubeMX.jar，jar 嵌在可执行文件中。
-        # From CubeMX 6.18 there is no separate STM32CubeMX.jar; the jar is in the executable.
+        # CubeMX 6.18+ 将 jar 嵌在可执行文件中；无单独 jar 也无需 Access Bridge。
         (install / "STM32CubeMX.jar").unlink()
-        with self.assertLogs(level="WARNING") as logs:
-            self.assertEqual(build_cubemx_command(str(exe), "script.txt")[0], str(exe))
-        self.assertEqual(
-            logs.output,
-            [
-                "WARNING:libxr.cubemx_generator:STM32CubeMX.exe starts CubeMX and returns at "
-                "once, so the generation is not awaited; use --launch-mode auto"
-            ],
-        )
         with zipfile.ZipFile(exe, "w") as archive:
             archive.writestr("META-INF/MANIFEST.MF", "Main-Class: Demo\n")
         command = build_cubemx_command(str(exe), "script.txt")
         self.assertEqual(command[0], str(java))
-        self.assertEqual(command[command.index("-jar") :], ["-jar", str(exe), "-q", "script.txt"])
+        self.assertEqual(command[command.index("-jar") :], ["-jar", str(exe), "-sj", "script.txt"])
+
+    def test_script_generation_handles_firmware_download_and_generate_code_dir(self):
+        ioc = str(self.project / "demo.ioc")
+        self.assertEqual(_ioc_firmware_package(ioc), "stm32cube_f1_1.8.6")
+
+        default_script = build_cubemx_script(ioc)
+        self.assertEqual(
+            default_script.splitlines(),
+            [
+                f"config load {(self.project / 'demo.ioc').as_posix()}",
+                "project generate noFirmwareDownload",
+                "status",
+                "exit",
+            ],
+        )
+
+        dl_script = build_cubemx_script(ioc, download=True)
+        self.assertEqual(
+            dl_script.splitlines(),
+            [
+                "swmgr wait",
+                "swmgr install stm32cube_f1_1.8.6 accept",
+                f"config load {(self.project / 'demo.ioc').as_posix()}",
+                "project generate noFirmwareDownload",
+                "status",
+                "exit",
+            ],
+        )
+
+        out_dir = self.tmp / "out dir"
+        dir_script = build_cubemx_script(ioc, generate_code_dir=str(out_dir))
+        self.assertEqual(
+            dir_script.splitlines(),
+            [
+                f"config load {(self.project / 'demo.ioc').as_posix()}",
+                f'generate code "{out_dir.as_posix()}"',
+                "status",
+                "exit",
+            ],
+        )
+
+        (self.project / "custom.ioc").write_text(
+            "ProjectManager.FirmwarePackage=STM32Cube FW_H7RS V1.1.0\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            _ioc_firmware_package(str(self.project / "custom.ioc")), "stm32cube_h7rs_1.1.0"
+        )
+        (self.project / "rc.ioc").write_text(
+            "ProjectManager.FirmwarePackage=STM32Cube FW_F4 V1.28.0RC1\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            _ioc_firmware_package(str(self.project / "rc.ioc")), "stm32cube_f4_1.28.0rc1"
+        )
+        (self.project / "nopkg.ioc").write_text("ProjectManager.ProjectName=x\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            build_cubemx_script(str(self.project / "nopkg.ioc"), download=True)
 
     def test_several_ioc_files_need_an_explicit_one(self):
         (self.project / "other.ioc").write_text("", encoding="utf-8")
@@ -232,6 +414,10 @@ class CommandLine(CubeMXTestCase):
         ):
             self.generate(cubemx_cmd=str(exe), launch_mode="java", java_cmd=sys.executable)
         self.assertEqual([p.name for p in self.project.iterdir()], ["demo.ioc"])
+
+        missing_ioc = str(self.tmp / "absent.ioc")
+        with self.assertRaisesMessage(FileNotFoundError, f".ioc file not found: {missing_ioc}"):
+            self.generate(ioc_file=missing_ioc, cubemx_cmd=str(self.tmp / "absent_cubemx.exe"))
 
     def test_a_missing_cubemx_is_named(self):
         absent = str(self.tmp / "absent" / "STM32CubeMX.exe")
@@ -265,11 +451,16 @@ class DefaultExpectPaths(TestCase):
         return str(self.project / "demo.ioc")
 
     def test_a_multicore_project_expects_every_cores_core_inc(self):
+        ioc = self.write_multicore()
         expected = [
             os.path.join(os.path.realpath(self.project / core), "Core", "Inc")
             for core in ("CM7", "CM4")
         ]
-        self.assertEqual(_default_expect_paths(self.write_multicore()), expected)
+        self.assertEqual(_default_expect_paths(ioc), expected)
+        self.assertEqual(
+            _default_expect_paths(ioc, generate_code_dir=str(self.project / "out")),
+            [os.path.join(core, "Inc") for core in ("CM7", "CM4")],
+        )
 
     def test_a_single_core_project_expects_the_root_paths(self):
         (self.project / "demo.ioc").write_text("Mcu.Name=STM32F103\n", encoding="utf-8")
@@ -285,8 +476,8 @@ class DefaultExpectPaths(TestCase):
 
 
 class Generation(CubeMXTestCase):
-    """运行 CubeMX 并检查结果。
-    Running CubeMX and checking the result.
+    """运行 CubeMX 并检查 -sj JSON 结果、status 与输出路径。
+    Running CubeMX and checking -sj JSON results, status, and output paths.
     """
 
     def test_a_successful_generation_is_logged_and_removes_its_script(self):
@@ -296,19 +487,151 @@ class Generation(CubeMXTestCase):
         self.assertFalse(Path(result.script_path).exists())
         script = (logs / "cubemx_generate.txt").read_text(encoding="utf-8")
         self.assertIn("config load", script)
-        self.assertIn("project generate", script)
+        self.assertIn("project generate noFirmwareDownload", script)
+        self.assertIn("status", script)
         self.assertIn(str(self.fake), (logs / "cubemx_command.txt").read_text(encoding="utf-8"))
         self.assertTrue((self.project / "Core" / "Inc").is_dir())
         self.assertTrue((self.project / "Drivers").is_dir())
 
-    def test_a_failed_script_command_fails_the_run(self):
+    def test_download_mode_installs_firmware_and_runs_generate(self):
+        logs = self.tmp / "logs"
+        result = self.generate(log_dir=str(logs), download=True)
+        self.assertEqual(result.returncode, 0)
+        script = (logs / "cubemx_generate.txt").read_text(encoding="utf-8")
+        self.assertIn("swmgr wait", script)
+        self.assertIn("swmgr install stm32cube_f1_1.8.6 accept", script)
+        self.assertIn("\nproject generate noFirmwareDownload\n", script)
+
+    def test_warning_result_and_firmware_compat_warning_and_legacy_version_hint(self):
+        with self.assertLogs(level="WARNING") as logs:
+            result = self.generate("warning", firmware="keep")
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(
+            any("SysTick used as FreeRTOS timebase" in msg for msg in logs.output), logs.output
+        )
+        self.assertTrue(any("--firmware" in msg for msg in logs.output), logs.output)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.generate("no-json")
+        self.assertIn("6.19.0", str(ctx.exception))
+
+    def test_download_license_prompt_non_interactive_and_interactive(self):
+        with mock.patch("sys.stdin") as fake_stdin:
+            fake_stdin.isatty.return_value = False
+            with self.assertRaises(RuntimeError) as ctx:
+                self.generate("license-prompt", download=True, timeout=5)
+        self.assertIn("CubeFw F1 1.8.0", str(ctx.exception))
+        self.assertIn("/tmp/License.md", str(ctx.exception))
+
+        with (
+            mock.patch("sys.stdin") as fake_stdin,
+            mock.patch("builtins.input", return_value="yes"),
+        ):
+            fake_stdin.isatty.return_value = True
+            result = self.generate("license-prompt", download=True, timeout=5)
+        self.assertEqual(result.returncode, 0)
+
+    def test_generate_code_dir_resolves_relative_expect_paths_in_target_dir(self):
+        out_dir = self.tmp / "generated_out"
+        out_dir.mkdir()
+        result = self.generate(generate_code_dir=str(out_dir))
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue((out_dir / "Inc").is_dir())
+        self.assertTrue((out_dir / "Src").is_dir())
+        self.assertFalse((out_dir / "Core").exists())
+        self.assertFalse((self.project / "Core").exists())
+        self.assertFalse((self.project / "Inc").exists())
+
+    def test_multicore_generate_code_dir_checks_target_dir_not_source_project(self):
+        (self.project / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+        out_dir = self.tmp / "empty_multicore_out"
+        out_dir.mkdir()
+        # 仅含 .ioc 的首次生成（无 .mxproject 与源 CM7/CM4 目录）同样按 CM7/Inc、CM4/Inc 验收
+        expected_missing = ", ".join(
+            os.path.abspath(os.path.join(str(out_dir), core, "Inc")) for core in ("CM7", "CM4")
+        )
         with self.assertRaisesMessage(
             RuntimeError,
-            "STM32CubeMX did not complete the script command: project generate\n"
-            f"config load {(self.project / 'demo.ioc').as_posix()}\n"
-            "OK\nproject generate\nKO\nexit\nBye bye",
+            f"STM32CubeMX finished but expected paths are still missing: {expected_missing}",
         ):
-            self.generate("ko")
+            self.generate("no-output", generate_code_dir=str(out_dir))
+
+        first_out = self.tmp / "fresh_multicore_out"
+        first_out.mkdir()
+        result = self.generate(generate_code_dir=str(first_out))
+        self.assertEqual(result.returncode, 0)
+        for core in ("CM7", "CM4"):
+            self.assertTrue((first_out / core / "Inc").is_dir())
+            self.assertFalse((self.project / core).exists())
+
+        # 源工程的子工程位于嵌套路径（如 legacy/CM7）且带 .mxproject 时，generate code 仍检查 out/CM7/Inc
+        nested_proj = self.tmp / "nested_proj"
+        nested_proj.mkdir()
+        (nested_proj / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+        (nested_proj / ".mxproject").write_text(
+            MULTICORE_MXPROJECT.replace("..\\CM7\\", "..\\legacy\\CM7\\").replace(
+                "..\\CM4\\", "..\\legacy\\CM4\\"
+            ),
+            encoding="utf-8",
+        )
+        for core in ("CM7", "CM4"):
+            (nested_proj / "legacy" / core / "Core" / "Inc").mkdir(parents=True)
+        self.assertEqual(
+            _default_expect_paths(str(nested_proj / "demo.ioc"), generate_code_dir=str(out_dir)),
+            [os.path.join("CM7", "Inc"), os.path.join("CM4", "Inc")],
+        )
+        nested_out = self.tmp / "nested_out"
+        nested_out.mkdir()
+        res = generate_cubemx_project(
+            project_dir=str(nested_proj),
+            cubemx_cmd=str(self.fake),
+            launch_mode="direct",
+            generate_code_dir=str(nested_out),
+            timeout=5,
+        )
+        self.assertEqual(res.returncode, 0)
+        for core in ("CM7", "CM4"):
+            self.assertTrue((nested_out / core / "Inc").is_dir())
+            self.assertFalse((nested_out / "legacy").exists())
+
+    def test_log_dir_failure_removes_temporary_script(self):
+        with self.assertRaises(FileExistsError):
+            self.generate(log_dir=str(self.project / "demo.ioc"))
+        self.assertEqual([p.name for p in self.project.iterdir()], ["demo.ioc"])
+
+    def test_missing_firmware_json_failure_raises_even_on_zero_exit(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.generate("missing-fw")
+        msg = str(ctx.exception)
+        self.assertIn("FIRMWARE_PACKAGE_UNAVAILABLE", msg)
+        self.assertIn("swmgr install stm32cube_f1_1.8.6 accept", msg)
+        self.assertIn("--download", msg)
+
+    def test_status_generation_failure_raises(self):
+        with self.assertRaisesMessage(
+            RuntimeError, "STM32CubeMX generation failed: status reported failure"
+        ):
+            self.generate("status-failure")
+
+    def test_incomplete_script_json_output_raises(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.generate("incomplete")
+        self.assertIn("STM32CubeMX did not complete all script commands (2/3)", str(ctx.exception))
+
+    def test_duplicate_json_command_with_missing_status_raises(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.generate("duplicate-skip-status")
+        self.assertIn(
+            "STM32CubeMX JSON command mismatch at step 2: expected 'project generate', got 'config load",
+            str(ctx.exception),
+        )
+
+    def test_empty_status_data_raises_even_when_outputs_exist(self):
+        (self.project / "Core" / "Inc").mkdir(parents=True)
+        (self.project / "Drivers").mkdir(parents=True)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.generate("empty-status")
+        self.assertIn("STM32CubeMX status did not confirm generation success", str(ctx.exception))
 
     def test_missing_expected_paths_fail_the_run(self):
         missing = ", ".join(
@@ -379,169 +702,6 @@ class Generation(CubeMXTestCase):
             )
         self.assertEqual(len(seen_envs), 2)
         self.assertEqual(seen_envs[1]["LIBXR_PYTHON"], "/custom/py")
-
-
-class DialogAnswers(TestCase):
-    """CubeMX 对话框按 --firmware 和 --download 回答，其他对话框停止运行。
-    CubeMX dialogs are answered by --firmware and --download; any other dialog stops the run.
-    """
-
-    MIGRATION = Dialog(
-        FIRMWARE_TITLE,
-        "This project was setup with STM32CubeMX V6.16.0 using STM32Cube FW_F1 V1.8.6.\n"
-        "There are three options to proceed: ",
-        ("Continue", "Migrate", "Cancel"),
-    )
-    NEED_MIGRATION = Dialog(
-        "Project Manager Settings",
-        "You need to migrate the project and work with the latest version of the Firmware Package.",
-        ("Migrate", "Cancel"),
-    )
-    DOWNLOAD_OR_MIGRATE = Dialog(
-        FIRMWARE_TITLE, "Download now or Migrate Project ?", ("Download", "Migrate", "Cancel")
-    )
-    CONFIRM = Dialog("Project Manager Settings", "Do you confirm this migration ?", ("Yes", "No"))
-    DOWNLOAD = Dialog(
-        "Project Manager Settings", "Download now or Continue ?", ("Download", "Continue")
-    )
-    LICENSE = Dialog(
-        "License Agreement",
-        "Please read and accept the following agreement",
-        ("Finish", "Cancel"),
-        (LICENSE_AGREE, "I do not accept the terms of this license agreement"),
-    )
-    LOGIN = Dialog(
-        "User Login",
-        "Downloading software components from st.com requires myST login information.",
-        ("OK",),
-    )
-
-    def answer(self, dialog, **options):
-        """回答 dialog；停止时返回 DialogStopped 的信息。
-        Answer dialog; when it stops, return the DialogStopped message.
-        """
-        try:
-            return answer_dialog(dialog, **options)
-        except DialogStopped as error:
-            return str(error)
-
-    def test_the_firmware_dialog_follows_the_firmware_option(self):
-        self.assertEqual(self.answer(self.MIGRATION, firmware="keep"), DialogAnswer("Continue"))
-        self.assertEqual(self.answer(self.MIGRATION, firmware="migrate"), DialogAnswer("Migrate"))
-        stopped = self.answer(self.MIGRATION, download=True)
-        self.assertIn("Pass --firmware keep to stay on its firmware package", stopped)
-        self.assertIn("Buttons: Continue / Migrate / Cancel", stopped)
-
-    def test_keeping_a_missing_package_needs_download(self):
-        self.assertIn(
-            "Keeping the project's firmware package needs it installed",
-            self.answer(self.DOWNLOAD_OR_MIGRATE, firmware="keep"),
-        )
-        self.assertEqual(
-            self.answer(self.DOWNLOAD_OR_MIGRATE, firmware="keep", download=True),
-            DialogAnswer("Download"),
-        )
-        self.assertEqual(
-            self.answer(self.DOWNLOAD_OR_MIGRATE, firmware="migrate"), DialogAnswer("Migrate")
-        )
-        self.assertIn("needs it installed", self.answer(self.NEED_MIGRATION, firmware="keep"))
-        self.assertEqual(
-            self.answer(self.NEED_MIGRATION, firmware="migrate"), DialogAnswer("Migrate")
-        )
-
-    def test_only_a_requested_migration_is_confirmed(self):
-        self.assertEqual(self.answer(self.CONFIRM, firmware="migrate"), DialogAnswer("Yes"))
-        self.assertIn("--firmware migrate", self.answer(self.CONFIRM, firmware="keep"))
-
-    def test_downloads_and_licenses_need_download(self):
-        self.assertEqual(self.answer(self.DOWNLOAD, download=True), DialogAnswer("Download"))
-        self.assertIn("Pass --download to download it", self.answer(self.DOWNLOAD, firmware="keep"))
-        self.assertEqual(
-            self.answer(self.LICENSE, download=True), DialogAnswer("Finish", select=LICENSE_AGREE)
-        )
-        self.assertIn("Pass --download to accept it", self.answer(self.LICENSE))
-
-    def test_a_progress_dialog_is_waited_on(self):
-        progress = Dialog(
-            "Downloading selected software packages",
-            "Connection to HTTP Server ...\nDownload and Unzip selected Files",
-            ("OK", "Cancel", "Pause"),
-            progress=True,
-        )
-        self.assertEqual(self.answer(progress), WAIT)
-        self.assertEqual(self.answer(progress, firmware="keep", download=True), WAIT)
-
-    def test_a_login_or_an_unknown_dialog_always_stops(self):
-        self.assertIn(
-            "Sign in once in STM32CubeMX",
-            self.answer(self.LOGIN, firmware="keep", download=True),
-        )
-        stopped = self.answer(Dialog("Warning", "Something else", ("OK",)), download=True)
-        self.assertEqual(
-            stopped,
-            "STM32CubeMX shows a dialog that libxr does not answer:\n"
-            '"Warning"\nSomething else\nButtons: OK',
-        )
-
-
-class X11Dialogs(TestCase):
-    """Linux 上从 X11 窗口树中找出 CubeMX 的对话框。
-    On Linux, the dialogs of CubeMX are found in the X11 window tree.
-    """
-
-    def test_only_x_errors_skip_a_window(self):
-        # 遍历期间关闭的窗口使 X 服务器返回 BadWindow，这样的窗口跳过；以前任何异常都被吞掉，
-        # 代码错误也看不出来。
-        # A window closed during the walk makes the X server return BadWindow, and such a
-        # window is skipped; any exception used to be swallowed, hiding errors in the code too.
-        class XError(Exception):
-            pass
-
-        class BadWindow(XError):
-            pass
-
-        x = types.SimpleNamespace(IsViewable=2, AnyPropertyType=0)
-        xlib = types.ModuleType("Xlib")
-        xlib.X = x
-        error = types.ModuleType("Xlib.error")
-        error.XError = XError
-        xlib.error = error
-
-        class Window:
-            """X11 窗口的替身：query_tree() 抛出 fail（不为 None 时）。
-            A stand-in for an X11 window: query_tree() raises fail when it is not None.
-            """
-
-            def __init__(self, children=(), pid=None, title="", fail=None):
-                self.children, self.pid, self.title, self.fail = children, pid, title, fail
-
-            def query_tree(self):
-                if self.fail is not None:
-                    raise self.fail
-                return types.SimpleNamespace(children=list(self.children))
-
-            def get_attributes(self):
-                return types.SimpleNamespace(map_state=x.IsViewable)
-
-            def get_full_property(self, atom, _type):
-                if atom == "_NET_WM_PID":
-                    return types.SimpleNamespace(value=[self.pid]) if self.pid else None
-                return types.SimpleNamespace(value=self.title.encode("utf-8"))
-
-            def get_wm_transient_for(self):
-                return object()
-
-            def get_wm_name(self):
-                return self.title
-
-        display = types.SimpleNamespace(intern_atom=lambda name: name)
-        dialog = Window(pid=42, title="Missing pack")
-        with mock.patch.dict(sys.modules, {"Xlib": xlib, "Xlib.error": error}):
-            root = Window(children=[Window(fail=BadWindow()), dialog])
-            self.assertEqual(_x11_dialog_titles(display, root, {42}), ["Missing pack"])
-            root = Window(children=[Window(fail=RuntimeError("bug")), dialog])
-            with self.assertRaises(RuntimeError):
-                _x11_dialog_titles(display, root, {42})
 
 
 if __name__ == "__main__":
