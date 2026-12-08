@@ -259,7 +259,7 @@ Full usage and vendor pin data sources are in the [pin layout documentation](htt
 | `libxr stm32 setup` | 为 CubeMX 工程加入 LibXR，生成代码并接入 CMake | Add LibXR to a CubeMX project, generate code and integrate CMake |
 | `libxr mspm0 setup` | 为 SysConfig 工程生成 LibXR 代码 | Generate LibXR code for a SysConfig project |
 | `libxr hpm setup` | 为 HPM 工程生成 LibXR 代码 | Generate LibXR code for an HPM project |
-| `libxr stm32 cubemx-gen` | 以脚本模式运行 STM32CubeMX 重新生成工程 | Run STM32CubeMX in script mode to regenerate the project |
+| `libxr stm32 cubemx-gen` | 以脚本模式运行 STM32CubeMX（>= 6.19.0）重新生成工程 | Run STM32CubeMX (>= 6.19.0) in script mode to regenerate the project |
 | `libxr stm32 cmake` | 把 LibXR 接入 CubeMX 的 CMake 工程 | Integrate LibXR into the CubeMX CMake project |
 | `libxr stm32 sync` | CubeMX 生成代码之后更新 LibXR 的代码；CubeMX 的生成后脚本运行它 | Update the LibXR code after CubeMX generated the project; the CubeMX post-generation script runs it |
 | `libxr stm32 flash-info` | 打印某个型号的 Flash 布局 | Print the flash layout of a model |

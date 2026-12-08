@@ -786,8 +786,8 @@ def _add_stm32_cubemx_gen(commands) -> None:
         commands,
         "cubemx-gen",
         tr(
-            "run STM32CubeMX in script mode to generate the project",
-            "以脚本模式运行 STM32CubeMX 生成工程",
+            "run STM32CubeMX (>= 6.19.0) in script mode to generate the project",
+            "以脚本模式运行 STM32CubeMX（>= 6.19.0）生成工程",
         ),
         cmd_stm32_cubemx_gen,
     )

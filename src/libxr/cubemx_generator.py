@@ -35,7 +35,9 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_EXPECT_PATHS = ("Core/Inc", "Drivers")
 DEFAULT_GENERATE_CODE_EXPECT_PATHS = ("Inc", "Src")
 
-_FW_PACKAGE_RE = re.compile(r"STM32Cube\s+FW_([A-Za-z0-9]+)\s+V?(\d+(?:\.\d+)+)")
+_FW_PACKAGE_RE = re.compile(
+    r"STM32Cube\s+FW_([A-Za-z0-9]+)\s+V?(\d+(?:\.\d+)+(?:[A-Za-z0-9._-]+)?)"
+)
 
 
 def _friendly_path_name(path: str) -> str:
@@ -221,7 +223,7 @@ def _ioc_firmware_package(ioc_path: str) -> str | None:
                 _, _, value = stripped.partition("=")
                 match = _FW_PACKAGE_RE.fullmatch(value.strip())
                 if match:
-                    return f"stm32cube_{match.group(1).lower()}_{match.group(2)}"
+                    return f"stm32cube_{match.group(1).lower()}_{match.group(2).lower()}"
                 return None
     except OSError:
         return None
@@ -244,14 +246,18 @@ def build_cubemx_script(
     script_lines: list[str] = []
     if download:
         package = _ioc_firmware_package(ioc_path)
-        if package:
-            script_lines.append("swmgr wait")
-            script_lines.append(f"swmgr install {package} accept")
+        if not package:
+            raise ValueError(
+                tr(
+                    f"Cannot determine STM32Cube firmware package from {ioc_path} for --download",
+                    f"无法从 {ioc_path} 解析 STM32Cube 固件包名，无法执行 --download",
+                )
+            )
+        script_lines.append("swmgr wait")
+        script_lines.append(f"swmgr install {package} accept")
     script_lines.append(f"config load {_format_script_path(ioc_path)}")
     if generate_code_dir:
         script_lines.append(f"generate code {_format_script_path(generate_code_dir)}")
-    elif download:
-        script_lines.append("project generate")
     else:
         script_lines.append("project generate noFirmwareDownload")
     script_lines.append("status")
@@ -611,11 +617,26 @@ def _check_script_json_results(script_text: str, stdout_text: str) -> None:
             records.append(parsed)
 
     for record in records:
-        if record.get("result") == "success":
-            continue
+        result_val = record.get("result")
         command_name = str(record.get("command") or "unknown")
         error_obj = record.get("error") if isinstance(record.get("error"), dict) else {}
         data_obj = record.get("data") if isinstance(record.get("data"), dict) else {}
+        if result_val == "success":
+            continue
+        if result_val == "warning":
+            warn_msg = str(error_obj.get("message") or data_obj.get("warnings") or "").strip()
+            LOGGER.warning(
+                tr(
+                    f"STM32CubeMX command '{command_name}' completed with warnings: {warn_msg}",
+                    f"STM32CubeMX 命令 '{command_name}' 执行返回警告：{warn_msg}",
+                )
+                if warn_msg
+                else tr(
+                    f"STM32CubeMX command '{command_name}' completed with warnings",
+                    f"STM32CubeMX 命令 '{command_name}' 执行返回警告",
+                )
+            )
+            continue
         code = str(error_obj.get("code") or "")
         message = str(error_obj.get("message") or data_obj.get("warnings") or "")
         suggested = str(data_obj.get("suggestedCommand") or "")
@@ -643,10 +664,20 @@ def _check_script_json_results(script_text: str, stdout_text: str) -> None:
         )
 
     if len(records) < len(commands):
+        version_hint = (
+            " "
+            + tr(
+                "(STM32CubeMX 6.19.0 or newer is required for -sj/--script-json mode)",
+                "（请确认使用 STM32CubeMX 6.19.0 及以上版本，仅 6.19+ 支持 -sj/--script-json 模式）",
+            )
+            if len(records) == 0
+            else ""
+        )
         raise RuntimeError(
             tr(
-                f"STM32CubeMX did not complete all script commands ({len(records)}/{len(commands)})",
-                f"STM32CubeMX 未完成全部脚本命令（{len(records)}/{len(commands)}）",
+                f"STM32CubeMX did not complete all script commands "
+                f"({len(records)}/{len(commands)}){version_hint}",
+                f"STM32CubeMX 未完成全部脚本命令（{len(records)}/{len(commands)}）{version_hint}",
             )
             + "\n"
             + _tail_text(stdout_text, 15)
@@ -720,7 +751,9 @@ def _check_script_json_results(script_text: str, stdout_text: str) -> None:
         if (
             gen_status not in ("success", "warning")
             or last_result not in ("success", "warning")
-            or (expected_gen is not None and last_cmd != expected_gen)
+            or (
+                expected_gen is not None and not _command_matches(str(last_cmd or ""), expected_gen)
+            )
         ):
             raise RuntimeError(
                 tr(
@@ -786,7 +819,13 @@ def generate_cubemx_project(
         RuntimeError: CubeMX 退出码非零、JSON 命令失败、`status` 报错或期望输出路径缺失。
             Non-zero exit code, failed JSON command/status, or missing expected output paths.
     """
-    del firmware
+    if firmware is not None:
+        LOGGER.warning(
+            tr(
+                "--firmware is kept for compatibility only and has no effect in -sj mode",
+                "--firmware 仅为兼容保留；-sj 模式下不再拦截旧版工程迁移弹窗",
+            )
+        )
     project_dir = os.path.abspath(project_dir)
     if not os.path.isdir(project_dir):
         raise FileNotFoundError(
@@ -801,6 +840,10 @@ def generate_cubemx_project(
                 f"No .ioc file found in {project_name}",
                 f"{project_name} 中没有 .ioc 文件",
             )
+        )
+    if not os.path.isfile(ioc_path):
+        raise FileNotFoundError(
+            tr(f".ioc file not found: {ioc_path}", f"找不到 .ioc 文件：{ioc_path}")
         )
 
     resolved_cubemx_cmd = resolve_cubemx_command(cubemx_cmd)
@@ -828,6 +871,61 @@ def generate_cubemx_project(
 
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
+        license_prompt_error: list[RuntimeError] = []
+
+        def handle_license_prompt(payload: dict, child_stdin) -> None:
+            """处理 CubeMX swmgr 发出的交互式许可确认事件；非交互环境下拒绝并迅速退出。
+            Handle CubeMX swmgr interactive license_prompt events; refuse cleanly in
+            non-interactive environments so the process exits instead of timing out.
+            """
+            product = str(payload.get("product") or "STM32Cube firmware")
+            license_file = str(payload.get("licenseFile") or "")
+            message = str(payload.get("message") or "")
+            if sys.stdin is not None and sys.stdin.isatty():
+                prompt_text = tr(
+                    f"\n{message or f'License acceptance required for {product}.'}"
+                    + (f"\nLicense file: {license_file}" if license_file else "")
+                    + "\nType yes to accept or no to refuse: ",
+                    f"\n{message or f'需要确认 {product} 的许可协议。'}"
+                    + (f"\n许可文件：{license_file}" if license_file else "")
+                    + "\n输入 yes 接受或 no 拒绝：",
+                )
+                try:
+                    answer = input(prompt_text).strip() or "no"
+                except EOFError:
+                    answer = "no"
+                if child_stdin is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        child_stdin.write(answer + "\n")
+                        child_stdin.flush()
+                if answer.lower() != "yes":
+                    license_prompt_error.append(
+                        RuntimeError(
+                            tr(
+                                f"Firmware license rejected for {product} ({license_file})",
+                                f"用户拒绝了 {product} 的固件许可协议（{license_file}）",
+                            )
+                        )
+                    )
+                return
+
+            loc_hint = f" ({license_file})" if license_file else ""
+            license_prompt_error.append(
+                RuntimeError(
+                    tr(
+                        f"STM32CubeMX requires interactive license acceptance for {product}"
+                        f"{loc_hint}; run `--download` in an interactive terminal or install it "
+                        "in STM32CubeMX GUI",
+                        f"STM32CubeMX 安装 {product}{loc_hint} 需要用户交互确认许可协议；"
+                        "请在交互式终端中运行 `--download`，或在 STM32CubeMX 界面中先安装该固件包",
+                    )
+                )
+            )
+            if child_stdin is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    child_stdin.write("no\n")
+                    child_stdin.flush()
+                    child_stdin.close()
 
         with contextlib.ExitStack() as logs:
             stdout_handle = None
@@ -853,10 +951,10 @@ def generate_cubemx_project(
                     os.path.join(log_dir, "cubemx_command.txt"), _shell_join(command) + "\n"
                 )
 
-            def consume_stream(stream, sink: list[str], handle) -> None:
-                """逐行读取子进程的输出流存入 sink，给出 handle 时同时写入日志文件；读完后关闭流。
-                Read a child process stream line by line into sink, also writing each line to
-                handle when given; the stream is closed at the end.
+            def consume_stream(stream, sink: list[str], handle, child_stdin=None) -> None:
+                """逐行读取子进程的输出流存入 sink，并在 stdout 遇到许可提示事件时即时响应。
+                Read a child process stream line by line into sink, handling interactive
+                license_prompt JSON events on stdout as they arrive.
                 """
                 try:
                     for line in iter(stream.readline, ""):
@@ -864,6 +962,13 @@ def generate_cubemx_project(
                         if handle is not None:
                             handle.write(line)
                             handle.flush()
+                        if child_stdin is not None and line.lstrip().startswith("{"):
+                            try:
+                                parsed = json.loads(line)
+                            except json.JSONDecodeError:
+                                parsed = None
+                            if isinstance(parsed, dict) and parsed.get("event") == "license_prompt":
+                                handle_license_prompt(parsed, child_stdin)
                 finally:
                     stream.close()
 
@@ -878,6 +983,7 @@ def generate_cubemx_project(
                 command,
                 cwd=project_dir,
                 env=env,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -889,7 +995,7 @@ def generate_cubemx_project(
 
             stdout_thread = threading.Thread(
                 target=consume_stream,
-                args=(process.stdout, stdout_lines, stdout_handle),
+                args=(process.stdout, stdout_lines, stdout_handle, process.stdin),
                 daemon=True,
             )
             stderr_thread = threading.Thread(
@@ -912,6 +1018,10 @@ def generate_cubemx_project(
                         f"STM32CubeMX 运行超过 {timeout} 秒，已超时",
                     )
                 )
+            finally:
+                if process.stdin is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        process.stdin.close()
 
             stdout_thread.join(timeout=2.0)
             stderr_thread.join(timeout=2.0)
@@ -934,6 +1044,9 @@ def generate_cubemx_project(
 
     if timeout_error is not None:
         raise timeout_error
+
+    if license_prompt_error:
+        raise license_prompt_error[0]
 
     if returncode != 0:
         stdout_tail = _tail_text(stdout_text)

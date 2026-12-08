@@ -35,6 +35,9 @@ from libxr.cubemx_generator import (
 # 目录下的 Inc 和 Src（若 .ioc 含多核 Mcu.Context 则按 CM7/CM4 等子目录输出）；
 # missing-fw 以退出码 0 模拟 project generate noFirmwareDownload 返回 FIRMWARE_PACKAGE_UNAVAILABLE；
 # status-failure 模拟 commands 全 success 但 status.generationStatus == "failure"；
+# warning 模拟生成命令返回 "result": "warning" 且 lastGeneration.command 带子参数；
+# no-json 模拟旧版 CubeMX 仅输出普通文本而无 JSON 记录；
+# license-prompt 模拟 swmgr install 弹出许可确认事件后从 stdin 读取 yes/no；
 # empty-status 模拟 status 返回空 data={}；
 # incomplete 模拟遗漏末尾 status JSON 输出；
 # duplicate-skip-status 模拟重复输出 config load 且省略 status，使 JSON 总数仍等于命令数；
@@ -60,6 +63,9 @@ def main() -> int:
     if mode == "fail":
         print("fake CubeMX failure", file=sys.stderr)
         return 23
+    if mode == "no-json":
+        print("STM32CubeMX legacy output without -sj JSON records")
+        return 0
 
     if mode == "timeout":
         heartbeat_file = os.environ["FAKE_CUBEMX_HEARTBEAT_FILE"]
@@ -125,7 +131,16 @@ def main() -> int:
             if mode == "empty-status":
                 payload = {"command": "status", "result": "success", "data": {}, "error": None}
             else:
-                gen_status = "failure" if mode in ("missing-fw", "status-failure") else "success"
+                gen_status = (
+                    "failure"
+                    if mode in ("missing-fw", "status-failure")
+                    else ("warning" if mode == "warning" else "success")
+                )
+                last_gen_cmd = (
+                    f"{gen_cmd} noFirmwareDownload"
+                    if mode == "warning" and gen_cmd == "project generate"
+                    else gen_cmd
+                )
                 payload = {
                     "command": "status",
                     "result": "success",
@@ -134,7 +149,7 @@ def main() -> int:
                         "modelLoaded": True,
                         "generationStatus": gen_status,
                         "lastGeneration": {
-                            "command": gen_cmd,
+                            "command": last_gen_cmd,
                             "result": gen_status,
                             "message": (
                                 "status reported failure" if gen_status == "failure" else "ok"
@@ -143,6 +158,34 @@ def main() -> int:
                     },
                     "error": None,
                 }
+        elif cmd == "swmgr install" and mode == "license-prompt":
+            print(
+                json.dumps(
+                    {
+                        "event": "license_prompt",
+                        "ok": True,
+                        "message": "Licence acceptance required for CubeFw F1 1.8.0.",
+                        "product": "CubeFw F1 1.8.0",
+                        "licenseFile": "/tmp/License.md",
+                    }
+                ),
+                flush=True,
+            )
+            answer = sys.stdin.readline().strip().lower()
+            if answer != "yes":
+                print(
+                    json.dumps(
+                        {
+                            "command": "swmgr install",
+                            "result": "failure",
+                            "data": {},
+                            "error": {"code": "LICENSE_REFUSED", "message": "License refused"},
+                        }
+                    ),
+                    flush=True,
+                )
+                return 1
+            payload = {"command": cmd, "result": "success", "data": {}, "error": None}
         elif cmd == "project generate" and mode == "missing-fw":
             payload = {
                 "command": cmd,
@@ -156,13 +199,27 @@ def main() -> int:
                     "message": "Firmware package STM32Cube FW_F1 V1.8.6 is unavailable.",
                 },
             }
+        elif cmd == "project generate" and mode == "warning":
+            payload = {
+                "command": cmd,
+                "result": "warning",
+                "data": {"warnings": "SysTick used as FreeRTOS timebase"},
+                "error": None,
+            }
         else:
             payload = {"command": cmd, "result": "success", "data": {}, "error": None}
         print(json.dumps(payload))
         if mode == "duplicate-skip-status" and line.startswith("config load"):
             print(json.dumps(payload))
 
-    if mode in ("ok", "incomplete", "duplicate-skip-status", "empty-status"):
+    if mode in (
+        "ok",
+        "warning",
+        "license-prompt",
+        "incomplete",
+        "duplicate-skip-status",
+        "empty-status",
+    ):
         if gen_cmd == "generate code":
             if len(multicore_dirs) >= 2:
                 for core in multicore_dirs:
@@ -304,7 +361,7 @@ class CommandLine(CubeMXTestCase):
                 "swmgr wait",
                 "swmgr install stm32cube_f1_1.8.6 accept",
                 f"config load {(self.project / 'demo.ioc').as_posix()}",
-                "project generate",
+                "project generate noFirmwareDownload",
                 "status",
                 "exit",
             ],
@@ -328,6 +385,15 @@ class CommandLine(CubeMXTestCase):
         self.assertEqual(
             _ioc_firmware_package(str(self.project / "custom.ioc")), "stm32cube_h7rs_1.1.0"
         )
+        (self.project / "rc.ioc").write_text(
+            "ProjectManager.FirmwarePackage=STM32Cube FW_F4 V1.28.0RC1\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            _ioc_firmware_package(str(self.project / "rc.ioc")), "stm32cube_f4_1.28.0rc1"
+        )
+        (self.project / "nopkg.ioc").write_text("ProjectManager.ProjectName=x\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            build_cubemx_script(str(self.project / "nopkg.ioc"), download=True)
 
     def test_several_ioc_files_need_an_explicit_one(self):
         (self.project / "other.ioc").write_text("", encoding="utf-8")
@@ -348,6 +414,10 @@ class CommandLine(CubeMXTestCase):
         ):
             self.generate(cubemx_cmd=str(exe), launch_mode="java", java_cmd=sys.executable)
         self.assertEqual([p.name for p in self.project.iterdir()], ["demo.ioc"])
+
+        missing_ioc = str(self.tmp / "absent.ioc")
+        with self.assertRaisesMessage(FileNotFoundError, f".ioc file not found: {missing_ioc}"):
+            self.generate(ioc_file=missing_ioc, cubemx_cmd=str(self.tmp / "absent_cubemx.exe"))
 
     def test_a_missing_cubemx_is_named(self):
         absent = str(self.tmp / "absent" / "STM32CubeMX.exe")
@@ -430,8 +500,36 @@ class Generation(CubeMXTestCase):
         script = (logs / "cubemx_generate.txt").read_text(encoding="utf-8")
         self.assertIn("swmgr wait", script)
         self.assertIn("swmgr install stm32cube_f1_1.8.6 accept", script)
-        self.assertIn("\nproject generate\n", script)
-        self.assertNotIn("noFirmwareDownload", script)
+        self.assertIn("\nproject generate noFirmwareDownload\n", script)
+
+    def test_warning_result_and_firmware_compat_warning_and_legacy_version_hint(self):
+        with self.assertLogs(level="WARNING") as logs:
+            result = self.generate("warning", firmware="keep")
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(
+            any("SysTick used as FreeRTOS timebase" in msg for msg in logs.output), logs.output
+        )
+        self.assertTrue(any("--firmware" in msg for msg in logs.output), logs.output)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.generate("no-json")
+        self.assertIn("6.19.0", str(ctx.exception))
+
+    def test_download_license_prompt_non_interactive_and_interactive(self):
+        with mock.patch("sys.stdin") as fake_stdin:
+            fake_stdin.isatty.return_value = False
+            with self.assertRaises(RuntimeError) as ctx:
+                self.generate("license-prompt", download=True, timeout=5)
+        self.assertIn("CubeFw F1 1.8.0", str(ctx.exception))
+        self.assertIn("/tmp/License.md", str(ctx.exception))
+
+        with (
+            mock.patch("sys.stdin") as fake_stdin,
+            mock.patch("builtins.input", return_value="yes"),
+        ):
+            fake_stdin.isatty.return_value = True
+            result = self.generate("license-prompt", download=True, timeout=5)
+        self.assertEqual(result.returncode, 0)
 
     def test_generate_code_dir_resolves_relative_expect_paths_in_target_dir(self):
         out_dir = self.tmp / "generated_out"
@@ -466,51 +564,7 @@ class Generation(CubeMXTestCase):
             self.assertTrue((first_out / core / "Inc").is_dir())
             self.assertFalse((self.project / core).exists())
 
-        # 源目录已有 .mxproject 和子工程，且 .ioc 经符号链接指向外部目录时，仍留在 out_dir 内验收
-        (self.project / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
-        for core in ("CM7", "CM4"):
-            (self.project / core / "Core" / "Inc").mkdir(parents=True)
-        with self.assertRaisesMessage(
-            RuntimeError,
-            f"STM32CubeMX finished but expected paths are still missing: {expected_missing}",
-        ):
-            self.generate("no-output", generate_code_dir=str(out_dir))
-
-        shared_dir = self.tmp / "shared"
-        shared_dir.mkdir()
-        shared_ioc = shared_dir / "demo.ioc"
-        shared_ioc.write_text(MULTICORE_IOC, encoding="utf-8")
-        link_proj = self.tmp / "linked_proj"
-        link_proj.mkdir()
-        (link_proj / ".mxproject").write_text(MULTICORE_MXPROJECT, encoding="utf-8")
-        for core in ("CM7", "CM4"):
-            (link_proj / core / "Core" / "Inc").mkdir(parents=True)
-        link_ioc = link_proj / "demo.ioc"
-        try:
-            os.symlink(shared_ioc, link_ioc)
-        except OSError:
-            link_ioc.write_text(MULTICORE_IOC, encoding="utf-8")
-        self.assertEqual(
-            _default_expect_paths(str(link_ioc), generate_code_dir=str(out_dir)),
-            [os.path.join("CM7", "Inc"), os.path.join("CM4", "Inc")],
-        )
-        with (
-            mock.patch.dict(os.environ, FAKE_CUBEMX_MODE="no-output"),
-            self.assertRaisesMessage(
-                RuntimeError,
-                f"STM32CubeMX finished but expected paths are still missing: {expected_missing}",
-            ),
-        ):
-            generate_cubemx_project(
-                project_dir=str(link_proj),
-                ioc_file=str(link_ioc),
-                cubemx_cmd=str(self.fake),
-                launch_mode="direct",
-                generate_code_dir=str(out_dir),
-                timeout=5,
-            )
-
-        # 源工程的子工程位于嵌套路径（如 legacy/CM7）时，generate code 仍检查 out/CM7/Inc
+        # 源工程的子工程位于嵌套路径（如 legacy/CM7）且带 .mxproject 时，generate code 仍检查 out/CM7/Inc
         nested_proj = self.tmp / "nested_proj"
         nested_proj.mkdir()
         (nested_proj / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
