@@ -2052,7 +2052,13 @@ def parse_ioc_file(ioc_path: str, context: str | None = None) -> dict[str, Any] 
                 parser.parse(parser.__class__.__name__[:-6])
 
         _drop_ungenerated_instances(config, raw_map)
-        _check_exti_nvic(raw_map, config.pin_registry, config.mcu_config.get("Family") or "")
+        _check_exti_nvic(
+            raw_map,
+            config.pin_registry,
+            config.mcu_config.get("Family") or "",
+            config.mcu_config.get("Type") or "",
+            config.mcu_config.get("Context") or "",
+        )
         return config.clean_structure()
     except Exception as e:
         logging.error(tr(f"Parsing failed: {str(e)}", f"解析失败：{str(e)}"))
@@ -2195,7 +2201,13 @@ def _drop_ungenerated_instances(config: ConfigurationManager, raw_map: dict[str,
             logging.warning(tr(f"{name} is not generated: {reason}", f"{name} 不会生成：{reason}"))
 
 
-def _check_exti_nvic(raw_map: dict[str, str], pins: dict[str, dict], family: str) -> None:
+def _check_exti_nvic(
+    raw_map: dict[str, str],
+    pins: dict[str, dict],
+    family: str,
+    mcu_type: str = "",
+    context: str = "",
+) -> None:
     """外部中断引脚所在 EXTI 线（或 port_gpio 的端口中断 GPIOx_IRQn）在 NVIC 中没有开启时记录警告。
     Warn about an external interrupt pin whose EXTI line (or port IRQ GPIOx_IRQn for
     `port_gpio` families) has no interrupt enabled in NVIC.
@@ -2207,7 +2219,7 @@ def _check_exti_nvic(raw_map: dict[str, str], pins: dict[str, dict], family: str
     EnableInterrupt() of LibXR enables the interrupt, it goes to Default_Handler. One
     interrupt may cover several lines, e.g. EXTI9_5_IRQn covers lines 5 to 9.
     """
-    if exti_scheme(family) == "port_gpio":
+    if exti_scheme(family, mcu_type, context) == "port_gpio":
         enabled_ports: set[str] = set()
         for key, value in raw_map.items():
             root, _, irq = key.partition(".")

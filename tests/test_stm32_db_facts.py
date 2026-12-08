@@ -115,6 +115,26 @@ class Stm32DbFactsTables(unittest.TestCase):
                 {"PA0": {"Signal": "GPXTI0"}},
                 "STM32WL3",
             )
+        # 省略 Mcu.Family 仅保留 Mcu.Type/Context 时，_check_exti_nvic 同样能识别 port_gpio 与 WL55 M0+
+        with self.assertLogs(level="WARNING") as logs:
+            analyzer._check_exti_nvic({}, {"PA0": {"Signal": "GPXTI0"}}, "", "STM32WB09KEVx")
+        self.assertTrue(any("GPIOA_IRQn" in msg for msg in logs.output), logs.output)
+        self.assertFalse(any("EXTI0_IRQn" in msg for msg in logs.output), logs.output)
+        with self.assertNoLogs(level="WARNING"):
+            analyzer._check_exti_nvic(
+                {"NVIC.GPIOA_IRQn": "true:0:0:false:false:true"},
+                {"PA0": {"Signal": "GPXTI0"}},
+                "",
+                "STM32WB09KEVx",
+            )
+        with self.assertNoLogs(level="WARNING"):
+            analyzer._check_exti_nvic(
+                {"NVIC2.EXTI15_4_IRQn": "true:0:0:false:false:true"},
+                {"PA5": {"Signal": "GPXTI5"}},
+                "",
+                "STM32WL55JCI6",
+                "CortexM0Plus",
+            )
 
     def test_fsdev_irqs_and_otg_phy_invariants(self):
         expected_fsdev = set(facts.FSDEV_WAKEUP_IRQS)
