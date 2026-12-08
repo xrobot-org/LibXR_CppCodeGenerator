@@ -55,10 +55,17 @@ class Stm32DbFactsTables(unittest.TestCase):
         self.assertEqual(
             facts.exti_scheme("", "STM32WL55JCI6", "CortexM0Plus"), "grouped_1_0_3_2_15_4"
         )
-        # port_gpio 家族（WB0/WL3/WL4）按端口映射 GPIOx_IRQn（WB0/WL3: A..B，WL4: A..D）
+        # port_gpio 家族（WB0/WL3/WL4）由 db 事实表给出允许端口（WB0/WL3: A..B，WL4: A..D）
+        self.assertEqual(facts.PORT_GPIO_PORTS_BY_FAMILY["STM32WB0"], ("A", "B"))
+        self.assertEqual(facts.PORT_GPIO_PORTS_BY_FAMILY["STM32WL3"], ("A", "B"))
+        self.assertEqual(facts.PORT_GPIO_PORTS_BY_FAMILY["STM32WL4"], ("A", "B", "C", "D"))
+        self.assertEqual(facts.port_gpio_ports("STM32WL", "STM32WL43CCVx"), ("A", "B", "C", "D"))
+        self.assertEqual(facts.port_gpio_ports("", "STM32WB09KEVx"), ("A", "B"))
+
         for fam in ("STM32WB0", "STM32WL3"):
             self.assertEqual(facts.exti_scheme(fam), "port_gpio")
             self.assertEqual(gen._get_exti_irq(0, "PA0", True, fam), "GPIOA_IRQn")
+            self.assertEqual(gen._get_exti_irq(0, "pa0", True, fam), "GPIOA_IRQn")
             self.assertEqual(gen._get_exti_irq(15, "PB15", True, fam), "GPIOB_IRQn")
             with self.assertRaises(gen.LibXRConfigError):
                 gen._get_exti_irq(0, "PC0", True, fam)
@@ -123,6 +130,14 @@ class Stm32DbFactsTables(unittest.TestCase):
             {"Mcu": {"Family": "STM32WL", "Type": "STM32WL43CCVx"}},
         )
         self.assertIn("GPIOD_IRQn", wl4_broad_args)
+        with self.assertRaises(gen.LibXRConfigError) as ctx:
+            gen._get_exti_irq(0, "PE0", True, "STM32WL", "STM32WL43CCVx")
+        self.assertIn("STM32WL43CCVx", str(ctx.exception))
+
+        # STM32WL3（M0+）与 STM32WL4（M33，仅有 ICACHE、无 L1 D-Cache）不应触发未知 D-Cache 告警
+        for no_dcache_fam in ("STM32WL3", "STM32WL4"):
+            with self.assertNoLogs(level="WARNING"):
+                self.assertEqual(gen._dcache_line_size({"Mcu": {"Family": no_dcache_fam}}), 0)
         # exti_scheme 重叠型号前缀按最长前缀优先匹配，即使短前缀插在前面也不误匹配
         with mock.patch.object(
             facts,
@@ -136,6 +151,7 @@ class Stm32DbFactsTables(unittest.TestCase):
             facts.EXTI_SCHEME_BY_FAMILY,
             facts.EXTI_SCHEME_BY_FAMILY_CONTEXT,
             facts.EXTI_SCHEME_PART_OVERRIDES,
+            facts.PORT_GPIO_PORTS_BY_FAMILY,
             facts.FSDEV_IRQ_BY_FAMILY,
             facts.FSDEV_IRQ_PART_OVERRIDES,
             facts.FSDEV_IRQ_REMAP_OVERRIDES,
@@ -507,6 +523,7 @@ class BuildStm32DbFactsScript(unittest.TestCase):
                 "exti_scheme_by_family": dict(facts.EXTI_SCHEME_BY_FAMILY),
                 "exti_scheme_by_family_context": dict(facts.EXTI_SCHEME_BY_FAMILY_CONTEXT),
                 "exti_scheme_part_overrides": dict(facts.EXTI_SCHEME_PART_OVERRIDES),
+                "port_gpio_ports_by_family": dict(facts.PORT_GPIO_PORTS_BY_FAMILY),
                 "usb_drd_families": tuple(facts.USB_DRD_FAMILIES),
                 "fsdev_irq_by_family": dict(facts.FSDEV_IRQ_BY_FAMILY),
                 "fsdev_irq_part_overrides": dict(facts.FSDEV_IRQ_PART_OVERRIDES),

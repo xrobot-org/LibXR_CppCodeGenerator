@@ -39,6 +39,7 @@ from libxr.stm32_db_facts import (
     OTG_ULPI_MODES,
     exti_scheme,
     fsdev_part_override_irqs,
+    port_gpio_ports,
 )
 
 # --------------------------
@@ -938,20 +939,24 @@ def _get_exti_irq(
 
     scheme = exti_scheme(mcu_family, mcu_type, context)
     if scheme == "port_gpio":
-        mcu_label = mcu_family or mcu_type
-        allowed_ports = (
-            ("A", "B", "C", "D")
-            if mcu_family.upper().startswith("STM32WL4") or mcu_type.upper().startswith("STM32WL4")
-            else ("A", "B")
-        )
-        port_letter = port[1] if len(port) >= 2 and port[0] == "P" else ""
+        mcu_label = mcu_type or mcu_family
+        allowed_ports = port_gpio_ports(mcu_family, mcu_type)
+        port_upper = port.upper()
+        port_letter = port_upper[1] if len(port_upper) >= 2 and port_upper[0] == "P" else ""
         if port_letter in allowed_ports:
             return f"GPIO{port_letter}_IRQn"
-        allowed_str = "/".join(f"GPIO{p}_IRQn" for p in allowed_ports)
+        if allowed_ports:
+            allowed_str = "/".join(f"GPIO{p}_IRQn" for p in allowed_ports)
+            raise LibXRConfigError(
+                tr(
+                    f"{mcu_label} port EXTI only supports {allowed_str}, got {port}",
+                    f"{mcu_label} 的端口 EXTI 仅支持 {allowed_str}，实际收到 {port}",
+                )
+            )
         raise LibXRConfigError(
             tr(
-                f"{mcu_label} port EXTI only supports {allowed_str}, got {port}",
-                f"{mcu_label} 的端口 EXTI 仅支持 {allowed_str}，实际收到 {port}",
+                f"No port EXTI IRQs recorded for {mcu_label} (got {port})",
+                f"未找到 {mcu_label} 的端口 EXTI 中断定义（收到 {port}）",
             )
         )
     if scheme == "shared_0_1_2_3_4_15":
@@ -1798,6 +1803,8 @@ _NO_DCACHE_FAMILIES = frozenset(
         "STM32WB0",
         "STM32WBA",
         "STM32WL",
+        "STM32WL3",
+        "STM32WL4",
     }
 )
 # Cortex-M7 和 Cortex-M55 的数据 cache 行固定为 32 字节（CMSIS 的 __SCB_DCACHE_LINE_SIZE）。

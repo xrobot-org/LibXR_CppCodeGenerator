@@ -36,6 +36,7 @@ _LEGACY_OTG_PHY_PARAMETERS = {
 }
 _LEGACY_OTG_EMBEDDED_HS_MODES = ("OTG/Dual-Role-Device-HS",)
 _LEGACY_FSDEV_WAKEUP_IRQS = ("USB_WKUP_IRQn",)
+_PORT_GPIO_IRQ_RE = re.compile(r"GPIO([A-Z])_IRQn")
 
 
 def _local_tag(elem: ET.Element) -> str:
@@ -352,6 +353,7 @@ def extract_facts(db_mcu_dir: str) -> dict:
     family_exti_counts: dict[str, Counter[str]] = defaultdict(Counter)
     family_exti_entries: dict[str, list[tuple[str, str]]] = defaultdict(list)
     family_context_exti: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    family_port_gpio_ports: dict[str, set[str]] = defaultdict(set)
 
     usb_drd_families: set[str] = set()
     family_fsdev_irqs: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)
@@ -400,6 +402,11 @@ def extract_facts(db_mcu_dir: str) -> dict:
         if primary_scheme is not None:
             family_exti_counts[family][primary_scheme] += 1
             family_exti_entries[family].append((ref_name, primary_scheme))
+            if primary_scheme == "port_gpio":
+                for irq in combined_irqs:
+                    match = _PORT_GPIO_IRQ_RE.fullmatch(irq)
+                    if match is not None:
+                        family_port_gpio_ports[family].add(match.group(1))
         # 仅当同一颗芯片内部不同核使用了不同 EXTI 分线方案（如 STM32WL55 CM4 vs CM0+）时记录上下文特例；
         # 单核双 NVIC（如 STM32H7R/H7S）归入型号前缀特例，不进入上下文表。
         if len(set(core_schemes.values())) > 1:
@@ -493,10 +500,17 @@ def extract_facts(db_mcu_dir: str) -> dict:
         sorted({irq for lines in all_line_tuples for irq in lines} | fsdev_wakeup_irqs)
     )
 
+    port_gpio_ports_by_family = {
+        fam: tuple(sorted(ports))
+        for fam, ports in sorted(family_port_gpio_ports.items())
+        if exti_scheme_by_family.get(fam) == "port_gpio" and ports
+    }
+
     return {
         "exti_scheme_by_family": exti_scheme_by_family,
         "exti_scheme_by_family_context": exti_scheme_by_family_context,
         "exti_scheme_part_overrides": _sorted_part_overrides(exti_scheme_part_overrides),
+        "port_gpio_ports_by_family": port_gpio_ports_by_family,
         "usb_drd_families": tuple(sorted(usb_drd_families)),
         "fsdev_irq_by_family": fsdev_irq_by_family,
         "fsdev_irq_part_overrides": _sorted_part_overrides(fsdev_irq_part_overrides),
@@ -552,6 +566,11 @@ def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
         )
         if not facts[name]
     ]
+    missing_port_gpio_ports = sorted(
+        fam
+        for fam, sch in facts["exti_scheme_by_family"].items()
+        if sch == "port_gpio" and not facts["port_gpio_ports_by_family"].get(fam)
+    )
     has_wl_ctx = ("STM32WL", "CORTEXM0PLUS") in facts["exti_scheme_by_family_context"]
     baseline_regressions: dict[str, list] = {}
     baseline = _load_bundled_baseline()
@@ -560,6 +579,7 @@ def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
             ("EXTI_SCHEME_BY_FAMILY", "exti_scheme_by_family"),
             ("EXTI_SCHEME_BY_FAMILY_CONTEXT", "exti_scheme_by_family_context"),
             ("EXTI_SCHEME_PART_OVERRIDES", "exti_scheme_part_overrides"),
+            ("PORT_GPIO_PORTS_BY_FAMILY", "port_gpio_ports_by_family"),
             ("USB_DRD_FAMILIES", "usb_drd_families"),
             ("FSDEV_IRQ_BY_FAMILY", "fsdev_irq_by_family"),
             ("FSDEV_IRQ_PART_OVERRIDES", "fsdev_irq_part_overrides"),
@@ -573,13 +593,21 @@ def _validate_full_db_coverage(facts: dict, db_mcu_dir: str) -> None:
             ("OTG_EMBEDDED_HS_MODES", "otg_embedded_hs_modes"),
         )
         for attr, key in comparisons:
-            missing_keys = sorted(set(getattr(baseline, attr)) - set(facts[key]), key=str)
+            missing_keys = sorted(set(getattr(baseline, attr, ())) - set(facts[key]), key=str)
             if missing_keys:
                 baseline_regressions[attr] = missing_keys
-    if missing_schemes or missing_families or missing_usb or not has_wl_ctx or baseline_regressions:
+    if (
+        missing_schemes
+        or missing_families
+        or missing_port_gpio_ports
+        or missing_usb
+        or not has_wl_ctx
+        or baseline_regressions
+    ):
         raise ValueError(
             f"Incomplete CubeMX db/mcu directory {db_mcu_dir}: "
             f"missing_schemes={missing_schemes}, missing_families={missing_families}, "
+            f"missing_port_gpio_ports={missing_port_gpio_ports}, "
             f"wl_cm0plus_ctx={has_wl_ctx}, empty_usb_tables={missing_usb}, "
             f"baseline_regressions={baseline_regressions}"
         )
@@ -652,6 +680,20 @@ def _render_module(facts: dict) -> str:
             "    }",
             ")",
             "",
+            "PORT_GPIO_PORTS_BY_FAMILY: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(",
+            "    {",
+        ]
+    )
+    for fam, ports in facts["port_gpio_ports_by_family"].items():
+        ports_repr = ", ".join(f'"{p}"' for p in ports)
+        if len(ports) == 1:
+            ports_repr += ","
+        lines.append(f'        "{fam}": ({ports_repr}),')
+    lines.extend(
+        [
+            "    }",
+            ")",
+            "",
             "",
             "def _normalize_exti_context(context: str) -> str:",
             '    """把调用方传入的核上下文（如 CortexM0+、CM0+、CM0PLUS）归一化为 CORTEXM0PLUS。',
@@ -663,9 +705,9 @@ def _render_module(facts: dict) -> str:
             "    return cleaned",
             "",
             "",
-            'def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:',
-            '    """按上下文、型号前缀和系列查表返回 EXTI 向量分组规则。',
-            "    Look up the EXTI vector grouping scheme by context, part prefix, and MCU family.",
+            'def _resolve_exti_family(mcu_family: str, mcu_type: str = "") -> str:',
+            '    """结合型号前缀收窄宽泛或缺失的系列名（如 STM32WL + STM32WL4* -> STM32WL4）。',
+            "    Resolve/narrow a missing or broad MCU family from known EXTI family prefixes in `mcu_type`.",
             '    """',
             "    family = mcu_family.upper()",
             "    part = mcu_type.upper()",
@@ -674,6 +716,15 @@ def _render_module(facts: dict) -> str:
             "            if part.startswith(fam) and (not family or len(fam) > len(family)):",
             "                family = fam",
             "                break",
+            "    return family",
+            "",
+            "",
+            'def exti_scheme(mcu_family: str, mcu_type: str = "", context: str = "") -> str:',
+            '    """按上下文、型号前缀和系列查表返回 EXTI 向量分组规则。',
+            "    Look up the EXTI vector grouping scheme by context, part prefix, and MCU family.",
+            '    """',
+            "    family = _resolve_exti_family(mcu_family, mcu_type)",
+            "    part = mcu_type.upper()",
             "    if context:",
             "        norm_ctx = _normalize_exti_context(context)",
             "        if (family, norm_ctx) in EXTI_SCHEME_BY_FAMILY_CONTEXT:",
@@ -687,6 +738,19 @@ def _render_module(facts: dict) -> str:
             '        if scheme == "port_gpio" and family.startswith(fam):',
             "            return scheme",
             '    return "split_5_9_10_15"',
+            "",
+            "",
+            'def port_gpio_ports(mcu_family: str, mcu_type: str = "") -> tuple[str, ...]:',
+            '    """按系列与型号前缀返回 `port_gpio` 家族支持端口级 EXTI 中断的端口字母元组。',
+            "    Return the tuple of GPIO port letters with port-level EXTI IRQs for a `port_gpio` MCU.",
+            '    """',
+            "    family = _resolve_exti_family(mcu_family, mcu_type)",
+            "    if family in PORT_GPIO_PORTS_BY_FAMILY:",
+            "        return PORT_GPIO_PORTS_BY_FAMILY[family]",
+            "    for fam, ports in PORT_GPIO_PORTS_BY_FAMILY.items():",
+            "        if family.startswith(fam):",
+            "            return ports",
+            "    return ()",
             "",
             "",
             "# 2. USB (FSDEV / USB_DRD_FS / OTG) 窄事实表",
