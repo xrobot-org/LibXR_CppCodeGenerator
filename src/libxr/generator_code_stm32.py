@@ -939,12 +939,20 @@ def _get_exti_irq(
     scheme = exti_scheme(mcu_family, mcu_type, context)
     if scheme == "port_gpio":
         mcu_label = mcu_family or mcu_type
+        allowed_ports = (
+            ("A", "B", "C", "D")
+            if mcu_family.startswith("STM32WL4")
+            or (not mcu_family and mcu_type.startswith("STM32WL4"))
+            else ("A", "B")
+        )
+        port_letter = port[1] if len(port) >= 2 and port[0] == "P" else ""
+        if port_letter in allowed_ports:
+            return f"GPIO{port_letter}_IRQn"
+        allowed_str = "/".join(f"GPIO{p}_IRQn" for p in allowed_ports)
         raise LibXRConfigError(
             tr(
-                f"{mcu_label} GPIO EXTI uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
-                "uint16_t) and conflicts with current LibXR stm32_gpio.cpp",
-                f"{mcu_label} 的 GPIO EXTI 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, "
-                "uint16_t)，与当前 LibXR stm32_gpio.cpp 冲突",
+                f"{mcu_label} port EXTI only supports {allowed_str}, got {port}",
+                f"{mcu_label} 的端口 EXTI 仅支持 {allowed_str}，实际收到 {port}",
             )
         )
     if scheme == "shared_0_1_2_3_4_15":
@@ -4205,21 +4213,6 @@ def generate_full_code(
     if use_xrobot:
         reject_user_xrobot_main(existing_code)
         existing_code = _without_default_loop(existing_code)
-    mcu_info = project_data.get("Mcu", {})
-    mcu_family = mcu_info.get("Family") or ""
-    mcu_type = mcu_info.get("Type") or ""
-    if (mcu_family or mcu_type) and (
-        exti_scheme(mcu_family, mcu_type, mcu_info.get("Context") or "") == "port_gpio"
-    ):
-        mcu_label = mcu_family or mcu_type
-        raise LibXRConfigError(
-            tr(
-                f"{mcu_label} HAL uses 2-arg HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t) "
-                "and conflicts with current LibXR stm32_gpio.cpp",
-                f"{mcu_label} 的 HAL 使用双参 HAL_GPIO_EXTI_Callback(GPIO_TypeDef*, uint16_t)，"
-                "与当前 LibXR stm32_gpio.cpp 冲突",
-            )
-        )
     _default_usb_enables(project_data.get("Peripherals", {}))
     # DMA 缓冲区先登记，外设对象才能按缓冲区的存储方式引用它们。
     # The DMA buffers are registered first, so that the peripheral objects can refer to them
