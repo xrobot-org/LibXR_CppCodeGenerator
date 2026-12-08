@@ -941,8 +941,7 @@ def _get_exti_irq(
         mcu_label = mcu_family or mcu_type
         allowed_ports = (
             ("A", "B", "C", "D")
-            if mcu_family.startswith("STM32WL4")
-            or (not mcu_family and mcu_type.startswith("STM32WL4"))
+            if mcu_family.upper().startswith("STM32WL4") or mcu_type.upper().startswith("STM32WL4")
             else ("A", "B")
         )
         port_letter = port[1] if len(port) >= 2 and port[0] == "P" else ""

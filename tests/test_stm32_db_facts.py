@@ -106,6 +106,23 @@ class Stm32DbFactsTables(unittest.TestCase):
             {"Mcu": {"Type": "STM32WL43CCVx"}},
         )
         self.assertIn("GPIOD_IRQn", wl4_args)
+
+        # Mcu.Family 为宽泛系列（如 STM32WL/STM32WB）时，更具体的 port_gpio 型号前缀仍需覆盖生效
+        self.assertEqual(facts.exti_scheme("STM32WL", "STM32WL43CCVx"), "port_gpio")
+        self.assertEqual(facts.exti_scheme("STM32WL", "STM32WL33KCVx"), "port_gpio")
+        self.assertEqual(facts.exti_scheme("STM32WB", "STM32WB09KEVx"), "port_gpio")
+        self.assertEqual(
+            gen._get_exti_irq(3, "PD3", True, "STM32WL", "STM32WL43CCVx"),
+            "GPIOD_IRQn",
+        )
+        gen.reset_settings()
+        gen.initialize_registry(False)
+        _, wl4_broad_args = gen.generate_gpio_declaration(
+            "PD3",
+            {"GPXTI": True},
+            {"Mcu": {"Family": "STM32WL", "Type": "STM32WL43CCVx"}},
+        )
+        self.assertIn("GPIOD_IRQn", wl4_broad_args)
         # exti_scheme 重叠型号前缀按最长前缀优先匹配，即使短前缀插在前面也不误匹配
         with mock.patch.object(
             facts,
