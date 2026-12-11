@@ -12,15 +12,12 @@ SPI:
 I2C:
   i2c1:
     buffer_size: 32
-    dma_enable_min_size: 3
     dma_section: ''
   i2c2:
     buffer_size: 32
-    dma_enable_min_size: 3
     dma_section: ''
   i2c3:
     buffer_size: 32
-    dma_enable_min_size: 3
     dma_section: ''
 USART:
   usart1:

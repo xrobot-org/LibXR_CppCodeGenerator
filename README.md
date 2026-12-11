@@ -165,7 +165,7 @@ extern "C" void app_main(void)
   // SPI, UART, I2C
   static STM32SPI spi1(&hspi1, spi1_rx_buf, spi1_tx_buf, UINT32_MAX);
   static STM32UART usart1(&huart1, usart1_rx_buf, usart1_tx_buf, 5);
-  static STM32I2C i2c1(&hi2c1, i2c1_buf, 3);
+  static STM32I2C i2c1(&hi2c1, i2c1_buf);
   // ...
 }
 ```

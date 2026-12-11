@@ -648,7 +648,6 @@ def _i2c_section(i2cs: list, clocks: dict[str, str]) -> list[str]:
         f"{INDENT}// I2C: async interrupt; optional staging buffer for multi-segment DMA writes."
     ]
     for name, instance, _record, _channel in i2cs:
-        _instance_settings("I2C", name)
         if "dma_enable_min_size" in _settings_of("I2C", name):
             stm32._warn_deprecated_i2c_dma_min_size(name)
         lines += layout_statement(
