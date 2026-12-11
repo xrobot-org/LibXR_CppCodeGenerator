@@ -1932,11 +1932,28 @@ def _spi_uses_dma(config: dict) -> bool:
 
 
 def _i2c_uses_dma(config: dict) -> bool:
-    """I2C 实例的配置 config 中两个方向都开启了 DMA 时为 True；只有一个方向开启时 I2C 也不用 DMA。
-    True when the configuration config of an I2C instance enables DMA in both directions; with
-    DMA in a single direction the I2C does not use DMA either.
+    """I2C 实例的配置 config 中至少一个方向开启了 DMA 时为 True；两个方向都未开启时只走中断。
+    True when the configuration config of an I2C instance enables DMA in at least one
+    direction; when neither direction enables DMA, STM32I2C uses interrupt mode only.
     """
-    return all(config.get(f"DMA_{direction}") == "ENABLE" for direction in ("RX", "TX"))
+    return any(config.get(f"DMA_{direction}") == "ENABLE" for direction in ("RX", "TX"))
+
+
+def _warn_deprecated_i2c_dma_min_size(name: str) -> None:
+    """提示 libxr_config.yaml 中残留的 I2C.<name>.dma_enable_min_size 已失效并被忽略。
+    Warn that a legacy I2C.<name>.dma_enable_min_size setting in libxr_config.yaml is
+    deprecated and ignored.
+    """
+    logging.warning(
+        tr(
+            f"libxr_config.yaml: I2C.{name}.dma_enable_min_size is deprecated and ignored; "
+            "the configurable DMA size threshold has been removed and each I2C driver "
+            "selects its own transfer path. Remove this key from libxr_config.yaml",
+            f"libxr_config.yaml：I2C.{name}.dma_enable_min_size 已弃用并被忽略；"
+            "已移除可配置的 DMA 长度阈值，传输路径由各 I2C 驱动按自身规则选择，可从 "
+            "libxr_config.yaml 中删除该键",
+        )
+    )
 
 
 def dma_argument(name: str) -> "str | Braces":
@@ -2746,46 +2763,30 @@ class PeripheralFactory:
 
     @staticmethod
     def _generate_i2c(instance: str, config: dict) -> tuple:
-        """生成使用 <instance>_buf 缓冲区的 STM32I2C 对象。
-        Generate the STM32I2C object with the <instance>_buf buffer.
+        """生成使用 `<instance>_buf` 缓冲区的 STM32I2C 对象。
+        Generate the STM32I2C object with the `<instance>_buf` buffer.
 
-        两个方向都开启了 DMA 的 I2C（见 _i2c_uses_dma()）使用 dma_enable_min_size（默认为 3）；
-        其余 I2C（含单方向开启 DMA）将 dma_enable_min_size 写成 UINT32_MAX，总走轮询路径，
-        不读写 dma_enable_min_size；仅单方向开启 DMA 时记录警告。
-        An I2C with DMA in both directions (see _i2c_uses_dma()) reads dma_enable_min_size
-        (default 3); any other I2C, one with DMA in a single direction included, writes
-        UINT32_MAX so it always polls without reading or writing dma_enable_min_size, and
-        warns when only one direction enables DMA.
+        新版 `STM32I2C` 构造函数只接收句柄与缓冲区（全异步 DMA / IT，不再接收
+        `dma_enable_min_size`）；任意方向开启 DMA 时仍通过 `_i2c_uses_dma()` 追踪
+        `<instance>_buf` 的 DMA 段放置；配置文件里遗留 `dma_enable_min_size` 时发出
+        弃用警告并忽略。
+        The `STM32I2C` constructor takes only the HAL handle and buffer (fully async
+        DMA/IT without `dma_enable_min_size`); `_i2c_uses_dma()` tracks DMA placement of
+        `<instance>_buf` whenever RX or TX enables DMA, and a legacy
+        `dma_enable_min_size` key logs a deprecation warning and is ignored.
         """
+        del config
         name = instance.lower()
-        if _i2c_uses_dma(config):
-            i2c_config = _settings("I2C", name)
-            dma_min_size = _integer(
-                f"I2C.{name}.dma_enable_min_size",
-                i2c_config.setdefault("dma_enable_min_size", 3),
-                0,
-            )
-        else:
-            dma_min_size = "UINT32_MAX"
-            directions = [d for d in ("RX", "TX") if config.get(f"DMA_{d}") == "ENABLE"]
-            if directions:
-                on, off = directions[0], ({"RX", "TX"} - set(directions)).pop()
-                logging.warning(
-                    tr(
-                        f"{instance} has DMA for {on} only; an I2C uses DMA only with DMA for "
-                        f"both RX and TX, so {name} takes the polling path and its {on} DMA "
-                        f"channel is not used. Enable DMA for {off} in STM32CubeMX to use DMA",
-                        f"{instance} 只有 {on} 方向开启了 DMA；I2C 只在 RX 和 TX 都有 DMA 时使用 "
-                        f"DMA，{name} 走轮询路径，{on} 的 DMA 通道不被使用。需要 DMA 时请在 "
-                        f"STM32CubeMX 中为 {off} 开启 DMA",
-                    )
-                )
+        i2c_settings = libxr_settings.get("I2C")
+        instance_cfg = i2c_settings.get(name) if isinstance(i2c_settings, dict) else None
+        if isinstance(instance_cfg, dict) and "dma_enable_min_size" in instance_cfg:
+            _warn_deprecated_i2c_dma_min_size(name)
         _use_header("stm32_i2c.hpp")
         _use_handle("I2C_HandleTypeDef", f"h{name}")
         _register_device(name, "I2C")
         return "i2c", layout_statement(
             f"static STM32I2C {name}",
-            [f"&h{name}", dma_argument(f"{name}_buf"), str(dma_min_size)],
+            [f"&h{name}", dma_argument(f"{name}_buf")],
         )
 
     @staticmethod

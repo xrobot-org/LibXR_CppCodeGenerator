@@ -86,7 +86,7 @@ MSPM0_DEFAULTS = {
     # 只有 MSPM0_UART_EXTEND_INIT 的 UART 有：接收 DMA 环的字节数（偶数）。
     # Only a UART of MSPM0_UART_EXTEND_INIT has it: the bytes of the receive DMA ring (even).
     "UART_EXTEND": {"rx_dma_buffer_size": 128},
-    "I2C": {"buffer_size": 32, "dma_enable_min_size": 8},
+    "I2C": {"buffer_size": 32},
     "SPI": {"tx_buffer_size": 32, "rx_buffer_size": 32, "dma_enable_min_size": 3},
 }
 STM32_ONLY_SECTIONS = (
@@ -464,11 +464,11 @@ def _extend_uarts(project_data: dict, uarts: list) -> set[str]:
 
 
 def _buffers(peripherals: dict, extend: set[str]) -> list[str]:
-    """DMA 缓冲区的定义：UART 发送缓冲是两个半区（2 x N，按 size_t 对齐），SPI 收发各一，I2C 是
-    轮询与 DMA 之间的暂存区。
+    """DMA 缓冲区的定义：UART 发送缓冲是两个半区（2 x N，按 size_t 对齐），SPI 收发各一，I2C 为
+    可选的多段写（DMA）拼接暂存区。
     The DMA buffer declarations: a UART transmit buffer holds two halves (2 x N, aligned as
-    size_t), an SPI gets one for each direction and an I2C one staging area between polling and
-    DMA.
+    size_t), an SPI gets one for each direction and an I2C an optional staging buffer for
+    multi-segment DMA writes.
     """
     lines: list[str] = []
     for name, instance, _record, _channel in peripherals.get("UART", []):
@@ -491,13 +491,13 @@ def _buffers(peripherals: dict, extend: set[str]) -> list[str]:
         heading = [
             "// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; a UART Extend with",
             "// DMA RX also gets its receive ring. The SPI DMA buffers are split in two halves as",
-            "// well; the I2C driver uses polling, its buffer is the staging area for DMA transfers.",
+            "// well; an I2C buffer is an optional staging buffer for multi-segment DMA writes.",
         ]
     else:
         heading = [
             "// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; the receive side",
-            "// runs on byte interrupts. The SPI DMA buffers are split in two halves as well; the",
-            "// I2C driver uses polling, its buffer is the staging area for DMA transfers.",
+            "// runs on byte interrupts. The SPI DMA buffers are split in two halves as well; an",
+            "// I2C buffer is an optional staging buffer for multi-segment DMA writes.",
         ]
     return heading + lines
 
@@ -636,24 +636,27 @@ def _uart_section(uarts: list, extend: set[str]) -> list[str]:
 
 
 def _i2c_section(i2cs: list, clocks: dict[str, str]) -> list[str]:
-    """I2C 对象：轮询驱动，缓冲是 DMA 传输的暂存区；时钟是所在电源域的 BUSCLK（clocks 中的
-    实参，见 _clocks()）。
-    The I2C objects: the polling driver whose buffer stages DMA transfers; the clock is the
-    BUSCLK of the power domain (the argument in clocks, see _clocks()).
+    """I2C 对象：中断异步驱动，缓冲是可选的多段写（DMA）拼接暂存区；时钟是所在电源域的
+    BUSCLK（clocks 中的实参，见 _clocks()）。
+    The I2C objects: async interrupt driver with an optional staging buffer for multi-segment
+    DMA writes; the clock is the BUSCLK of the power domain (the argument in clocks, see
+    _clocks()).
     """
     if not i2cs:
         return []
-    lines = [f"{INDENT}// I2C: polling; the buffer stages DMA transfers."]
+    lines = [
+        f"{INDENT}// I2C: async interrupt; optional staging buffer for multi-segment DMA writes."
+    ]
     for name, instance, _record, _channel in i2cs:
-        settings = _instance_settings("I2C", name)
+        if "dma_enable_min_size" in _settings_of("I2C", name):
+            stm32._warn_deprecated_i2c_dma_min_size(name)
         lines += layout_statement(
             f"static MSPM0I2C {name}",
             [
                 f"MSPM0_I2C_INIT({instance}",
                 clocks[instance],
                 f"{name}_buf",
-                f"sizeof({name}_buf)",
-                f"{settings['dma_enable_min_size']})",
+                f"sizeof({name}_buf))",
                 Braces(f"{instance}_BUS_SPEED_HZ"),
             ],
         )

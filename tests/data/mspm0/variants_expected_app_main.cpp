@@ -41,7 +41,7 @@ static constexpr uint32_t SPI_1_CLK_FREQ = MFCLK_FREQ / 4;
 
 // DMA buffers. A UART gets 2 x N bytes for its two transmit halves; a UART Extend with
 // DMA RX also gets its receive ring. The SPI DMA buffers are split in two halves as
-// well; the I2C driver uses polling, its buffer is the staging area for DMA transfers.
+// well; an I2C buffer is an optional staging buffer for multi-segment DMA writes.
 alignas(size_t) static uint8_t uart0_tx_buf[2 * 128];
 alignas(4) static uint8_t uart0_rx_dma_buf[128];
 alignas(4) static uint8_t spi1_rx_buf[32];
@@ -75,9 +75,9 @@ extern "C" void app_main(void)
                          uart0_tx_buf, sizeof(uart0_tx_buf), 5, uart0_rx_dma_buf,
                          sizeof(uart0_rx_dma_buf), 128));
 
-  // I2C: polling; the buffer stages DMA transfers.
-  static MSPM0I2C i2c0(MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf),
-                       8), {I2C_0_BUS_SPEED_HZ});
+  // I2C: async interrupt; optional staging buffer for multi-segment DMA writes.
+  static MSPM0I2C i2c0(MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf)),
+                       {I2C_0_BUS_SPEED_HZ});
 
   // SPI: DMA for transfers longer than the threshold.
   static MSPM0SPI spi1(MSPM0_SPI_INIT(SPI_1, SPI_1_CLK_FREQ, DMA_CH_SPI1_RX,

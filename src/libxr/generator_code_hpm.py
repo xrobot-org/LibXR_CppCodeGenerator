@@ -365,7 +365,7 @@ def _i2c_section(i2cs: list) -> list[str]:
     """
     if not i2cs:
         return []
-    lines = [f"{INDENT}// I2C: blocking transfers; the DMA-backed background path runs on dma_mgr."]
+    lines = [f"{INDENT}// I2C: async transfers via dma_mgr DMA (with FIFO interrupt fallback)."]
     for name, instance, _record, _channel in i2cs:
         speed = _setting_int(f"I2C.{name}.speed", _instance_settings("I2C", name)["speed"])
         if speed not in I2C_SPEEDS:

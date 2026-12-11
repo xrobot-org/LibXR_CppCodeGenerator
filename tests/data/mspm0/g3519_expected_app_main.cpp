@@ -49,8 +49,8 @@ static constexpr uint32_t PD1_BUSCLK_FREQ = CPUCLK_FREQ;
 #define DMA_CH_UART7_TX_LIBXR_UART_TX 1
 
 // DMA buffers. A UART gets 2 x N bytes for its two transmit halves; the receive side
-// runs on byte interrupts. The SPI DMA buffers are split in two halves as well; the
-// I2C driver uses polling, its buffer is the staging area for DMA transfers.
+// runs on byte interrupts. The SPI DMA buffers are split in two halves as well; an
+// I2C buffer is an optional staging buffer for multi-segment DMA writes.
 alignas(size_t) static uint8_t uart0_tx_buf[2 * 128];
 alignas(size_t) static uint8_t uart1_tx_buf[2 * 128];
 alignas(size_t) static uint8_t uart7_tx_buf[2 * 128];
@@ -85,11 +85,11 @@ extern "C" void app_main(void)
   static MSPM0UART uart7(MSPM0_UART_MAIN_INIT(UART_7, DMA_CH_UART7_TX, uart7_tx_buf,
                          sizeof(uart7_tx_buf), 5, 128));
 
-  // I2C: polling; the buffer stages DMA transfers.
-  static MSPM0I2C i2c0(MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf),
-                       8), {I2C_0_BUS_SPEED_HZ});
-  static MSPM0I2C i2c1(MSPM0_I2C_INIT(I2C_1, PD0_BUSCLK_FREQ, i2c1_buf, sizeof(i2c1_buf),
-                       8), {I2C_1_BUS_SPEED_HZ});
+  // I2C: async interrupt; optional staging buffer for multi-segment DMA writes.
+  static MSPM0I2C i2c0(MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf)),
+                       {I2C_0_BUS_SPEED_HZ});
+  static MSPM0I2C i2c1(MSPM0_I2C_INIT(I2C_1, PD0_BUSCLK_FREQ, i2c1_buf, sizeof(i2c1_buf)),
+                       {I2C_1_BUS_SPEED_HZ});
 
   // SPI: DMA for transfers longer than the threshold.
   static MSPM0SPI spi1(MSPM0_SPI_INIT(SPI_1, PD1_BUSCLK_FREQ, DMA_CH_SPI1_RX,
