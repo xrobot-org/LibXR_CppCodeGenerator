@@ -537,7 +537,8 @@ class Generation(MSPM0TestCase):
         settings = self.settings(root)
         self.assertEqual(settings["terminal_source"], "uart0")
         self.assertEqual(settings["UART"]["uart0"]["tx_buffer_size"], 128)
-        self.assertEqual(settings["I2C"]["i2c0"]["dma_enable_min_size"], 8)
+        self.assertEqual(settings["I2C"]["i2c0"]["buffer_size"], 32)
+        self.assertNotIn("dma_enable_min_size", settings["I2C"]["i2c0"])
         self.assertEqual(settings["SPI"]["spi1"]["tx_buffer_size"], 32)
         self.assertIn("frequency", settings["PWM"]["pwm_tima1_c0"])
         self.assertNotIn("USART", settings)
@@ -545,6 +546,20 @@ class Generation(MSPM0TestCase):
         # 缓冲区按设置写出，重新生成只写有变化的文件之外，文本保持不变。
         # The buffers follow the settings; regenerating the same project writes the same text.
         self.assertIn("static uint8_t uart0_tx_buf[2 * 128];", code)
+
+    def test_legacy_i2c_dma_enable_min_size_logs_deprecation_warning(self):
+        root, _code = self.generate("g3507")
+
+        def add_legacy_key(settings):
+            settings["I2C"]["i2c0"]["dma_enable_min_size"] = 8
+
+        self.settings(root, add_legacy_key)
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.regenerate(root)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("I2C.i2c0.dma_enable_min_size is deprecated and ignored", logs.output[0])
+        self.assertIn("MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf))", code)
+        self.assertEqual(self.settings(root)["I2C"]["i2c0"]["dma_enable_min_size"], 8)
 
     def test_a_configured_frequency_and_changed_sizes_are_applied(self):
         root, _code = self.generate("g3507")

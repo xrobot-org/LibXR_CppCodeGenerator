@@ -1793,7 +1793,7 @@ class PeripheralObjects(GeneratorTestCase):
                 "  static STM32PWM pwm_tim1_ch1(&htim1, TIM_CHANNEL_1, false);",
                 "  static STM32PWM pwm_tim1_ch1n(&htim1, TIM_CHANNEL_1, true);",
                 "  static STM32UART usart1(&huart1, {nullptr, 0}, {nullptr, 0}, 5);",
-                "  static STM32I2C i2c1(&hi2c1, i2c1_buf, UINT32_MAX);",
+                "  static STM32I2C i2c1(&hi2c1, i2c1_buf);",
                 "  static STM32SPI spi1(&hspi1, spi1_rx_buf, spi1_tx_buf, UINT32_MAX);",
                 "  static STM32CAN can1(&hcan1, 5);",
                 "  static STM32CANFD fdcan2(&hfdcan2, 5);",
@@ -2193,12 +2193,16 @@ class PeripheralObjects(GeneratorTestCase):
             "i2c1": {"buffer_size": 32},
             "i2c2": {"buffer_size": 32, "dma_enable_min_size": 8},
             "i2c3": {"buffer_size": 32, "dma_section": ".axi_ram"},
+            "i2c4": {"buffer_size": 32},
+            "i2c5": {"buffer_size": 32, "dma_section": ".axi_ram"},
         }
         peripherals = {
             "I2C": {
                 "I2C1": {},
                 "I2C2": {"DMA_RX": "ENABLE"},
                 "I2C3": {"DMA_RX": "ENABLE", "DMA_TX": "ENABLE"},
+                "I2C4": {"DMA_TX": "ENABLE"},
+                "I2C5": {"DMA_TX": "ENABLE"},
             },
             "ADC": {"ADC1": {"Channels": ["ADC_CHANNEL_0"]}},
         }
@@ -2210,18 +2214,36 @@ class PeripheralObjects(GeneratorTestCase):
                     family="STM32H7",
                 )
             )
-        self.assertIn("static STM32I2C i2c1(&hi2c1, i2c1_buf, UINT32_MAX);", code)
-        self.assertIn("static STM32I2C i2c2(&hi2c2, i2c2_buf, UINT32_MAX);", code)
-        self.assertIn("static STM32I2C i2c3(&hi2c3, i2c3_buf, 3);", code)
+        for index in range(1, 6):
+            self.assertIn(f"static STM32I2C i2c{index}(&hi2c{index}, i2c{index}_buf);", code)
+        self.assertIn(
+            'alignas(32) static uint8_t i2c3_buf[32] __attribute__((section(".axi_ram")));',
+            code,
+        )
+        self.assertIn(
+            'alignas(32) static uint8_t i2c5_buf[32] __attribute__((section(".axi_ram")));',
+            code,
+        )
         self.assertNotIn("dma_enable_min_size", generator.libxr_settings["I2C"]["i2c1"])
         self.assertEqual(generator.libxr_settings["I2C"]["i2c2"]["dma_enable_min_size"], 8)
-        self.assertEqual(
-            logs.output,
-            [
-                "WARNING:root:I2C2 has DMA for RX only; an I2C uses DMA only with DMA for both "
-                "RX and TX, so i2c2 takes the polling path and its RX DMA channel is not used. "
-                "Enable DMA for TX in STM32CubeMX to use DMA"
-            ],
+        self.assertEqual(len(logs.output), 2)
+        self.assertTrue(
+            any(
+                "I2C.i2c2.dma_enable_min_size is deprecated and ignored" in line
+                for line in logs.output
+            )
+        )
+        self.assertTrue(
+            any(
+                "dma_section" in line and "I2C.i2c2" in line and "I2C.i2c4" in line
+                for line in logs.output
+            )
+        )
+        self.assertTrue(
+            all(
+                "I2C.i2c1" not in line and "I2C.i2c3" not in line and "I2C.i2c5" not in line
+                for line in logs.output
+            )
         )
 
         # H7 上开启 DMA 的 ADC 会提示缺少 dma_section；轮询 ADC 与无 DMA I2C 不会。
