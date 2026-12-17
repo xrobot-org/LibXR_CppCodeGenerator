@@ -18,6 +18,9 @@ using namespace LibXR;
 /* User Code Begin 1 */
 /* User Code End 1 */
 
+// DMA buffers: 64-byte-aligned dma_mgr staging buffer for each I2C.
+alignas(64) static uint8_t i2c3_buf[64];
+
 extern "C" void app_main(void)
 {
   /* User Code Begin 2 */
@@ -36,7 +39,7 @@ extern "C" void app_main(void)
   static HPMGPIO pa3(HPM_GPIO0, GPIO_DI_GPIOA, 3, IRQn_GPIO0_A);
 
   // I2C: async transfers via dma_mgr DMA (with FIFO interrupt fallback).
-  static HPMI2C i2c3(HPM_I2C3, clock_i2c3, {100000U});
+  static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});
 
   // PWM on a GPTMR comparator: the SoC has no PWM peripheral, so HPMPWM takes its GPTMR
   // fallback path; the duty comparator is fixed at 0 and SetConfig is called when

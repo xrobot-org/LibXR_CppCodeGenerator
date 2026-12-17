@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
-from fixtures import DATA, TestCase
+from fixtures import DATA, TestCase, clang_format, requires_clang_format
 
 from libxr import generator_code_hpm as generator
 from libxr.peripheral_analyzer_hpm import parse_project
@@ -149,12 +149,15 @@ class Generation(TestCase):
         root, code = self.generate("hpm5301evklite")
         settings = yaml.safe_load((root / "User" / "libxr_config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(settings["I2C"]["i2c3"]["speed"], 100000)
+        self.assertEqual(settings["I2C"]["i2c3"]["buffer_size"], 64)
         self.assertIn("frequency", settings["PWM"]["pwm_gptmr0_ch1"])
         self.assertNotIn("USART", settings)
         self.assertNotIn("SYSTEM", settings)
-        # 速率按设置写出，重新生成只写有变化的文件之外，文本保持不变。
-        # The speed follows the setting; regenerating the same project writes the same text.
-        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, {100000U});", code)
+        # 速率和缓冲区按设置写出，重新生成只写有变化的文件之外，文本保持不变。
+        # The speed and buffer follow the settings; regenerating the same project writes the same
+        # text.
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});", code)
 
     def test_a_configured_frequency_and_gpio_renames_are_applied(self):
         root, _code = self.generate("hpm5301evklite")
@@ -232,6 +235,8 @@ class Generation(TestCase):
         self.assertNotIn("XROBOT_MAIN();", code)
         # 对象照旧生成。
         # The objects are still generated.
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});", code)
         self.assertIn("static HPMPWM pwm_gptmr0_ch1(", code)
 
     def test_power_manager_is_generated_always_and_registered_only_with_xrobot(self):
@@ -565,6 +570,7 @@ class GenerationChecks(TestCase):
             ("timebase", "collides with a name the generated code uses"),
             ("PWM", "collides with a name the generated code uses"),
             ("i2c3", "is already used by the I2C object"),
+            ("i2c3_buf", "collides with a name the generated code uses"),
             ("__led", "is a reserved C++ identifier"),
             ("1led", "is not a valid C++ identifier"),
         ):
@@ -592,12 +598,56 @@ class GenerationChecks(TestCase):
     def test_a_null_or_literal_speed_is_read_as_on_the_other_platforms(self):
         # 审查 C3：null 用默认值，字符串按整数字面量读。
         # Review C3: null takes the default, a string is read as an integer literal.
-        _root, code = self.generate("I2C:\n  i2c3:\n    speed:\n")
+        _root, code = self.generate("I2C:\n  i2c3:\n    speed:\n    buffer_size:\n")
         self.assertIn("{100000U}", code)
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
         generator.initialize_registry(False)
         generator.reset_settings()
-        _root, code = self.generate("I2C:\n  i2c3:\n    speed: '0x61A80'\n")
+        _root, code = self.generate(
+            "I2C:\n  i2c3:\n    speed: '0x61A80'\n    buffer_size: '0x80'\n"
+        )
         self.assertIn("{400000U}", code)
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[128];", code)
+
+    def test_an_i2c_buffer_size_must_be_a_multiple_of_64(self):
+        for value in ("0", "-64", "abc", "1.5", "true"):
+            with self.subTest(value=value):
+                self.assertGenerationFails(
+                    f"I2C:\n  i2c3:\n    buffer_size: {value}\n",
+                    "I2C.i2c3.buffer_size",
+                    "is not a positive integer",
+                )
+        for value in (1, 32, 100):
+            with self.subTest(value=value):
+                self.assertGenerationFails(
+                    f"I2C:\n  i2c3:\n    buffer_size: {value}\n",
+                    "I2C.i2c3.buffer_size",
+                    "not a multiple of 64",
+                )
+
+    def test_multiple_i2c_instances_bind_independent_buffers(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        config_path = root / ".config.yaml"
+        project = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        project["Peripherals"]["I2C"]["I2C2"] = {
+            "Peripheral": "I2C2",
+            "Pins": {"SCL": "PB11", "SDA": "PB10"},
+        }
+        config_path.write_text(yaml.safe_dump(project), encoding="utf-8")
+        (root / "User").mkdir()
+        (root / "User" / "libxr_config.yaml").write_text(
+            "I2C:\n  i2c2:\n    buffer_size: 128\n  i2c3:\n    buffer_size: 64\n",
+            encoding="utf-8",
+        )
+        output = root / "User" / "app_main.cpp"
+        generator.generate(str(config_path), str(output), True, "")
+        code = output.read_text(encoding="utf-8")
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
+        self.assertIn("alignas(64) static uint8_t i2c2_buf[128];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});", code)
+        self.assertIn("static HPMI2C i2c2(HPM_I2C2, clock_i2c2, i2c2_buf, {100000U});", code)
 
     def test_a_gpio_rename_must_be_a_name(self):
         self.assertGenerationFails("GPIO:\n  pa10: 5\n", "GPIO.pa10 5 is not a name")
@@ -618,11 +668,12 @@ class GenerationChecks(TestCase):
         # The file writes I2C3, PWM_GPTMR0_CH1 and PA10: generation reads these entries as libxr
         # pins does, and writes no second, lower-case copy.
         root, code = self.generate(
-            "I2C:\n  I2C3:\n    speed: 400000\n"
+            "I2C:\n  I2C3:\n    speed: 400000\n    buffer_size: 128\n"
             "PWM:\n  PWM_GPTMR0_CH1:\n    frequency: 1000\n"
             "GPIO:\n  PA10: LED\n"
         )
-        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, {400000U});", code)
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[128];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {400000U});", code)
         self.assertIn("pwm_gptmr0_ch1.SetConfig({1000});", code)
         self.assertIn("static HPMGPIO LED(", code)
         settings = self.settings(root)
@@ -722,3 +773,12 @@ class GeneratedThroughTheFileBuilder(Generation):
         _root, code = self.generate("hpm5301evklite")
         root, _ = self.generate("hpm5301evklite")
         self.assertEqual((root / "User" / "app_main.cpp").read_bytes(), code.encode("utf-8"))
+
+    @requires_clang_format
+    def test_the_generated_body_matches_clang_format(self):
+        for name in ("hpm5301evklite", "rmcs_slave_lite"):
+            with self.subTest(name=name):
+                _root, code = self.generate(name)
+                body = code.split("using namespace LibXR;", 1)[1]
+                formatted = clang_format(code, "app_main.cpp").split("using namespace LibXR;", 1)[1]
+                self.assertEqual(formatted, body)

@@ -5,18 +5,21 @@ project YAML.
 时钟和引脚都由 Pinmux Tool 配置（根目录 main.c 调用 init_bsp_pins 等函数），main.c 是 BSP 的
 财产，生成代码只写 User/ 下的 app_main。对象全部使用 SDK 的宏（HPM_GPIO0、GPIO_DI_GPIOx、
 IRQn_GPIO0_x、HPM_I2Cn、HPM_GPTMRn、clock_i2cn、clock_gptmrn），布局沿 bsp_stm32f103。设置来自
-libxr_config.yaml（首次生成把默认值写进该文件，已有值保持不变）：I2C 的速率，PWM 的频率，GPIO
-的改名表。
+libxr_config.yaml（首次生成把默认值写进该文件，已有值保持不变）：I2C 的速率与 DMA 缓冲区长度，
+PWM 的频率，GPIO 的改名表。
 Clocks and pins are configured by the Pinmux Tool (the root main.c calls init_bsp_pins and
 friends), main.c stays BSP-owned, and the generated code is only the app_main under User/.
 Every object uses the SDK macros (HPM_GPIO0, GPIO_DI_GPIOx, IRQn_GPIO0_x, HPM_I2Cn, HPM_GPTMRn,
 clock_i2cn, clock_gptmrn), and the layout follows bsp_stm32f103. The settings come from
 libxr_config.yaml (the first generation writes the defaults into the file and keeps the values
-that are already there): the I2C speed, the PWM frequency and the renames of the GPIO pins.
+that are already there): the I2C speed and DMA buffer size, the PWM frequency and the renames
+of the GPIO pins.
 
 对象名：GPIO 默认按引脚命名（pb11，端口字母小写加行号，用户 2026-10-07 确认），libxr_config 的
-GPIO 段把它映射到新名字；I2C 用外设名的小写（i2c3），PWM 是 pwm_gptmr0_ch1。HPM 的 .hpmpc 不带
-速率和频率，I2C 默认 100 kHz，PWM 只在 libxr_config 给出频率时调用 SetConfig。GPIO 中断遵循
+GPIO 段把它映射到新名字；I2C 用外设名的小写（i2c3）及其 64 字节对齐的 DMA 暂存区（i2c3_buf），
+PWM 是 pwm_gptmr0_ch1。HPM 的 .hpmpc 不带速率、缓冲区长度和频率，I2C 默认 100 kHz / 64 字节
+（且生成器统一要求为 64 字节整数倍以满足编译期 cache 行对齐）；开启 DMA 时异步读上限受
+buffer_size 约束（超限返回 ErrorCode::SIZE_ERR，双段写超限回退 FIFO 中断），PWM 只在 libxr_config 给出频率时调用 SetConfig。GPIO 中断遵循
 STM32 的约定（模型 O1）：生成器只创建对象（HPM 上带端口 IRQ），边沿来自 pinmux；RegisterCallback
 和 EnableInterrupt 属于消费者（Module 或 User Code）。UART、SPI 和 MCAN 只被识别，不生成对象
 （适配层还没合入 libxr）。GPTMR 上的 PWM 走 HPMPWM 的 fallback 路径，只在 SoC 没有 PWM 外设时
@@ -25,9 +28,13 @@ STM32 的约定（模型 O1）：生成器只创建对象（HPM 上带端口 IRQ
 它拒绝。
 Object names: a GPIO defaults to its pin name (pb11, the lower-case port letter plus the line,
 confirmed by the user 2026-10-07) and the GPIO section of libxr_config maps it to a new name; an
-I2C takes the lower-case peripheral name (i2c3) and a PWM is pwm_gptmr0_ch1. The .hpmpc of an
-HPM carries no speed or frequency, so an I2C starts at 100 kHz and a PWM calls SetConfig only
-when libxr_config gives a frequency. GPIO interrupts follow the STM32 convention (model O1):
+I2C takes the lower-case peripheral name (i2c3) with a 64-byte-aligned DMA staging buffer
+(i2c3_buf), and a PWM is pwm_gptmr0_ch1. The .hpmpc of an HPM carries no speed, buffer size or
+frequency, so an I2C starts at 100 kHz / 64 bytes (enforced uniformly as a multiple of 64 bytes
+for compile-time cache-line alignment; async DMA reads exceeding buffer_size return
+ErrorCode::SIZE_ERR while two-segment writes fall back to FIFO IRQ) and a PWM calls SetConfig
+only when libxr_config gives a frequency. GPIO interrupts follow the STM32
+convention (model O1):
 the generator creates the object only (with its port IRQ on HPM), the edge comes from the
 pinmux, and RegisterCallback and EnableInterrupt belong to the consumer (a Module or the User
 Code). UART, SPI and MCAN are recognized but generate no objects (the adapters are still held
@@ -63,7 +70,7 @@ from libxr.generator_code_stm32 import GENERATED_NOTICE, INDENT
 # terminal settings (the HPM generator creates no UART, so there is no terminal) do not apply
 # to HPM and are removed from the default set before generation; written in the file, they
 # are read as usual.
-HPM_DEFAULTS = {"I2C": {"speed": 100000}}
+HPM_DEFAULTS = {"I2C": {"speed": 100000, "buffer_size": 64}}
 STM32_ONLY_SECTIONS = (
     "terminal_source",
     "Terminal",
@@ -80,6 +87,12 @@ STM32_ONLY_SECTIONS = (
 # HPM 的 I2C 驱动只接受这三个速率（hpm_i2c.hpp 的构造说明）。
 # The HPM I2C driver accepts only these three rates (the constructor notes of hpm_i2c.hpp).
 I2C_SPEEDS = (100000, 400000, 1000000)
+# HPM I2C 在编译期存在 hpm_l1c_drv.h（LIBXR_HPM_I2C_HAS_L1C=1）时断言 DMA 缓冲区地址与长度均按
+# HPM_L1C_CACHELINE_SIZE（64 字节）对齐（hpm_i2c.cpp）；生成器统一按 64 字节约束。
+# When hpm_l1c_drv.h is available at compile time (LIBXR_HPM_I2C_HAS_L1C=1), HPMI2C asserts that
+# both the DMA buffer address and length are multiples of HPM_L1C_CACHELINE_SIZE (64 bytes,
+# hpm_i2c.cpp); the generator enforces 64-byte alignment uniformly.
+I2C_DMA_ALIGN = 64
 # GPTMR fallback 路径的占空比比较器固定为 0，重装比较器由驱动取另一个（hpm_pwm.cpp）。
 # The duty comparator of the GPTMR fallback path is fixed at 0; the driver takes the other
 # one for the reload comparator (hpm_pwm.cpp).
@@ -358,10 +371,28 @@ def _gpio_section(project_data: dict, gpio: dict[str, dict]) -> list[str]:
     return lines
 
 
+def _i2c_buffer_size(name: str) -> int:
+    """I2C 实例的 DMA 缓冲区长度（正整数，且为 64 字节的整数倍）。
+    The DMA buffer size of an I2C instance (a positive integer multiple of 64 bytes).
+    """
+    size = _setting_int(f"I2C.{name}.buffer_size", _instance_settings("I2C", name)["buffer_size"])
+    if size % I2C_DMA_ALIGN != 0:
+        _fail(
+            tr(
+                f"libxr_config.yaml: I2C.{name}.buffer_size {size} is not a multiple of "
+                f"{I2C_DMA_ALIGN}; HPMI2C requires {I2C_DMA_ALIGN}-byte alignment",
+                f"libxr_config.yaml：I2C.{name}.buffer_size {size} 不是 {I2C_DMA_ALIGN} 的倍数；"
+                f"HPMI2C 要求按 {I2C_DMA_ALIGN} 字节对齐",
+            )
+        )
+    return size
+
+
 def _i2c_section(i2cs: list) -> list[str]:
-    """I2C 对象：速率是 libxr_config 中的设置，驱动只接受固定的几档。
-    The I2C objects: the speed is a setting of libxr_config, and the driver accepts only the
-    fixed rates.
+    """I2C 对象：速率和缓冲区长度是 libxr_config 中的设置，驱动只接受固定的几档速率并要求
+    64 字节对齐的 DMA 暂存缓冲区。
+    The I2C objects: the speed and DMA buffer size are settings of libxr_config; the driver
+    accepts only the fixed rates and requires a 64-byte-aligned DMA staging buffer.
     """
     if not i2cs:
         return []
@@ -380,7 +411,7 @@ def _i2c_section(i2cs: list) -> list[str]:
             )
         lines += layout_statement(
             f"static HPMI2C {name}",
-            [f"HPM_{instance}", f"clock_{instance.lower()}", Braces(f"{speed}U")],
+            [f"HPM_{instance}", f"clock_{instance.lower()}", f"{name}_buf", Braces(f"{speed}U")],
         )
     return lines
 
@@ -476,6 +507,22 @@ def _sections(
     return stm32.join_blocks([block for block in blocks if block])
 
 
+def _buffers(peripherals: dict[str, list]) -> list[str]:
+    """DMA 缓冲区定义：每个 I2C 一个按 64 字节对齐的暂存缓冲区。
+    The DMA buffer declarations: one 64-byte-aligned staging buffer per I2C instance.
+    """
+    i2cs = peripherals.get("I2C", [])
+    if not i2cs:
+        return []
+    lines = stm32.wrap_comment(
+        f"DMA buffers: {I2C_DMA_ALIGN}-byte-aligned dma_mgr staging buffer for each I2C."
+    )
+    for name, _instance, _record, _channel in i2cs:
+        size = _i2c_buffer_size(name)
+        lines.append(f"alignas({I2C_DMA_ALIGN}) static uint8_t {name}_buf[{size}];")
+    return lines
+
+
 def _notice(project_data: dict) -> list[str]:
     """文件开头的说明：由哪个 .hpmpc 生成、Pinmux Tool 和 BSP 各管什么、只改 User Code 区域。
     The notice at the start of the file: which .hpmpc it was generated from, what the Pinmux
@@ -558,6 +605,9 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
     lines = _notice(project_data)
     lines += _includes(project_data, use_xrobot)
     lines += ["", "/* User Code Begin 1 */", "/* User Code End 1 */"]
+    buffers = _buffers(peripherals)
+    if buffers:
+        lines += [""] + buffers
     lines += ["", 'extern "C" void app_main(void)', "{"]
     lines += [f"{INDENT}/* User Code Begin 2 */", f"{INDENT}/* User Code End 2 */", ""]
     lines += _sections(project_data, peripherals, gpio, use_xrobot)
