@@ -2275,6 +2275,20 @@ def _cdc_items(cfg: dict) -> list[dict]:
     ]
 
 
+def _adc_active_channels(config: dict) -> list[str]:
+    """ADC 实例用于生成 STM32ADC 的规则通道列表；仅注入转换或无通道时为空。
+    The regular channel list used to generate STM32ADC for an ADC instance; empty when the
+    ADC uses injected conversion only or has no channels.
+    """
+    if config.get("InjectedOnly"):
+        return []
+    return (
+        list(config.get("RegularConversions", []))
+        if config.get("DMA") == "ENABLE"
+        else list(config.get("Channels", []))
+    )
+
+
 def generate_dma_resources(project_data: dict) -> list[str]:
     """登记外设的 DMA 缓冲区并返回它们的定义，每个缓冲区一行；没有缓冲区时为空列表。
     Register the DMA buffers of the peripherals and return their definitions, one line per
@@ -2282,17 +2296,20 @@ def generate_dma_resources(project_data: dict) -> list[str]:
 
     USART（含 UART、LPUART）为开启 DMA 的方向各生成一个缓冲区；SPI 总是生成发送和接收缓冲区，
     不用 DMA（即两个方向不都有 DMA，见 _spi_uses_dma() 和 _generate_spi()）时缓冲区只由 CPU 访问；
-    I2C 和 ADC 各生成一个缓冲区，ADC 的元素数为通道数乘以每通道元素数；已启用的 USB 实例生成端点
-    缓冲区。缓冲区大小和 dma_section 取自 libxr_settings，缺少时写入默认值，大小必须是正整数；
-    dma_section 非空时声明带 __attribute__((section("...")))。缓冲区按名字的自然顺序排列。
+    I2C 和有规则转换通道的 ADC 各生成一个缓冲区，ADC 的元素数为通道数乘以每通道元素数（仅注入
+    转换或没有规则通道的 ADC 不生成缓冲区）；已启用的 USB 实例生成端点缓冲区。缓冲区大小和
+    dma_section 取自 libxr_settings，缺少时写入默认值，大小必须是正整数；dma_section 非空时声明带
+    __attribute__((section("...")))。缓冲区按名字的自然顺序排列。
     A USART, UART and LPUART included, gets one buffer per direction with DMA enabled; an SPI
     always gets its transmit and receive buffers, accessed by the CPU alone when it does not use
     DMA, that is without DMA in both directions (see _spi_uses_dma() and _generate_spi()); I2C
-    and ADC get one buffer each, the ADC one holding the channel count times the elements per
-    channel; enabled USB instances get endpoint buffers. Buffer sizes and dma_section come from libxr_settings,
-    which receives the defaults for missing values, and sizes must be positive integers; a
-    non-empty dma_section adds __attribute__((section("..."))) to the declarations. The buffers
-    are sorted by name in natural order.
+    and ADC with regular conversion channels get one buffer each, the ADC one holding the
+    channel count times the elements per channel (injected-only ADCs and ADCs without regular
+    channels get no buffer); enabled USB instances get endpoint buffers. Buffer sizes and
+    dma_section come from libxr_settings, which receives the defaults for missing values, and
+    sizes must be positive integers; a non-empty dma_section adds
+    __attribute__((section("..."))) to the declarations. The buffers are sorted by name in
+    natural order.
 
     没有数据 cache 的 MCU 按 4 字节对齐；有数据 cache 的 MCU 按 cache 行对齐，数组长度向上取整到
     cache 行的整数倍，缓冲区两端不与其他数据共用 cache 行；驱动被告知的大小不变，见
@@ -2421,6 +2438,10 @@ def generate_dma_resources(project_data: dict) -> list[str]:
         elif p_type_base in ["I2C", "ADC"]:
             for instance, config in instances.items():
                 instance_lower = instance.lower()
+                if p_type_base == "ADC":
+                    active_channels = _adc_active_channels(config)
+                    if not active_channels:
+                        continue
                 instance_config = _settings(p_type_base, instance_lower)
                 key = f"{p_type_base}.{instance_lower}"
                 buf_size = _integer(
@@ -2434,16 +2455,6 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 # ADC 缓冲区为 uint16_t，I2C 为 uint8_t
                 # ADC buffer is uint16_t, I2C is uint8_t
                 if p_type_base == "ADC":
-                    # 通道选择规则：DMA 开启→RegularConversions，否则→Channels
-                    # Channel selection: RegularConversions with DMA enabled, otherwise Channels
-                    active_channels = (
-                        config.get("RegularConversions", [])
-                        if config.get("DMA") == "ENABLE"
-                        else config.get("Channels", [])
-                    )
-                    # 至少保留 1 份缓冲
-                    # Keep at least one channel's share of the buffer
-                    ch_cnt = max(1, len(active_channels))
                     # 每通道的 uint16_t 元素数
                     # uint16_t elements per channel
                     elems_per_channel = max(1, int(buf_size // 2))
@@ -2453,7 +2464,7 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                         key,
                         "uint16_t",
                         f"{instance_lower}_buf",
-                        ch_cnt * elems_per_channel,
+                        len(active_channels) * elems_per_channel,
                         section,
                         track_unplaced=(config.get("DMA") == "ENABLE"),
                     )
@@ -2651,21 +2662,41 @@ class PeripheralFactory:
         Generate the STM32ADC object and a reference per channel; RegularConversions with DMA
         enabled, Channels otherwise.
 
-        参考电压取 libxr_settings 中的 vref（默认 3.3）；每个通道引用 <adc>_<channel> 登记为 ADC。
-        同一通道排在多个 rank 时，第一次的引用沿用该名字，之后的加上 rank 后缀，例如
-        adc1_adc_channel_8_rank12。不带 --xrobot 时，没有 XR_REGISTER 引用这些通道引用，各用
-        UNUSED 标记。
-        The reference voltage is vref from libxr_settings (default 3.3); each channel reference
-        <adc>_<channel> is registered as ADC. When a channel is in several ranks, its first
-        reference keeps that name and later ones get a rank suffix, for example
-        adc1_adc_channel_8_rank12. Without --xrobot no XR_REGISTER refers to these channel
-        references, so each is marked with UNUSED.
+        仅启用注入转换（InjectedOnly）的 ADC 不生成 STM32ADC 对象，记录警告并在 ADC 节输出说明
+        注释；其他没有可用规则通道的 ADC 记录警告后跳过。参考电压取 libxr_settings 中的 vref
+        （默认 3.3）；每个通道引用 <adc>_<channel> 登记为 ADC。同一通道排在多个 rank 时，第一次的
+        引用沿用该名字，之后的加上 rank 后缀，例如 adc1_adc_channel_8_rank12。不带 --xrobot 时，
+        没有 XR_REGISTER 引用这些通道引用，各用 UNUSED 标记。
+        An injected-only ADC (InjectedOnly) does not generate an STM32ADC object; it logs a
+        warning and emits a note comment in the ADC section. Any other ADC without regular
+        channels is skipped with a warning. The reference voltage is vref from libxr_settings
+        (default 3.3); each channel reference <adc>_<channel> is registered as ADC. When a
+        channel is in several ranks, its first reference keeps that name and later ones get a
+        rank suffix, for example adc1_adc_channel_8_rank12. Without --xrobot no XR_REGISTER
+        refers to these channel references, so each is marked with UNUSED.
         """
-        conversions = (
-            config.get("RegularConversions", [])
-            if config.get("DMA") == "ENABLE"
-            else config.get("Channels", [])
-        )
+        conversions = _adc_active_channels(config)
+        if not conversions:
+            if config.get("InjectedOnly"):
+                logging.warning(
+                    tr(
+                        f"{instance} is not generated: it uses injected conversion only, and "
+                        "STM32ADC supports regular ADC only",
+                        f"{instance} 不会生成：它仅启用了注入转换，STM32ADC 目前只支持规则转换",
+                    )
+                )
+                return "adc", wrap_comment(
+                    f"{instance} uses injected conversion only; "
+                    "STM32ADC supports regular ADC only.",
+                    INDENT,
+                )
+            logging.warning(
+                tr(
+                    f"{instance} is not generated: it has no regular conversion channels",
+                    f"{instance} 不会生成：它没有可用的规则转换通道",
+                )
+            )
+            return "", []
         name = instance.lower()
         adc_config = _settings("ADC", name)
         vref = _number(f"ADC.{name}.vref", adc_config.setdefault("vref", 3.3))

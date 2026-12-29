@@ -2266,6 +2266,97 @@ class PeripheralObjects(GeneratorTestCase):
             )
         self.assertIn("ADC.adc2", logs.output[0])
 
+    def test_injected_only_adc_emits_comment_without_object_or_buffer(self):
+        project = self.project(
+            peripherals={
+                "ADC": {
+                    "ADC1": {"DMA": "DISABLE", "InjectedOnly": True},
+                    "ADC2": {"DMA": "ENABLE", "InjectedOnly": True},
+                }
+            },
+            mcu="STM32H723VGT6",
+            family="STM32H7",
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(project)
+        self.assertNotIn("static STM32ADC", code)
+        self.assertNotIn("stm32_adc.hpp", code)
+        self.assertNotIn("extern ADC_HandleTypeDef", code)
+        self.assertNotIn("adc1_buf", code)
+        self.assertNotIn("adc2_buf", code)
+        self.assertNotIn("DMA buffers", code)
+        self.assertEqual(generator.libxr_settings["ADC"], {})
+        self.assertIn(
+            "  // ADC\n"
+            "  // ADC1 uses injected conversion only; STM32ADC supports regular ADC only.\n"
+            "  // ADC2 uses injected conversion only; STM32ADC supports regular ADC only.\n",
+            code,
+        )
+        # H7 上开启 DMA 的 injected-only ADC 也不产生 DTCM dma_section 警告。
+        # Even with DMA enabled on H7, an injected-only ADC does not trigger DTCM warnings.
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:root:ADC1 is not generated: it uses injected conversion only, and "
+                "STM32ADC supports regular ADC only",
+                "WARNING:root:ADC2 is not generated: it uses injected conversion only, and "
+                "STM32ADC supports regular ADC only",
+            ],
+        )
+
+    def test_injected_only_adc_coexists_with_regular_adc_and_user_code_handle(self):
+        project = self.project(
+            peripherals={
+                "ADC": {
+                    "ADC1": {"DMA": "DISABLE", "InjectedOnly": True},
+                    "ADC2": {"DMA": "DISABLE", "Channels": ["ADC_CHANNEL_4"]},
+                }
+            }
+        )
+        existing = (
+            "/* User Code Begin 1 */\n"
+            "/* User Code End 1 */\n"
+            "/* User Code Begin 2 */\n"
+            "  HAL_ADCEx_InjectedStart_IT(&hadc1);\n"
+            "/* User Code End 2 */\n"
+            "/* User Code Begin 3 */\n"
+            "/* User Code End 3 */\n"
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(project, existing=existing)
+        self.assertIn("extern ADC_HandleTypeDef hadc1;\n", code)
+        self.assertIn("extern ADC_HandleTypeDef hadc2;\n", code)
+        self.assertNotIn("adc1_buf", code)
+        self.assertIn("alignas(4) static uint16_t adc2_buf[16];\n", code)
+        self.assertNotIn("STM32ADC adc1", code)
+        self.assertIn("static STM32ADC adc2(&hadc2, adc2_buf, {ADC_CHANNEL_4}, 3.3);", code)
+        self.assertIn(
+            "  // ADC1 uses injected conversion only; STM32ADC supports regular ADC only.\n",
+            code,
+        )
+        self.assertEqual(list(generator.libxr_settings["ADC"]), ["adc2"])
+        self.assertEqual(len(logs.output), 1)
+
+    def test_adc_without_regular_channels_is_skipped_without_empty_object(self):
+        for adc_cfg in (
+            {"DMA": "DISABLE"},
+            {"DMA": "ENABLE", "Channels": ["ADC_CHANNEL_TEMPSENSOR"]},
+        ):
+            with self.subTest(adc_cfg=adc_cfg):
+                self.setUp()
+                project = self.project(peripherals={"ADC": {"ADC1": adc_cfg}})
+                with self.assertLogs(level="WARNING") as logs:
+                    code = self.generate(project)
+                self.assertNotIn("STM32ADC", code)
+                self.assertNotIn("stm32_adc.hpp", code)
+                self.assertNotIn("extern ADC_HandleTypeDef", code)
+                self.assertNotIn("adc1_buf", code)
+                self.assertEqual(generator.libxr_settings["ADC"], {})
+                self.assertEqual(
+                    logs.output,
+                    ["WARNING:root:ADC1 is not generated: it has no regular conversion channels"],
+                )
+
     def test_gpdma_uart_rx_requires_multiple_of_four_buffer_size(self):
         for dma_type in ("GPDMA", "HPDMA", "LPDMA"):
             with self.subTest(dma_type=dma_type):
