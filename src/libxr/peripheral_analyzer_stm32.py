@@ -549,8 +549,9 @@ class TIMParser(PeripheralParser):
 # ADC 解析器 / ADC Parser
 # --------------------------
 class ADCParser(PeripheralParser):
-    """读取 ADC 实例的规则转换通道、内部通道和 DMA 设置。
-    Reads ADC instances: regular conversion channels, internal channels and the DMA setting.
+    """读取 ADC 实例的规则转换通道、内部通道、仅注入转换状态和 DMA 设置。
+    Reads ADC instances: regular conversion channels, internal channels, injected-only state and
+    the DMA setting.
     """
 
     _CHANNEL_PATTERN = re.compile(r"^ADC_CHANNEL_[A-Z0-9_]+$")
@@ -558,6 +559,11 @@ class ADCParser(PeripheralParser):
     # ADCx.Channel-N\#ChannelRegularConversion with \# removed on reading; N counts from 0,
     # so it is rank N+1.
     _REGULAR_CHANNEL_KEY = re.compile(r"^Channel-(\d+)ChannelRegularConversion$")
+    # F1/F4 写 Channel-N\#ChannelInjectedConversion，G4/H5/H7 等写
+    # InjectedChannel-N\#ChannelInjectedConversion，读入时 \# 已去掉。
+    # F1/F4 write Channel-N\#ChannelInjectedConversion while G4/H5/H7 and others write
+    # InjectedChannel-N\#ChannelInjectedConversion, with \# removed on reading.
+    _INJECTED_CHANNEL_KEY = re.compile(r"^(?:Injected)?Channel-(\d+)ChannelInjectedConversion$")
 
     def parse(self, p_type: str) -> None:
         """先读取 ADCx.* 属性，再把 VP_*.Signal 虚拟引脚映射为内部通道，最后整理通道列表。
@@ -565,6 +571,9 @@ class ADCParser(PeripheralParser):
         put the channel lists in order.
         """
         self._regular: defaultdict[str, dict[int, str]] = defaultdict(dict)
+        self._regular_enabled: dict[str, bool] = {}
+        self._injected_enabled: dict[str, bool] = {}
+        self._injected_channels: set[str] = set()
         # 每个 ADC 的 CommonPathInternal 宏，只用于选择温度传感器宏，不写入配置。
         # The CommonPathInternal macros of each ADC, used only to choose the temperature sensor
         # macro and not written to the configuration.
@@ -635,10 +644,14 @@ class ADCParser(PeripheralParser):
         Read one ADCx.<setting> property into that ADC instance.
 
         Channel-N#ChannelRegularConversion 记为第 N 个规则通道，同组的 Rank、SamplingTime 等
-        属性不读；DMARegular 和 DMAContinuousRequests 归一为 "ENABLE" / "DISABLE" 存入 DMA。
+        属性不读；EnableRegularConversion、EnableInjectedConversion 与注入通道条目用于识别仅启用
+        注入转换（injected-only）的实例；DMARegular 和 DMAContinuousRequests 归一为 "ENABLE" /
+        "DISABLE" 存入 DMA。
         Channel-N#ChannelRegularConversion is recorded as regular channel N, while Rank,
-        SamplingTime and the other properties of the group are not read; DMARegular and
-        DMAContinuousRequests are normalized to "ENABLE" / "DISABLE" in DMA.
+        SamplingTime and the other properties of the group are not read;
+        EnableRegularConversion, EnableInjectedConversion and injected channel entries identify
+        injected-only instances; DMARegular and DMAContinuousRequests are normalized to "ENABLE"
+        / "DISABLE" in DMA.
 
         CommonPathInternal（如 "null|ADC_CHANNEL_TEMPSENSOR_ADC1|null|null"）按 | 拆分，去掉
         null 后以大写列表记下，供之后选择温度传感器宏，选择不依赖 MCU 系列。
@@ -667,6 +680,20 @@ class ADCParser(PeripheralParser):
                 self._regular[adc_name][int(match.group(1))] = value.strip()
             elif match:
                 logging.debug(f"Ignored invalid ADC channel: {key}={value}")
+        elif "ChannelInjectedConversion" in setting:
+            match = self._INJECTED_CHANNEL_KEY.match(setting)
+            if match and self._is_valid_channel(value.strip()):
+                self._injected_channels.add(adc_name)
+            elif match:
+                logging.debug(f"Ignored invalid injected ADC channel: {key}={value}")
+        elif setting == "EnableRegularConversion":
+            normalized = str(value).strip().upper()
+            if normalized in ("ENABLE", "DISABLE"):
+                self._regular_enabled[adc_name] = normalized == "ENABLE"
+        elif setting == "EnableInjectedConversion":
+            normalized = str(value).strip().upper()
+            if normalized in ("ENABLE", "DISABLE"):
+                self._injected_enabled[adc_name] = normalized == "ENABLE"
         elif setting == "DMARegular" or setting == "DMAContinuousRequests":
             self.config.peripherals["ADC"][adc_name]["DMA"] = _to_enable_str(value)
         elif setting == "CommonPathInternal":
@@ -733,8 +760,8 @@ class ADCParser(PeripheralParser):
             target_list.append(value)
 
     def _finish_channels(self) -> None:
-        """写出每个 ADC 实例的 RegularConversions 和 Channels。
-        Write RegularConversions and Channels of each ADC instance.
+        """写出每个 ADC 实例的 RegularConversions、Channels 和 InjectedOnly。
+        Write RegularConversions, Channels and InjectedOnly of each ADC instance.
 
         RegularConversions 按 rank 排列，即 Channel-N 的 N 按数值排序；.ioc 的 key 按文本排序，
         Channel-10 排在 Channel-2 之前。同一通道排在多个 rank 时每次都保留，数量与 CubeMX 的
@@ -746,24 +773,40 @@ class ADCParser(PeripheralParser):
         i is slot i of the DMA buffer. Channels is the regular channels plus the internal
         channels of virtual pins, in order without repeats, for polling mode.
 
+        EnableRegularConversion 为 DISABLE 时，规则通道与虚拟引脚内部通道均清空；此时（或未配置
+        任何规则通道）若启用了注入转换，则标记 InjectedOnly 为 True，由生成器跳过 STM32ADC 构造。
         通道列表或 CommonPathInternal 中出现 ADC_CHANNEL_TEMPSENSOR_ADCn 时，Channels 去掉通用的
         ADC_CHANNEL_TEMPSENSOR，RegularConversions 把它换成带后缀的宏。
-        When ADC_CHANNEL_TEMPSENSOR_ADCn appears in a channel list or in CommonPathInternal,
+        When EnableRegularConversion is DISABLE, both regular channels and virtual-pin internal
+        channels are cleared; if injected conversion is enabled without any regular channels,
+        InjectedOnly is set to True so the generator skips STM32ADC construction. When
+        ADC_CHANNEL_TEMPSENSOR_ADCn appears in a channel list or in CommonPathInternal,
         Channels drops the generic ADC_CHANNEL_TEMPSENSOR and RegularConversions replaces it
         with the suffixed macro.
         """
         for adc_name, adc_cfg in self.config.peripherals["ADC"].items():
-            regs = [channel for _, channel in sorted(self._regular.get(adc_name, {}).items())]
-            chs = list(dict.fromkeys(regs + adc_cfg.get("Channels", [])))
-            cp_list = self._common_path.get(adc_name, [])
-            suffixed = next(
-                (x for x in chs + cp_list if re.match(r"ADC_CHANNEL_TEMPSENSOR_ADC\d+$", x)), None
-            )
-            if suffixed:
-                chs = [x for x in chs if x != "ADC_CHANNEL_TEMPSENSOR"]
-                regs = [suffixed if x == "ADC_CHANNEL_TEMPSENSOR" else x for x in regs]
+            if self._regular_enabled.get(adc_name) is False:
+                regs: list[str] = []
+                chs: list[str] = []
+            else:
+                regs = [channel for _, channel in sorted(self._regular.get(adc_name, {}).items())]
+                chs = list(dict.fromkeys(regs + adc_cfg.get("Channels", [])))
+                cp_list = self._common_path.get(adc_name, [])
+                suffixed = next(
+                    (x for x in chs + cp_list if re.match(r"ADC_CHANNEL_TEMPSENSOR_ADC\d+$", x)),
+                    None,
+                )
+                if suffixed:
+                    chs = [x for x in chs if x != "ADC_CHANNEL_TEMPSENSOR"]
+                    regs = [suffixed if x == "ADC_CHANNEL_TEMPSENSOR" else x for x in regs]
             adc_cfg["Channels"] = chs
             adc_cfg["RegularConversions"] = regs
+            injected_flag = self._injected_enabled.get(adc_name)
+            has_injected = injected_flag is True or (
+                injected_flag is None and adc_name in self._injected_channels
+            )
+            if has_injected and not regs and not chs:
+                adc_cfg["InjectedOnly"] = True
 
 
 # --------------------------
@@ -2155,12 +2198,13 @@ def _drop_ungenerated_instances(config: ConfigurationManager, raw_map: dict[str,
 
     这些实例是：不在 Mcu.IPn 中，即没有启用、只在引脚上分配了信号的外设；Project Manager 中
     取消了 Generate Code 的外设；使用 LL 驱动的外设。勾选了 Do Not Generate Function Call 的
-    外设保留，但警告 main() 不调用它的初始化函数（USB 除外，USB 对象默认不生成）。
+    外设保留，但警告 main() 不调用它的初始化函数（USB 和没有规则通道的 ADC 除外，它们默认不生成
+    对象）。
     These are peripherals missing from Mcu.IPn, that is not enabled with only their signals
     assigned to pins; peripherals with Generate Code off in the Project Manager; and
     peripherals on the LL driver. A peripheral with Do Not Generate Function Call is kept, with
-    a warning that main() does not call its initialization function (except USB, whose object
-    is not generated by default).
+    a warning that main() does not call its initialization function (except USB and ADCs without
+    regular channels, whose objects are not generated by default).
     """
     enabled = {str(v).strip() for k, v in raw_map.items() if re.fullmatch(r"Mcu\.IP\d+", k)}
     functions = _init_functions(raw_map)
@@ -2186,7 +2230,12 @@ def _drop_ungenerated_instances(config: ConfigurationManager, raw_map: dict[str,
                 )
             else:
                 uncalled = [e["function"] for e in entries if not e["called"]]
-                if uncalled and p_type != "USB":
+                skip_uncalled_adc = (
+                    p_type == "ADC"
+                    and not group[name].get("RegularConversions")
+                    and not group[name].get("Channels")
+                )
+                if uncalled and p_type != "USB" and not skip_uncalled_adc:
                     logging.warning(
                         tr(
                             f"{name}: main() does not call {uncalled[0]}() (Do Not Generate "
@@ -2909,13 +2958,15 @@ def print_summary(data: dict[str, Any]) -> None:
 
 def _format_peripheral_config(p_type: str, config: dict) -> str:
     """外设实例的一行摘要，只列出有值的字段：TIM 为模式、周期、预分频和 PWM 通道，ADC 为规则
-    转换通道数，DAC 为通道，SPI、USART、CAN、FDCAN 为波特率，I2C 为时钟速度和时序，IWDG、WWDG
-    为启用状态、预分频、重载值、窗口和计数值；其他类型以及没有可列字段时为空字符串。
+    转换通道数（仅注入转换时为 Mode=InjectedOnly），DAC 为通道，SPI、USART、CAN、FDCAN 为
+    波特率，I2C 为时钟速度和时序，IWDG、WWDG 为启用状态、预分频、重载值、窗口和计数值；其他
+    类型以及没有可列字段时为空字符串。
     A one-line summary of a peripheral instance listing only the fields that have a value:
     mode, period, prescaler and PWM channels for TIM, the number of regular conversion channels
-    for ADC, the channels for DAC, the baud rate for SPI, USART, CAN and FDCAN, clock speed and
-    timing for I2C, and enable state, prescaler, reload, window and counter for IWDG and WWDG;
-    an empty string for other types or when no field has a value.
+    for ADC (or Mode=InjectedOnly when it uses injected conversion only), the channels for DAC,
+    the baud rate for SPI, USART, CAN and FDCAN, clock speed and timing for I2C, and enable
+    state, prescaler, reload, window and counter for IWDG and WWDG; an empty string for other
+    types or when no field has a value.
     """
     fields: list[tuple[str, Any]] = []
     if p_type == "TIM":
@@ -2926,7 +2977,10 @@ def _format_peripheral_config(p_type: str, config: dict) -> str:
             ("Channels", ",".join(config.get("Channels", {}))),
         ]
     elif p_type == "ADC":
-        fields = [("Channels", len(config.get("RegularConversions", [])) or None)]
+        if config.get("InjectedOnly"):
+            fields = [("Mode", "InjectedOnly")]
+        else:
+            fields = [("Channels", len(config.get("RegularConversions", [])) or None)]
     elif p_type == "DAC":
         fields = [("Channels", ",".join(config.get("Channels", {})))]
     elif p_type in ("SPI", "USART", "CAN", "FDCAN"):

@@ -133,6 +133,27 @@ class RealProjects(GeneratedFormat):
         )
         self.assertIn("CustomCall(   1,2 );", text)
 
+    def test_injected_only_adc_projects_are_formatted(self):
+        for peripherals in (
+            {"ADC": {"ADC1": {"DMA": "DISABLE", "InjectedOnly": True}}},
+            {
+                "ADC": {
+                    "ADC1": {"DMA": "DISABLE", "InjectedOnly": True},
+                    "ADC2": {"DMA": "ENABLE", "RegularConversions": ["ADC_CHANNEL_0"]},
+                }
+            },
+        ):
+            project = {
+                "Mcu": {"Type": "STM32G431CBU6", "Family": "STM32G4"},
+                "GPIO": {},
+                "Peripherals": peripherals,
+                "Timebase": {"Source": "TIM6", "IRQ": "TIM6_DAC_IRQn"},
+            }
+            for use_xrobot in (True, False):
+                with self.subTest(peripherals=peripherals, use_xrobot=use_xrobot):
+                    files = self.generate_files(project, "terminal_source: ''\n", use_xrobot)
+                    self.assertFormatted({"app_main.cpp": files["app_main.cpp"]})
+
 
 @requires_clang_format
 class RandomProjects(GeneratedFormat):

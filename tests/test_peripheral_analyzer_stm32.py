@@ -1307,6 +1307,102 @@ class RegularConversions(TestCase):
                 adc3 = self.parse("\n".join(lines) + "\nDma.Request0=ADC3\n")
                 self.assertEqual(adc3["RegularConversions"], channels)
 
+    def test_injected_only_adc_is_marked_and_clears_disabled_regular_channels(self):
+        # F1/F4 写 Channel-N\#ChannelInjectedConversion，G4/H5/H7 写
+        # InjectedChannel-N\#ChannelInjectedConversion；禁用规则转换时残留的规则通道和
+        # 仅用于注入转换的虚拟内部通道都不会进入 RegularConversions / Channels。
+        # F1/F4 write Channel-N\#ChannelInjectedConversion and G4/H5/H7 write
+        # InjectedChannel-N\#ChannelInjectedConversion; when regular conversion is disabled,
+        # stale regular keys and internal virtual-pin channels do not leak into regular lists.
+        ioc = textwrap.dedent(r"""
+            Mcu.Family=STM32G4
+            Mcu.Name=STM32G431CBUx
+            Mcu.IP0=ADC1
+            Mcu.IP1=ADC2
+            Mcu.IP2=ADC3
+            Mcu.IP3=ADC4
+            ADC1.EnableRegularConversion=DISABLE
+            ADC1.EnableInjectedConversion=ENABLE
+            ADC1.Channel-1\#ChannelInjectedConversion=ADC_CHANNEL_1
+            ADC2.EnableRegularConversion=DISABLE
+            ADC2.EnableInjectedConversion=ENABLE
+            ADC2.Channel-0\#ChannelRegularConversion=ADC_CHANNEL_5
+            ADC2.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_TEMPSENSOR
+            VP_ADC2_TempSensor.Signal=ADC2_TempSensor
+            ADC3.EnableInjectedConversion=ENABLE
+            ADC3.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_3
+            ADC4.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_4
+        """)
+        with self.assertLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        for name in ("ADC1", "ADC2", "ADC3", "ADC4"):
+            with self.subTest(adc=name):
+                self.assertTrue(adcs[name]["InjectedOnly"])
+                self.assertNotIn("RegularConversions", adcs[name])
+                self.assertNotIn("Channels", adcs[name])
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            peripheral_analyzer_stm32.print_summary(
+                {
+                    "Mcu": {"Family": "STM32G4", "Type": "STM32G431CBUx"},
+                    "GPIO": {},
+                    "Peripherals": {"ADC": adcs},
+                }
+            )
+        self.assertIn("ADC1: Mode=InjectedOnly", output.getvalue())
+
+    def test_mixed_regular_and_injected_adc_keeps_regular_channels_only(self):
+        # 同时启用规则和注入转换（包括省略 EnableRegularConversion 的情况）时，只保留规则通道，
+        # 不标记 InjectedOnly；仅禁用注入转换且有残留注入键时不误标 InjectedOnly。
+        # Enabling both regular and injected conversions (including when EnableRegularConversion
+        # is omitted) keeps only the regular channels without InjectedOnly; a stale injected
+        # channel with EnableInjectedConversion=DISABLE is not marked InjectedOnly.
+        ioc = textwrap.dedent(r"""
+            Mcu.Family=STM32F4
+            Mcu.Name=STM32F407IGHx
+            Mcu.IP0=ADC1
+            Mcu.IP1=ADC2
+            Mcu.IP2=ADC3
+            ADC1.EnableRegularConversion=ENABLE
+            ADC1.EnableInjectedConversion=ENABLE
+            ADC1.Channel-0\#ChannelRegularConversion=ADC_CHANNEL_2
+            ADC1.Channel-1\#ChannelInjectedConversion=ADC_CHANNEL_3
+            ADC2.EnableInjectedConversion=ENABLE
+            ADC2.Channel-0\#ChannelRegularConversion=ADC_CHANNEL_4
+            ADC2.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_5
+            ADC3.EnableRegularConversion=DISABLE
+            ADC3.EnableInjectedConversion=DISABLE
+            ADC3.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_6
+        """)
+        with self.assertLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        self.assertEqual(adcs["ADC1"]["RegularConversions"], ["ADC_CHANNEL_2"])
+        self.assertEqual(adcs["ADC1"]["Channels"], ["ADC_CHANNEL_2"])
+        self.assertNotIn("InjectedOnly", adcs["ADC1"])
+        self.assertEqual(adcs["ADC2"]["RegularConversions"], ["ADC_CHANNEL_4"])
+        self.assertEqual(adcs["ADC2"]["Channels"], ["ADC_CHANNEL_4"])
+        self.assertNotIn("InjectedOnly", adcs["ADC2"])
+        self.assertNotIn("InjectedOnly", adcs["ADC3"])
+        self.assertNotIn("RegularConversions", adcs["ADC3"])
+        self.assertNotIn("Channels", adcs["ADC3"])
+
+    def test_injected_only_adc_with_do_not_generate_call_gives_no_init_warning(self):
+        ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.Name=STM32F407IGHx
+            Mcu.IP0=ADC1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:false\\:true\\:false\\:false\\:true\\:true
+            ADC1.EnableRegularConversion=DISABLE
+            ADC1.EnableInjectedConversion=ENABLE
+            ProjectManager.functionlistsort=1-MX_ADC1_Init-ADC1-true-HAL-false
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        self.assertTrue(adcs["ADC1"]["InjectedOnly"])
+
 
 class Timebase(TestCase):
     """HAL 时基应是中断优先级最高的普通定时器，否则警告。
