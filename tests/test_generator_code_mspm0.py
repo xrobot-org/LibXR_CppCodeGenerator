@@ -844,6 +844,35 @@ class Generation(MSPM0TestCase):
             self.failure(root),
         )
 
+    def test_an_spi_without_dma_constructs_resources_and_single_dma_is_rejected(self):
+        root, _code = self.generate("variants")
+
+        def drop_one(data):
+            data["Peripherals"]["SPI"]["SPI_1"].pop("DMA_TX", None)
+
+        self.project_yaml(root, drop_one)
+        self.assertIn(
+            "SPI_1: the MSPM0 SPI driver constructs either with both RX and TX DMA channels or "
+            "with neither",
+            self.failure(root),
+        )
+
+        def drop_both(data):
+            data["Peripherals"]["SPI"]["SPI_1"].pop("DMA_RX", None)
+            data["Peripherals"]["SPI"]["SPI_1"].pop("DMA_TX", None)
+
+        generator.initialize_registry(False)
+        generator.reset_settings()
+        self.project_yaml(root, drop_both)
+        code = self.regenerate(root)
+        self.assertNotIn("INVALID_DMA_CHANNEL_CHAN_ID", code)
+        self.assertIn(
+            "SPI_1_INST, SPI_1_INST_INT_IRQN, static_cast<uint32_t>(SPI_1_CLK_FREQ)",
+            code,
+        )
+        self.assertIn("MSPM0SPI::ResolveIndex(SPI_1_INST_INT_IRQN)", code)
+        self.assertIn("spi1_rx_buf, spi1_tx_buf, 3);", code)
+
     def test_a_uart_without_dma_tx_names_the_sysconfig_option(self):
         # L6
         root, _code = self.generate("variants")

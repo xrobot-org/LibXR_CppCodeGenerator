@@ -773,24 +773,39 @@ class ADCParser(PeripheralParser):
         i is slot i of the DMA buffer. Channels is the regular channels plus the internal
         channels of virtual pins, in order without repeats, for polling mode.
 
-        EnableRegularConversion 为 DISABLE 时，规则通道与虚拟引脚内部通道均清空；此时（或未配置
-        任何规则通道）若启用了注入转换，则标记 InjectedOnly 为 True，由生成器跳过 STM32ADC 构造。
-        通道列表或 CommonPathInternal 中出现 ADC_CHANNEL_TEMPSENSOR_ADCn 时，Channels 去掉通用的
-        ADC_CHANNEL_TEMPSENSOR，RegularConversions 把它换成带后缀的宏。
+        EnableRegularConversion 为 DISABLE 时，规则通道与虚拟引脚内部通道均清空；未显式设置
+        EnableRegularConversion、未配置规则通道而启用了注入转换时，虚拟引脚内部通道也归注入转换
+        所有而不生成轮询规则列表；没有有效规则通道且启用了注入转换时标记 InjectedOnly 为 True，
+        由生成器跳过 STM32ADC 构造。通道列表或 CommonPathInternal 中出现
+        ADC_CHANNEL_TEMPSENSOR_ADCn 时，Channels 去掉通用的 ADC_CHANNEL_TEMPSENSOR，
+        RegularConversions 把它换成带后缀的宏。
         When EnableRegularConversion is DISABLE, both regular channels and virtual-pin internal
-        channels are cleared; if injected conversion is enabled without any regular channels,
-        InjectedOnly is set to True so the generator skips STM32ADC construction. When
-        ADC_CHANNEL_TEMPSENSOR_ADCn appears in a channel list or in CommonPathInternal,
-        Channels drops the generic ADC_CHANNEL_TEMPSENSOR and RegularConversions replaces it
-        with the suffixed macro.
+        channels are cleared; when EnableRegularConversion is omitted, no regular rank is
+        configured, and injected conversion is enabled, virtual-pin internal channels belong to
+        injected conversion as well and do not leak into Channels; if injected conversion is
+        enabled without any regular channels, InjectedOnly is set to True so the generator
+        skips STM32ADC construction. When ADC_CHANNEL_TEMPSENSOR_ADCn appears in a channel list
+        or in CommonPathInternal, Channels drops the generic ADC_CHANNEL_TEMPSENSOR and
+        RegularConversions replaces it with the suffixed macro.
         """
         for adc_name, adc_cfg in self.config.peripherals["ADC"].items():
+            injected_flag = self._injected_enabled.get(adc_name)
+            has_injected = injected_flag is True or (
+                injected_flag is None and adc_name in self._injected_channels
+            )
             if self._regular_enabled.get(adc_name) is False:
                 regs: list[str] = []
                 chs: list[str] = []
             else:
-                regs = [channel for _, channel in sorted(self._regular.get(adc_name, {}).items())]
-                chs = list(dict.fromkeys(regs + adc_cfg.get("Channels", [])))
+                regs = [
+                    channel for _rank, channel in sorted(self._regular.get(adc_name, {}).items())
+                ]
+                vp_channels = (
+                    []
+                    if (not regs and has_injected and self._regular_enabled.get(adc_name) is None)
+                    else adc_cfg.get("Channels", [])
+                )
+                chs = list(dict.fromkeys(regs + vp_channels))
                 cp_list = self._common_path.get(adc_name, [])
                 suffixed = next(
                     (x for x in chs + cp_list if re.match(r"ADC_CHANNEL_TEMPSENSOR_ADC\d+$", x)),
@@ -801,10 +816,6 @@ class ADCParser(PeripheralParser):
                     regs = [suffixed if x == "ADC_CHANNEL_TEMPSENSOR" else x for x in regs]
             adc_cfg["Channels"] = chs
             adc_cfg["RegularConversions"] = regs
-            injected_flag = self._injected_enabled.get(adc_name)
-            has_injected = injected_flag is True or (
-                injected_flag is None and adc_name in self._injected_channels
-            )
             if has_injected and not regs and not chs:
                 adc_cfg["InjectedOnly"] = True
 

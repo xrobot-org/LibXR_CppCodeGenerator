@@ -853,6 +853,45 @@ class HpmProjects(TestCase):
             [{"section": "PWM", "key": "pwm_gptmr0_ch1", "present": False}],
         )
 
+    def test_native_pwm_and_usbphy_pins_match_and_tie_to_libxr_config(self):
+        hpmpc = json.loads(self.HPMPC)
+        hpmpc["content"]["info"]["socName"] = "HPM5361"
+        pins = hpmpc["content"]["pinmux"]["functions"]["init_bsp_pins"]["selectPins"]
+        pins["PA06"] = {"signal": "PWM1.A.P[6]", "padCtls": {}}
+        pins["PA10"] = {"signal": "PWM1.A.FAULT[0]", "padCtls": {}}
+        pins["PA25"] = {"signal": "USBPHY.A.USB_DM", "padCtls": {}}
+        pins["PA24"] = {"signal": "USBPHY.A.USB_DP", "padCtls": {}}
+        files = self.project_files()
+        files["boards/board/tool_config.hpmpc"] = json.dumps(hpmpc)
+        files["User/libxr_config.yaml"] = (
+            "PWM:\n  pwm_pwm1_ch6:\n    frequency: 20000\nUSB:\n  usb0:\n    enable: true\n"
+        )
+        project = self.project(files)["project"]
+        self.assertTrue(project["assignments"]["PA25"]["matched"])
+        self.assertTrue(project["assignments"]["PA24"]["matched"])
+        self.assertEqual(
+            project["peripherals"]["PWM1"]["config"],
+            [
+                {
+                    "section": "PWM",
+                    "key": "pwm_pwm1_ch6",
+                    "present": True,
+                    "params": {"frequency": 20000},
+                }
+            ],
+        )
+        self.assertEqual(
+            project["peripherals"]["USBPHY"]["config"],
+            [
+                {
+                    "section": "USB",
+                    "key": "usb0",
+                    "present": True,
+                    "params": {"enable": True},
+                }
+            ],
+        )
+
 
 class HpmMainCalls(TestCase):
     """main.c 里哪些 pinmux 函数算被调用：只看 main 的函数体，去掉注释和字符串，条件编译里的

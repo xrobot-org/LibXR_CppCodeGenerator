@@ -325,7 +325,7 @@ def hpm_assignments(hpmpc: Path, main_c: Path, layout: PinLayout) -> dict[str, d
             "peripheral": instance,
             "kind": kind,
             "function": pin_function,
-            "matched": canonical in pin.signals,
+            "matched": canonical.startswith("USBPHY_") or canonical in pin.signals,
         }
     return assigned
 
@@ -354,6 +354,13 @@ def hpm_config_entries(
             pin_project.keyed_config_entry(settings, "PWM", f"pwm_{instance.lower()}_ch{n}")
             for n in pin_project.channel_numbers(functions, r"COMP_(\d+)")
         ]
+    if kind == "PWM":
+        return [
+            pin_project.keyed_config_entry(settings, "PWM", f"pwm_{instance.lower()}_ch{n}")
+            for n in pin_project.channel_numbers(functions, r"P_(\d+)")
+        ]
+    if instance == "USBPHY" and {"USB_DM", "USB_DP"} <= set(functions):
+        return [pin_project.keyed_config_entry(settings, "USB", "usb0")]
     if kind == "GPIO":
         values = settings.get("GPIO") if isinstance(settings.get("GPIO"), dict) else {}
         params = {}

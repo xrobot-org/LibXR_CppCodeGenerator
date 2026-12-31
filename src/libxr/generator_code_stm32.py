@@ -2312,14 +2312,12 @@ def generate_dma_resources(project_data: dict) -> list[str]:
     natural order.
 
     没有数据 cache 的 MCU 按 4 字节对齐；有数据 cache 的 MCU 按 cache 行对齐，数组长度向上取整到
-    cache 行的整数倍，缓冲区两端不与其他数据共用 cache 行；驱动被告知的大小不变，见
-    DmaBuffer.argument()。USB 端点缓冲区总是按 _USB_SLOT_ALIGN 对齐，大小见
-    _usb_buffer_plan()。
-    An MCU without a data cache aligns to 4 bytes; one with a data cache aligns to the cache
-    line and rounds the array length up to a whole number of cache lines, so no other data
-    shares a cache line with either end of a buffer; the size a driver is told stays, see
-    DmaBuffer.argument(). USB endpoint buffers are always aligned to _USB_SLOT_ALIGN, with the
-    sizes _usb_buffer_plan() gives.
+    cache 行的整数倍。I2C 使用 DMA 时，以及 SPI 挂有 DMA 句柄的方向，传给驱动的长度也要取整。
+    USB 端点缓冲区总是按 _USB_SLOT_ALIGN 对齐，大小见 _usb_buffer_plan()。
+    Without a data cache, buffers use 4-byte alignment. With a data cache, arrays occupy
+    whole cache lines. I2C with DMA and each SPI direction with a DMA handle also pass the
+    rounded size to the driver. USB endpoint buffers always use _USB_SLOT_ALIGN and the
+    sizes from _usb_buffer_plan().
 
     _DTCM_BSS_FAMILIES 中的系列上有 DMA 访问的缓冲区而 dma_section 为空的实例记录一条警告，见
     _warn_dtcm_buffers()；不用 DMA 的 SPI 的缓冲区只由 CPU 访问，不计入。
@@ -2403,15 +2401,37 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 )
                 section = section_of(key, instance_config)
 
-                if p_type_base == "SPI" and not _spi_uses_dma(config):
-                    # 不用 DMA 的 SPI 走轮询路径，也经过这两个缓冲区，见 _generate_spi()；CPU
-                    # 访问它们，所在的 RAM 不受 DMA 的限制。
-                    # An SPI without DMA takes the polling path, which goes through these two
-                    # buffers as well, see _generate_spi(); the CPU accesses them, so their RAM
-                    # has no DMA limit.
-                    for direction, size in (("tx", tx_size), ("rx", rx_size)):
-                        name = f"{instance_lower}_{direction}_buf"
-                        dma_buffers[name] = DmaBuffer(name, "uint8_t", size, section, size)
+                if p_type_base == "SPI":
+                    # 单向 DMA 时走轮询，但 STM32SPI 构造函数仍检查挂有 DMA 句柄的方向。
+                    # With one DMA handle SPI polls, but STM32SPI still checks that handle's span.
+                    cache_line = _dcache_line_size(project_data) if tx_dma or rx_dma else 0
+                    uses_dma = _spi_uses_dma(config)
+                    for direction, size, linked in (
+                        ("tx", tx_size, tx_dma),
+                        ("rx", rx_size, rx_dma),
+                    ):
+                        actual_size = size
+                        if linked and cache_line:
+                            actual_size = -(-size // cache_line) * cache_line
+                        if actual_size != size:
+                            setting_name = f"{direction}_buffer_size"
+                            instance_config[setting_name] = actual_size
+                            logging.info(
+                                tr(
+                                    f"{key}.{setting_name} rounded from {size} to "
+                                    f"{actual_size} for D-cache DMA",
+                                    f"{key}.{setting_name} 为适配 D-cache DMA 从 {size} "
+                                    f"调整为 {actual_size}",
+                                )
+                            )
+                        add(
+                            key,
+                            "uint8_t",
+                            f"{instance_lower}_{direction}_buf",
+                            actual_size,
+                            section,
+                            track_unplaced=uses_dma,
+                        )
                     continue
                 if tx_dma:
                     add(key, "uint8_t", f"{instance_lower}_tx_buf", tx_size, section)
@@ -2458,6 +2478,13 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                     # 每通道的 uint16_t 元素数
                     # uint16_t elements per channel
                     elems_per_channel = max(1, int(buf_size // 2))
+                    if elems_per_channel > 255:
+                        raise LibXRConfigError(
+                            tr(
+                                f"{key}.buffer_size is {buf_size} bytes; the maximum is 510 bytes",
+                                f"{key}.buffer_size 为 {buf_size} 字节；最大值为 510 字节",
+                            )
+                        )
                     # 总元素数 = 通道数 × 每通道元素数
                     # Total elements = channel count × elements per channel
                     add(
@@ -2469,13 +2496,36 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                         track_unplaced=(config.get("DMA") == "ENABLE"),
                     )
                 else:
+                    i2c_dma = _i2c_uses_dma(config)
+                    cache_line = _dcache_line_size(project_data) if i2c_dma else 0
+                    if cache_line:
+                        actual_size = -(-buf_size // cache_line) * cache_line
+                        if actual_size != buf_size:
+                            instance_config["buffer_size"] = actual_size
+                            logging.info(
+                                tr(
+                                    f"{key}.buffer_size rounded from {buf_size} to "
+                                    f"{actual_size} for D-cache DMA",
+                                    f"{key}.buffer_size 为适配 D-cache DMA 从 {buf_size} "
+                                    f"调整为 {actual_size}",
+                                )
+                            )
+                        add(
+                            key,
+                            "uint8_t",
+                            f"{instance_lower}_buf",
+                            actual_size,
+                            section,
+                            cache_line,
+                        )
+                        continue
                     add(
                         key,
                         "uint8_t",
                         f"{instance_lower}_buf",
                         buf_size,
                         section,
-                        track_unplaced=_i2c_uses_dma(config),
+                        track_unplaced=i2c_dma,
                     )
 
         elif p_type_base == "USB":
@@ -2744,6 +2794,8 @@ class PeripheralFactory:
             f"DAC.{name}.init_voltage", dac_config.setdefault("init_voltage", 0.0)
         )
         vref = _number(f"DAC.{name}.vref", dac_config.setdefault("vref", 3.3))
+        if vref <= 0:
+            raise _invalid_setting(f"DAC.{name}.vref", vref, "a positive number", "正数")
         _use_header("stm32_dac.hpp")
         _use_handle("DAC_HandleTypeDef", f"h{name}")
         lines = []
@@ -2944,18 +2996,42 @@ class PeripheralFactory:
         """生成已启用 IWDG 的 STM32Watchdog 对象；未启用时不生成代码。
         Generate the STM32Watchdog object of an enabled IWDG; a disabled one produces no code.
 
-        超时和喂狗间隔取自 libxr_settings，默认为 1000 ms 和 250 ms。
-        Timeout and feed interval come from libxr_settings and default to 1000 ms and 250 ms.
+        喂狗间隔默认继承 Watchdog.feed_interval_ms（250 ms），必须短于超时（默认 1000 ms）。
+        The feed interval defaults to Watchdog.feed_interval_ms (250 ms) and must be shorter
+        than the timeout (1000 ms by default).
         """
+        name = instance.lower()
+        if name == "iwdg2":
+            if config.get("Enabled"):
+                logging.warning(
+                    tr(
+                        "IWDG2 is enabled but LibXR supports only IWDG and IWDG1; skipped",
+                        "IWDG2 已启用，但 LibXR 仅支持 IWDG 和 IWDG1；已跳过",
+                    )
+                )
+            return "", []
         if not config.get("Enabled"):
             return "", []
-        name = instance.lower()
+        wdg_config = _settings("Watchdog")
+        default_feed = _integer(
+            "Watchdog.feed_interval_ms", wdg_config.setdefault("feed_interval_ms", 250)
+        )
         iwdg_config = _settings("IWDG", name)
         key = f"IWDG.{name}"
         timeout_ms = _integer(f"{key}.timeout_ms", iwdg_config.setdefault("timeout_ms", 1000))
+        feed_key = key if "feed_interval_ms" in iwdg_config else "Watchdog"
         feed_ms = _integer(
-            f"{key}.feed_interval_ms", iwdg_config.setdefault("feed_interval_ms", 250)
+            f"{feed_key}.feed_interval_ms", iwdg_config.setdefault("feed_interval_ms", default_feed)
         )
+        if feed_ms >= timeout_ms:
+            raise LibXRConfigError(
+                tr(
+                    f"{libxr_config_origin}: {feed_key}.feed_interval_ms ({feed_ms} ms) must be "
+                    f"shorter than {key}.timeout_ms ({timeout_ms} ms)",
+                    f"{libxr_config_origin}：{feed_key}.feed_interval_ms（{feed_ms} ms）必须小于 "
+                    f"{key}.timeout_ms（{timeout_ms} ms）",
+                )
+            )
         _use_header("stm32_watchdog.hpp")
         _use_handle("IWDG_HandleTypeDef", f"h{name}")
         _register_device(name, "Watchdog")
@@ -3823,8 +3899,8 @@ def configure_watchdog(project_data: dict) -> list[str]:
     lines = []
     watchdog_instances = []
     for name, cfg in project_data.get("Peripherals", {}).get("IWDG", {}).items():
-        if cfg.get("Enabled"):
-            watchdog_instances.append(name.lower())
+        if cfg.get("Enabled") and name.lower() != "iwdg2":
+            watchdog_instances.append((name.lower(), cfg))
     if not watchdog_instances:
         return lines
 
@@ -3834,7 +3910,7 @@ def configure_watchdog(project_data: dict) -> list[str]:
         "Watchdog.feed_interval_ms", wdg_config.setdefault("feed_interval_ms", 250)
     )
 
-    for name in watchdog_instances:
+    for name, _cfg in watchdog_instances:
         watchdog = f"reinterpret_cast<LibXR::Watchdog*>(&{name})"
         lines.append(f"{INDENT}{name}.Feed();")
         if run_as_thread:
@@ -3856,9 +3932,14 @@ def configure_watchdog(project_data: dict) -> list[str]:
                 ],
             )
         else:
+            instance_config = _settings("IWDG", name)
+            interval = _integer(
+                f"IWDG.{name}.feed_interval_ms",
+                instance_config.setdefault("feed_interval_ms", feed_interval),
+            )
             lines += layout_statement(
                 f"static auto {name}_task = Timer::CreateTask",
-                [f"{name}.TaskFun", watchdog, str(feed_interval)],
+                [f"{name}.TaskFun", watchdog, str(interval)],
             )
             lines.append(f"{INDENT}Timer::Add({name}_task);")
             lines.append(f"{INDENT}Timer::Start({name}_task);")
@@ -3937,8 +4018,8 @@ def configure_terminal(project_data: dict) -> list[str]:
     terminal_type = f"Terminal<{', '.join(map(str, params))}>"
     lines = [
         f"{INDENT}// Terminal on {terminal_source}",
-        f"{INDENT}STDIO::read_ = {terminal_source}.read_port_;",
-        f"{INDENT}STDIO::write_ = {terminal_source}.write_port_;",
+        f"{INDENT}STDIO::read_ = {terminal_source}.Read.Port();",
+        f"{INDENT}STDIO::write_ = {terminal_source}.Write.Port();",
         f'{INDENT}static RamFS ramfs("XRobot");',
         f"{INDENT}static {terminal_type} terminal(ramfs);",
     ]

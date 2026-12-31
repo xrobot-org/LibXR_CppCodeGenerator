@@ -39,9 +39,9 @@ static constexpr uint32_t SPI_1_CLK_FREQ = MFCLK_FREQ / 4;
 #define DMA_CH_UART0_RX_LIBXR_HALF_INTERRUPT 1
 #define UART_0_LIBXR_EXTEND_CAPABLE 1
 
-// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; a UART Extend with
-// DMA RX also gets its receive ring. The SPI DMA buffers are split in two halves as
-// well; an I2C buffer is an optional staging buffer for multi-segment DMA writes.
+// A UART gets two N-byte transmit buffers. A UART Extend with DMA RX also gets a
+// receive ring. SPI has separate RX and TX buffers. I2C can stage multi-segment
+// writes in a DMA buffer.
 alignas(size_t) static uint8_t uart0_tx_buf[2 * 128];
 alignas(4) static uint8_t uart0_rx_dma_buf[128];
 alignas(4) static uint8_t spi1_rx_buf[32];
@@ -79,7 +79,7 @@ extern "C" void app_main(void)
   static MSPM0I2C i2c0(MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf)),
                        {I2C_0_BUS_SPEED_HZ});
 
-  // SPI: DMA for transfers longer than the threshold.
+  // SPI uses DMA or FIFO interrupts for transfers above the threshold.
   static MSPM0SPI spi1(MSPM0_SPI_INIT(SPI_1, SPI_1_CLK_FREQ, DMA_CH_SPI1_RX,
                        DMA_CH_SPI1_TX, spi1_rx_buf, sizeof(spi1_rx_buf), spi1_tx_buf,
                        sizeof(spi1_tx_buf), 3));
@@ -89,8 +89,8 @@ extern "C" void app_main(void)
   static MSPM0PWM pwm_timg0_c1(MSPM0_PWM_CH(PWM_0, 1));
 
   // Terminal on uart0
-  STDIO::read_ = uart0.read_port_;
-  STDIO::write_ = uart0.write_port_;
+  STDIO::read_ = uart0.Read.Port();
+  STDIO::write_ = uart0.Write.Port();
   static RamFS ramfs("XRobot");
   static Terminal<32, 32, 5, 5> terminal(ramfs);
   static auto terminal_task = Timer::CreateTask(terminal.TaskFun, &terminal, 10);
