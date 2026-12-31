@@ -2,18 +2,13 @@
 libxr gen for an HPM project: generate User/app_main.cpp and libxr_config.yaml from the
 project YAML.
 
-时钟和引脚都由 Pinmux Tool 配置（根目录 main.c 调用 init_bsp_pins 等函数），main.c 是 BSP 的
-财产，生成代码只写 User/ 下的 app_main。对象全部使用 SDK 的宏（HPM_GPIO0、GPIO_DI_GPIOx、
-IRQn_GPIO0_x、HPM_I2Cn、HPM_GPTMRn、clock_i2cn、clock_gptmrn），布局沿 bsp_stm32f103。设置来自
-libxr_config.yaml（首次生成把默认值写进该文件，已有值保持不变）：I2C 的速率与 DMA 缓冲区长度，
-PWM 的频率，GPIO 的改名表。
-Clocks and pins are configured by the Pinmux Tool (the root main.c calls init_bsp_pins and
-friends), main.c stays BSP-owned, and the generated code is only the app_main under User/.
-Every object uses the SDK macros (HPM_GPIO0, GPIO_DI_GPIOx, IRQn_GPIO0_x, HPM_I2Cn, HPM_GPTMRn,
-clock_i2cn, clock_gptmrn), and the layout follows bsp_stm32f103. The settings come from
-libxr_config.yaml (the first generation writes the defaults into the file and keeps the values
-that are already there): the I2C speed and DMA buffer size, the PWM frequency and the renames
-of the GPIO pins.
+BSP 的 main.c 调用 Pinmux Tool 生成的引脚和时钟初始化函数。生成器只写 User/ 下的文件。
+libxr_config.yaml 配置 I2C 速率和 DMA 缓冲区长度、PWM 频率、GPIO 改名和可选的 USB0 设备。
+启用 USB0 时，生成的 app_main 打开 USB0 时钟，默认将终端绑定到第一路 CDC。
+The BSP's main.c calls the pin and clock setup functions from the Pinmux Tool. The generator
+writes only under User/. libxr_config.yaml configures I2C speed and DMA buffer size, PWM
+frequency, GPIO names and the optional USB0 device. With USB0 enabled, app_main enables
+its clock and defaults the terminal to the first CDC interface.
 
 对象名：GPIO 默认按引脚命名（pb11，端口字母小写加行号，用户 2026-10-07 确认），libxr_config 的
 GPIO 段把它映射到新名字；I2C 用外设名的小写（i2c3）及其 64 字节对齐的 DMA 暂存区（i2c3_buf），
@@ -65,13 +60,9 @@ from libxr.generator_code_stm32 import GENERATED_NOTICE, INDENT
 # The rest of the generator_code_stm32 interface (the registry, the settings, the writing
 # helpers) is reached through module attributes: tests reload it with importlib.reload, and
 # directly imported names would keep pointing at the pre-reload global objects.
-# HPM 各设置段的默认值；STM32 段（USART/TIM/USB……）以及终端设置（HPM 生成器不创建 UART，
-# 没有终端）不适用于 HPM，生成前从默认集合中剔除；文件里写了的照常读入。
-# The defaults of the HPM settings sections; the STM32 sections (USART/TIM/USB, ...) and the
-# terminal settings (the HPM generator creates no UART, so there is no terminal) do not apply
-# to HPM and are removed from the default set before generation; written in the file, they
-# are read as usual.
 HPM_DEFAULTS = {"I2C": {"speed": 100000, "buffer_size": 64}}
+# USB0 默认关闭。选中 CDC 作为终端源时再补齐终端设置。
+# USB0 is opt-in. Fill in terminal defaults when a CDC interface is selected.
 USB_DEFAULT = {
     "enable": False,
     "high_speed": False,
@@ -86,6 +77,7 @@ USB_DEFAULT = {
     "cdc": [{"queue_size": 8, "tx_fifo_size": 512, "rx_fifo_size": 512}],
 }
 STM32_ONLY_SECTIONS = (
+    "software_timer",
     "ADC",
     "TIM",
     "CAN",
@@ -486,6 +478,8 @@ def _pwm_section(pwms: list) -> list[str]:
                 f"HPM_{instance}"
                 if native
                 else f"reinterpret_cast<LibXRHpmPwmType*>(HPM_{instance})",
+                # HPM5300 系列的原生 PWM 共用 clock_mot0，新增系列时须核对各实例的时钟。
+                # Native PWM on HPM5300 shares clock_mot0. Check the mapping on new families.
                 "clock_mot0" if native else f"clock_{instance.lower()}",
                 str(output_index),
                 str(compare_index),
@@ -1077,7 +1071,6 @@ def reset_settings() -> None:
     for key in STM32_ONLY_SECTIONS:
         stm32.libxr_settings.pop(key, None)
     stm32.libxr_settings.pop("Terminal", None)
-    stm32.libxr_settings.pop("software_timer", None)
     stm32.libxr_settings.pop("terminal_source", None)
     stm32._settings("I2C")
     stm32._settings("PWM")
