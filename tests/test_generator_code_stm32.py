@@ -1357,7 +1357,7 @@ class PeripheralObjects(GeneratorTestCase):
         generator.libxr_settings["terminal_source"] = "usb_otg_hs_cdc2"
         code = self.generate(project)
         self.assertIn("// Terminal on usb_otg_hs_cdc2\n", code)
-        self.assertIn("  STDIO::read_ = usb_otg_hs_cdc2.read_port_;\n", code)
+        self.assertIn("  STDIO::read_ = usb_otg_hs_cdc2.Read.Port();\n", code)
 
     def test_the_cdc_of_a_device_that_is_not_generated_is_named_when_it_is_the_terminal(self):
         generator.libxr_settings["USB"] = {"usb_otg_hs": {"enable": False}}
@@ -3427,6 +3427,134 @@ class GeneratorPin(GeneratorTestCase):
                         self.assertEqual(text.count("generator:"), 1 if installed else 0)
                         with self.assertNoLogs(level="WARNING"):
                             generator.check_generator_pin()
+
+
+class V602Constraints(GeneratorTestCase):
+    """6.0.2 约束：D-cache 下 I2C/SPI 的 32 字节 span 对齐，ADC 每通道 255 元素上限，DAC 正
+    vref，以及 IWDG2 跳过与每实例喂狗周期继承。
+    6.0.2 constraints: 32-byte D-cache span rounding for DMA I2C/SPI, ADC 255-element-per-channel
+    cap, positive DAC vref, and IWDG2 skip plus per-instance feed interval inheritance.
+    """
+
+    def test_dcache_dma_i2c_and_spi_round_span_to_32_while_uart_adc_and_no_dcache_stay(self):
+        project = self.project(
+            family="STM32H7",
+            mcu="STM32H723VGT6",
+            peripherals={
+                "I2C": {"I2C1": {"DMA_RX": "ENABLE", "DMA_TX": "DISABLE"}},
+                "SPI": {
+                    "SPI1": {"DMA_RX": "ENABLE", "DMA_TX": "ENABLE"},
+                    "SPI2": {"DMA_RX": "ENABLE", "DMA_TX": "DISABLE"},
+                },
+                "USART": {"USART1": {"DMA_RX": "ENABLE", "DMA_TX": "ENABLE"}},
+                "ADC": {"ADC1": {"DMA": "ENABLE", "RegularConversions": ["ADC_CHANNEL_0"]}},
+            },
+        )
+        generator.libxr_settings["I2C"] = {"i2c1": {"buffer_size": 33, "dma_section": ".axi"}}
+        generator.libxr_settings["SPI"] = {
+            "spi1": {"tx_buffer_size": 33, "rx_buffer_size": 10, "dma_section": ".axi"},
+            "spi2": {"tx_buffer_size": 33, "rx_buffer_size": 10, "dma_section": ""},
+        }
+        generator.libxr_settings["USART"] = {
+            "usart1": {"tx_buffer_size": 40, "rx_buffer_size": 40, "dma_section": ".axi"}
+        }
+        generator.libxr_settings["ADC"] = {"adc1": {"buffer_size": 20, "dma_section": ".axi"}}
+        generator.libxr_settings["terminal_source"] = ""
+        with self.assertLogs(level="INFO") as logs:
+            code = self.generate(project)
+        self.assertEqual(generator.libxr_settings["I2C"]["i2c1"]["buffer_size"], 64)
+        self.assertEqual(generator.libxr_settings["SPI"]["spi1"]["tx_buffer_size"], 64)
+        self.assertEqual(generator.libxr_settings["SPI"]["spi1"]["rx_buffer_size"], 32)
+        # 单向 DMA 的 SPI2 走轮询，USART1 与 ADC1 不向上取整有效长度。
+        # Single-DMA SPI2 polls; USART1 and ADC1 keep their configured effective sizes.
+        self.assertEqual(generator.libxr_settings["SPI"]["spi2"]["tx_buffer_size"], 33)
+        self.assertEqual(generator.libxr_settings["USART"]["usart1"]["tx_buffer_size"], 40)
+        self.assertEqual(generator.libxr_settings["ADC"]["adc1"]["buffer_size"], 20)
+        self.assertIn("static STM32I2C i2c1(&hi2c1, i2c1_buf);", code)
+        self.assertIn("static STM32SPI spi1(&hspi1, spi1_rx_buf, spi1_tx_buf, 3);", code)
+        self.assertIn("{usart1_rx_buf, 40}", code)
+        self.assertTrue(any("I2C.i2c1.buffer_size rounded from 33 to 64" in m for m in logs.output))
+
+    def test_no_dcache_i2c_and_spi_keep_exact_sizes(self):
+        project = self.project(
+            family="STM32F4",
+            mcu="STM32F407IGH6",
+            peripherals={
+                "I2C": {"I2C1": {"DMA_RX": "ENABLE", "DMA_TX": "ENABLE"}},
+                "SPI": {"SPI1": {"DMA_RX": "ENABLE", "DMA_TX": "ENABLE"}},
+            },
+        )
+        generator.libxr_settings["I2C"] = {"i2c1": {"buffer_size": 33}}
+        generator.libxr_settings["SPI"] = {"spi1": {"tx_buffer_size": 33, "rx_buffer_size": 10}}
+        generator.libxr_settings["terminal_source"] = ""
+        code = self.generate(project)
+        self.assertIn("alignas(4) static uint8_t i2c1_buf[33];", code)
+        self.assertIn("alignas(4) static uint8_t spi1_rx_buf[10];", code)
+        self.assertIn("alignas(4) static uint8_t spi1_tx_buf[33];", code)
+
+    def test_adc_buffer_size_accepts_1_and_510_bytes_and_rejects_512(self):
+        project = self.project(
+            peripherals={
+                "ADC": {"ADC1": {"DMA": "ENABLE", "RegularConversions": ["ADC_CHANNEL_0"]}}
+            }
+        )
+        generator.libxr_settings["terminal_source"] = ""
+        for buf_size, elems in ((1, 1), (510, 255)):
+            with self.subTest(buf_size=buf_size):
+                self.setUp()
+                generator.libxr_settings["terminal_source"] = ""
+                generator.libxr_settings["ADC"] = {"adc1": {"buffer_size": buf_size}}
+                code = self.generate(project)
+                self.assertIn(f"alignas(4) static uint16_t adc1_buf[{elems}];", code)
+        self.setUp()
+        generator.libxr_settings["terminal_source"] = ""
+        generator.libxr_settings["ADC"] = {"adc1": {"buffer_size": 512}}
+        with self.assertRaises(generator.LibXRConfigError) as caught:
+            self.generate(project)
+        self.assertIn("510 bytes", str(caught.exception))
+
+    def test_dac_vref_must_be_positive(self):
+        project = self.project(peripherals={"DAC": {"DAC1": {"Channels": {"OUT1": "DAC_OUT1"}}}})
+        for bad in (0, -3.3):
+            with self.subTest(vref=bad):
+                self.setUp()
+                generator.libxr_settings["terminal_source"] = ""
+                generator.libxr_settings["DAC"] = {"dac1": {"vref": bad}}
+                with self.assertRaises(generator.LibXRConfigError) as caught:
+                    self.generate(project)
+                self.assertIn("DAC.dac1.vref", str(caught.exception))
+
+    def test_iwdg2_is_skipped_and_watchdog_feed_interval_inherits_global_default(self):
+        project = self.project(
+            peripherals={
+                "IWDG": {
+                    "IWDG": {"Enabled": True},
+                    "IWDG1": {"Enabled": True},
+                    "IWDG2": {"Enabled": True},
+                }
+            }
+        )
+        generator.libxr_settings["terminal_source"] = ""
+        generator.libxr_settings["Watchdog"] = {"feed_interval_ms": 400}
+        generator.libxr_settings["IWDG"] = {"iwdg1": {"feed_interval_ms": 150}}
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.generate(project)
+        self.assertTrue(any("IWDG2 is enabled" in line for line in logs.output))
+        self.assertNotIn("iwdg2", code)
+        self.assertIn("static STM32Watchdog iwdg(&hiwdg, 1000, 400);", code)
+        self.assertIn("static STM32Watchdog iwdg1(&hiwdg1, 1000, 150);", code)
+        self.assertIn("Timer::CreateTask(iwdg.TaskFun", code)
+        self.assertIn(", 400);", code)
+        self.assertIn(", 150);", code)
+
+        # 禁用的 IWDG2 不告警。
+        # A disabled IWDG2 emits no warning.
+        self.setUp()
+        generator.libxr_settings["terminal_source"] = ""
+        disabled = self.project(peripherals={"IWDG": {"IWDG2": {"Enabled": False}}})
+        with self.assertNoLogs(level="WARNING"):
+            code_disabled = self.generate(disabled)
+        self.assertNotIn("iwdg2", code_disabled)
 
 
 if __name__ == "__main__":

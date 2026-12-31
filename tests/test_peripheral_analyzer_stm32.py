@@ -1352,6 +1352,32 @@ class RegularConversions(TestCase):
             )
         self.assertIn("ADC1: Mode=InjectedOnly", output.getvalue())
 
+    def test_rank_zero_is_not_a_regular_conversion_and_missing_regular_enable_clears_vp_injected(
+        self,
+    ):
+        ioc = textwrap.dedent(r"""
+            Mcu.Family=STM32G4
+            Mcu.Name=STM32G431CBUx
+            Mcu.IP0=ADC1
+            Mcu.IP1=ADC2
+            ADC1.Rank-0\#ChannelRegularConversion=ADC_CHANNEL_1
+            ADC1.EnableInjectedConversion=ENABLE
+            ADC1.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_TEMPSENSOR_ADC1
+            VP_ADC1_VSENSE.Mode=TempSensor
+            VP_ADC1_VSENSE.Signal=ADC1_TempSensor
+            ADC2.Rank-1\#ChannelRegularConversion=ADC_CHANNEL_3
+            ADC2.EnableInjectedConversion=ENABLE
+            ADC2.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_2
+        """)
+        with self.assertLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        self.assertNotIn("Channels", adcs["ADC1"])
+        self.assertNotIn("RegularConversions", adcs["ADC1"])
+        self.assertTrue(adcs["ADC1"]["InjectedOnly"])
+        self.assertNotIn("Channels", adcs["ADC2"])
+        self.assertNotIn("RegularConversions", adcs["ADC2"])
+        self.assertTrue(adcs["ADC2"]["InjectedOnly"])
+
     def test_mixed_regular_and_injected_adc_keeps_regular_channels_only(self):
         # 同时启用规则和注入转换（包括省略 EnableRegularConversion 的情况）时，只保留规则通道，
         # 不标记 InjectedOnly；仅禁用注入转换且有残留注入键时不误标 InjectedOnly。

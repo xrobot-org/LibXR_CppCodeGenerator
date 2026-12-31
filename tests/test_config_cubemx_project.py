@@ -686,7 +686,7 @@ class SetupRun(LibXRRemote, GeneratorTestCase):
             "terminal_source: usart1\n", (user / "libxr_config.yaml").read_text(encoding="utf-8")
         )
         self.assertIn(
-            "  STDIO::read_ = usart1.read_port_;\n",
+            "  STDIO::read_ = usart1.Read.Port();\n",
             (user / "app_main.cpp").read_text(encoding="utf-8"),
         )
         self.assertTrue(

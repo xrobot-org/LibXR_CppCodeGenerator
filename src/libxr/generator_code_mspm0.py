@@ -42,8 +42,8 @@ spelling of the file is kept.
 
 对象名：GPIO 用引脚标签（$name 去掉 PIN_ 前缀），UART/I2C/SPI 用外设名的小写（uart0），PWM 是
 pwm_<timer>_c<n>。GPIO 中断遵循 STM32 的约定（模型 O1）：生成器只创建对象，边沿来自 SysConfig；
-RegisterCallback、EnableInterrupt 和回调函数属于消费者（Module 或 User Code）。UART 没有 DMA TX
-（或 SPI 没有一对 DMA 通道）时驱动没有对应的构造路径，生成报错。UART 默认用
+RegisterCallback、EnableInterrupt 和回调函数属于消费者（Module 或 User Code）。UART 必须配置发送 DMA。
+SPI 可以同时配置收发 DMA，也可以都不配，后者在超过轮询阈值时使用 FIFO 中断。UART 默认用
 MSPM0_UART_MAIN_INIT（接收走字节中断）；配了 DMA RX 的 UART Extend 实例用
 MSPM0_UART_EXTEND_INIT（接收走 FULL-DMA 通道上的循环 DMA，接收环大小是 rx_dma_buffer_size），
 RX 通道不是 FULL-DMA 通道时报错；UART Main 实例上的 DMA RX 通道用不上，给出警告。
@@ -51,8 +51,8 @@ Object names: a GPIO takes the pin label (the $name without its PIN_ prefix), a 
 the lower-case peripheral name (uart0), and a PWM is pwm_<timer>_c<n>. GPIO interrupts follow
 the STM32 convention (model O1): the generator creates the object only, the edge comes from
 SysConfig, and RegisterCallback, EnableInterrupt and the callback belong to the consumer (a
-Module or the User Code). The driver has no construction path for a UART without DMA TX (or an
-SPI without a pair of DMA channels), so generation reports an error then. A UART takes
+Module or the User Code). UART requires TX DMA. SPI accepts both DMA channels or neither.
+Without DMA, SPI uses FIFO interrupts above the polling threshold. A UART takes
 MSPM0_UART_MAIN_INIT by default (receive on byte interrupts); a UART Extend instance with DMA RX
 takes MSPM0_UART_EXTEND_INIT (receive by circular DMA on a FULL-DMA channel into a ring of
 rx_dma_buffer_size bytes), an RX channel that is no FULL-DMA channel being an error; the DMA RX
@@ -489,15 +489,15 @@ def _buffers(peripherals: dict, extend: set[str]) -> list[str]:
         return []
     if extend:
         heading = [
-            "// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; a UART Extend with",
-            "// DMA RX also gets its receive ring. The SPI DMA buffers are split in two halves as",
-            "// well; an I2C buffer is an optional staging buffer for multi-segment DMA writes.",
+            "// A UART gets two N-byte transmit buffers. A UART Extend with DMA RX also gets a",
+            "// receive ring. SPI has separate RX and TX buffers. I2C can stage multi-segment",
+            "// writes in a DMA buffer.",
         ]
     else:
         heading = [
-            "// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; the receive side",
-            "// runs on byte interrupts. The SPI DMA buffers are split in two halves as well; an",
-            "// I2C buffer is an optional staging buffer for multi-segment DMA writes.",
+            "// A UART gets two N-byte transmit buffers and receives on byte interrupts.",
+            "// SPI has separate RX and TX buffers. I2C can use a DMA buffer for multi-segment",
+            "// writes.",
         ]
     return heading + lines
 
@@ -664,27 +664,47 @@ def _i2c_section(i2cs: list, clocks: dict[str, str]) -> list[str]:
 
 
 def _spi_section(spis: list, clocks: dict[str, str]) -> list[str]:
-    """SPI 对象：收发各一个 DMA 通道；时钟是 SysConfig 配给它的输入时钟（clocks 中的实参，见
-    _clocks()）。
-    The SPI objects: one DMA channel for each direction; the clock is the input clock SysConfig
-    configured for it (the argument in clocks, see _clocks()).
+    """SPI 对象：收发各一个 DMA 通道或双方向均不用 DMA（走 FIFO 中断异步）；时钟是 SysConfig 配给
+    它的输入时钟（clocks 中的实参，见 _clocks()）。
+    The SPI objects: one DMA channel for each direction, or neither direction with DMA (FIFO
+    interrupt async); the clock is the input clock SysConfig configured for it (the argument in
+    clocks, see _clocks()).
     """
     if not spis:
         return []
-    lines = [f"{INDENT}// SPI: DMA for transfers longer than the threshold."]
+    lines = [f"{INDENT}// SPI uses DMA or FIFO interrupts for transfers above the threshold."]
     for name, instance, record, _channel in spis:
         dma_rx, dma_tx = record.get("DMA_RX"), record.get("DMA_TX")
+        if not dma_rx and not dma_tx:
+            settings = _instance_settings("SPI", name)
+            irqn = f"{instance}_INST_INT_IRQN"
+            lines += layout_statement(
+                f"static MSPM0SPI {name}",
+                [
+                    Braces(
+                        f"{instance}_INST",
+                        irqn,
+                        f"static_cast<uint32_t>({clocks[instance]})",
+                        f"MSPM0SPI::ResolveIndex({irqn})",
+                    ),
+                    f"{name}_rx_buf",
+                    f"{name}_tx_buf",
+                    str(settings["dma_enable_min_size"]),
+                ],
+            )
+            continue
         if not dma_rx or not dma_tx:
             _fail(
                 tr(
-                    f"{instance}: the MSPM0 SPI driver constructs only with one DMA channel for "
-                    f"RX and one for TX, and the SysConfig project has RX {dma_rx or 'none'}, "
-                    f"TX {dma_tx or 'none'}. Configure SPI > DMA Configuration (DMA Event 1/2 "
-                    "triggers: one RX, one TX), run `libxr parse` again, or drop the SPI",
-                    f"{instance}：MSPM0 的 SPI 驱动只支持收发各一个 DMA 通道的构造，而 SysConfig "
-                    f"工程里 RX 为 {dma_rx or '没有'}，TX 为 {dma_tx or '没有'}。请配置 SPI > DMA "
-                    "Configuration（DMA Event 1/2 的触发：一个 RX，一个 TX）后重新运行 "
-                    "`libxr parse`，或删去这个 SPI",
+                    f"{instance}: the MSPM0 SPI driver constructs either with both RX and TX DMA "
+                    f"channels or with neither, and the SysConfig project has RX "
+                    f"{dma_rx or 'none'}, TX {dma_tx or 'none'}. Configure SPI > DMA "
+                    "Configuration (both RX and TX triggers, or neither) and run `libxr parse` "
+                    "again",
+                    f"{instance}：MSPM0 的 SPI 驱动只支持收发双 DMA 通道或双方向均不用 DMA，而 "
+                    f"SysConfig 工程里 RX 为 {dma_rx or '没有'}，TX 为 {dma_tx or '没有'}。请配置 "
+                    "SPI > DMA Configuration（同时开启 RX 与 TX 触发，或都不开）后重新运行 "
+                    "`libxr parse`",
                 )
             )
         if str(record.get("DMA_RX_TRIGGER", "")).endswith("_RX_TIMEOUT"):
@@ -822,8 +842,8 @@ def _terminal_section(peripherals: dict) -> list[str]:
     stm32._register_device("terminal", terminal_type)
     return [
         f"{INDENT}// Terminal on {source}",
-        f"{INDENT}STDIO::read_ = {source}.read_port_;",
-        f"{INDENT}STDIO::write_ = {source}.write_port_;",
+        f"{INDENT}STDIO::read_ = {source}.Read.Port();",
+        f"{INDENT}STDIO::write_ = {source}.Write.Port();",
         f'{INDENT}static RamFS ramfs("XRobot");',
         f"{INDENT}static {terminal_type} terminal(ramfs);",
         f"{INDENT}static auto terminal_task = Timer::CreateTask(terminal.TaskFun, &terminal, 10);",
