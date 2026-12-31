@@ -122,6 +122,8 @@ class HpmModels(TestCase):
     def test_a_gpio_mux_is_not_a_peripheral_signal(self):
         self.assertIsNone(pin_layout.recognize_hpm("GPIO_A_00"))
         self.assertEqual(pin_layout.recognize_hpm("UART0_TXD"), ("UART0", "UART", "TXD"))
+        self.assertEqual(pin_layout.recognize_hpm("PWM1_P_6"), ("PWM1", "PWM", "P_6"))
+        self.assertEqual(pin_layout.recognize_hpm("PWM1_FAULT_0"), ("PWM1", "PWM", "FAULT_0"))
 
     def test_an_unknown_soc_or_package_is_an_error(self):
         with self.assertRaises(ValueError) as caught:

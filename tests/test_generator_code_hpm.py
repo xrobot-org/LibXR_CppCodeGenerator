@@ -203,6 +203,151 @@ class Generation(TestCase):
         self.assertIn("static HPMPWM pwm_gptmr0_ch1(", code)
         self.assertIn("XR_REGISTER(pwm_gptmr0_ch1, LibXR::PWM);", code)
 
+    def test_native_pwm_pin_signal_is_parsed_and_uses_stable_compare_index(self):
+        from libxr.pin_layout_hpm import recognize_hpm
+
+        self.assertEqual(recognize_hpm("PWM1_P_6"), ("PWM1", "PWM", "P_6"))
+        self.assertEqual(recognize_hpm("PWM1_FAULT_0"), ("PWM1", "PWM", "FAULT_0"))
+        root = synthetic_project(
+            {"PA06": "PWM1.A.P[6]", "PA02": "PWM1.A.P[2]", "PA10": "PWM1.A.FAULT[0]"},
+            soc="HPM5361",
+        )
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with self.assertNoLogs(level="WARNING"):
+            parse_project(str(root), summary=False)
+        parsed = yaml.safe_load((root / ".config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["Peripherals"]["PWM"]["PWM1"]["Channels"],
+            [{"Index": 6, "Pad": "PA06"}, {"Index": 2, "Pad": "PA02"}],
+        )
+        self.assertEqual(parsed["Peripherals"]["Other"]["PWM1"]["Pins"], {"FAULT_0": "PA10"})
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("PWM")["pwm_pwm1_ch6"] = {"frequency": 20000}
+        code = generator.generate_full_code(parsed, True, "")
+        self.assertIn(
+            "static HPMPWM pwm_pwm1_ch2(HPM_PWM1, clock_mot0, 2, 0, PWM::Polarity::ACTIVE_HIGH);",
+            code,
+        )
+        self.assertIn(
+            "static HPMPWM pwm_pwm1_ch6(HPM_PWM1, clock_mot0, 6, 1, PWM::Polarity::ACTIVE_HIGH);",
+            code,
+        )
+        self.assertIn("pwm_pwm1_ch6.SetConfig({20000});", code)
+        self.assertIn("XR_REGISTER(pwm_pwm1_ch2, LibXR::PWM);", code)
+        self.assertIn("XR_REGISTER(pwm_pwm1_ch6, LibXR::PWM);", code)
+
+    def test_enabled_usb_emits_dlm_storage_clock_device_cdc_and_terminal(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {"enable": True, "cdc": [{}]}
+        project = {
+            "Mcu": {"Type": "HPM5301"},
+            "Peripherals": {
+                "USB": {
+                    "USB0": {"Peripheral": "USB0", "Pins": {"USB_DM": "PA25", "USB_DP": "PA24"}}
+                }
+            },
+        }
+        code = generator.generate_full_code(project, True, "")
+        self.assertIn("#include <new>\n", code)
+        self.assertIn('#include "cdc_uart.hpp"\n', code)
+        self.assertNotIn("usb_descriptor_string.hpp", code)
+        self.assertIn(
+            "alignas(2048) static uint8_t usb0_storage[sizeof(HPMUSBDevice)]\n"
+            '    __attribute__((section(".noncacheable.bss")));',
+            code,
+        )
+        self.assertIn(
+            "alignas(32) static uint8_t usb0_ep1_in_buf[512]\n"
+            '    __attribute__((section(".noncacheable.bss")));',
+            code,
+        )
+        self.assertIn("DriverAsyncCondition::RegisterTickSource();", code)
+        self.assertIn("Timer::CreateTask(DriverAsyncCondition::OnTick, uint32_t{1}, 1);", code)
+        self.assertIn("clock_add_to_group(clock_usb0, 0);", code)
+        self.assertIn("usb_phy_using_internal_vbus(HPM_USB0);", code)
+        self.assertIn("static HPMHardwareID hardware_id;", code)
+        self.assertIn("static USB::CDCUart usb0_cdc(", code)
+        self.assertIn("static HPMUSBDevice* usb0 = new (usb0_storage) HPMUSBDevice(", code)
+        self.assertIn("{&usb0_strings}", code)
+        self.assertIn("{{&usb0_cdc}}", code)
+        self.assertIn("hardware_id.Data());", code)
+        self.assertIn("STDIO::read_ = usb0_cdc.Read.Port();", code)
+        self.assertIn("STDIO::write_ = usb0_cdc.Write.Port();", code)
+        self.assertIn(
+            "static auto terminal_task = Timer::CreateTask(terminal.TaskFun, &terminal, 10);",
+            code,
+        )
+        self.assertIn("XR_REGISTER(usb0_cdc, LibXR::UART);", code)
+        self.assertLess(code.index("clock_add_to_group"), code.index("new (usb0_storage)"))
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {"enable": True, "cdc": [{}]}
+        second = generator.generate_full_code(project, True, "")
+        self.assertEqual(code, second)
+        self.assertIn("/* User Code Begin 2 */", code)
+
+    def test_usb_string_descriptors_and_nonzero_cdc_terminal_are_generated(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {
+            "enable": True,
+            "manufacturer": 'Acme "Labs"',
+            "product": "Controller",
+            "serial": "ID\\01",
+            "cdc": [{}, {}],
+        }
+        generator.stm32.libxr_settings["terminal_source"] = "usb0_cdc2"
+        code = generator.generate_full_code(
+            {"Mcu": {"Type": "HPM5301"}, "Peripherals": {}}, True, ""
+        )
+        self.assertIn('Language::EN_US, "Acme \\"Labs\\"", "Controller", "ID\\\\01"', code)
+        self.assertIn("static USB::CDCUart usb0_cdc(", code)
+        self.assertIn(
+            "static USB::CDCUart usb0_cdc2(USB::Endpoint::EPNumber::EP3, "
+            "USB::Endpoint::EPNumber::EP2, USB::Endpoint::EPNumber::EP4,",
+            " ".join(code.split()),
+        )
+        self.assertIn("STDIO::read_ = usb0_cdc2.Read.Port();", code)
+        self.assertIn("STDIO::write_ = usb0_cdc2.Write.Port();", code)
+        self.assertIn("XR_REGISTER(usb0_cdc, LibXR::UART);", code)
+        self.assertIn("XR_REGISTER(usb0_cdc2, LibXR::UART);", code)
+
+    def test_usb_terminal_source_none_omits_terminal(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        user = root / "User"
+        user.mkdir()
+        (user / "libxr_config.yaml").write_text(
+            "terminal_source: none\nUSB:\n  usb0:\n    enable: true\n", encoding="utf-8"
+        )
+        generator.generate(str(root / ".config.yaml"), str(user / "app_main.cpp"), True, "")
+        code = (user / "app_main.cpp").read_text(encoding="utf-8")
+        self.assertIn("static USB::CDCUart usb0_cdc(", code)
+        self.assertNotIn("STDIO::read_", code)
+        self.assertNotIn("Terminal<", code)
+
+    def test_usb_enable_type_is_validated_even_when_usb_is_disabled(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {"enable": "false"}
+        with self.assertLogs(level="ERROR") as logs, self.assertRaises(SystemExit):
+            generator.generate_full_code({"Mcu": {"Type": "HPM5301"}, "Peripherals": {}}, True, "")
+        self.assertIn("USB.usb0.enable", "\n".join(logs.output))
+
+    def test_usb_descriptor_strings_must_be_text(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {
+            "enable": True,
+            "manufacturer": 123,
+        }
+        with self.assertRaises(generator.stm32.LibXRConfigError) as raised:
+            generator.generate_full_code({"Mcu": {"Type": "HPM5301"}, "Peripherals": {}}, True, "")
+        self.assertIn("USB.usb0.manufacturer", str(raised.exception))
+
     def test_a_soc_with_a_pwm_peripheral_generates_no_gptmr_object(self):
         # 5361 有 PWM 外设：蜂鸣器和加热器的 GPTMR 比较器只作展示，不生成对象也不登记。
         # A HPM5361 has a PWM peripheral: the GPTMR comparators of the buzzer and the
@@ -782,3 +927,34 @@ class GeneratedThroughTheFileBuilder(Generation):
                 body = code.split("using namespace LibXR;", 1)[1]
                 formatted = clang_format(code, "app_main.cpp").split("using namespace LibXR;", 1)[1]
                 self.assertEqual(formatted, body)
+        # 启用双路 USB CDC、终端与 HPM5361 原生 PWM 时，生成体同样与 clang-format 逐字节一致且无
+        # xr-syntax 诊断。
+        # With dual USB CDCs, terminal and native HPM5361 PWM enabled, the generated body matches
+        # clang-format byte-for-byte and parses without xr-syntax diagnostics.
+        from xr_syntax.cpp import CppDocument
+
+        root = synthetic_project(
+            {"PA06": "PWM1.A.P[6]", "PA25": "USBPHY.A.USB_DM", "PA24": "USBPHY.A.USB_DP"},
+            soc="HPM5361",
+        )
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        user = root / "User"
+        user.mkdir()
+        (user / "libxr_config.yaml").write_text(
+            "terminal_source: usb0_cdc2\n"
+            "PWM:\n  pwm_pwm1_ch6:\n    frequency: 20000\n"
+            "USB:\n  usb0:\n    enable: true\n    high_speed: true\n"
+            "    manufacturer: XRobot\n    product: HPM5361 USB\n    serial: HPM-\n"
+            "    cdc:\n      - {}\n      - interface: Debug\n",
+            encoding="utf-8",
+        )
+        with self.assertLogs(level="INFO"):
+            generator.generate(str(root / ".config.yaml"), str(user / "app_main.cpp"), True, "")
+        code = (user / "app_main.cpp").read_text(encoding="utf-8")
+        document = CppDocument.parse(code.encode("utf-8"))
+        self.assertEqual(document.diagnostics, ())
+        self.assertEqual(document.render_bytes(), code.encode("utf-8"))
+        body = code.split("using namespace LibXR;", 1)[1]
+        formatted = clang_format(code, "app_main.cpp").split("using namespace LibXR;", 1)[1]
+        self.assertEqual(formatted, body)
