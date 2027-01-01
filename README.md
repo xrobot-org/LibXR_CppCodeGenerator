@@ -75,9 +75,9 @@ python ./scripts/gen_libxr_version.py
 pip install .
 ```
 
-以上三种方式只选其一。当前使用的版本可通过 `libxr --version` 查看，BSP 所用的版本记录在 `User/libxr_config.yaml` 顶层的 `generator:` 字段中，安装的版本应与之一致，例如 `pipx install libxr==6.0.1`。
+以上三种方式只选其一。当前使用的版本可通过 `libxr --version` 查看，BSP 所用的版本记录在 `User/libxr_config.yaml` 顶层的 `generator:` 字段中，安装的版本应与之一致，例如 `pipx install libxr==6.0.2`。
 
-Use only one of these methods. `libxr --version` shows the installed version; the version a BSP uses is recorded under `generator:` at the top of `User/libxr_config.yaml`, and the installed version should match it (for example `pipx install libxr==6.0.1`).
+Use only one of these methods. `libxr --version` shows the installed version; the version a BSP uses is recorded under `generator:` at the top of `User/libxr_config.yaml`, and the installed version should match it (for example `pipx install libxr==6.0.2`).
 
 ---
 
@@ -109,10 +109,10 @@ is FreeRTOS. The concepts correspond as follows:
 
 ```bash
 $ libxr stm32 setup -t usart1
-[INFO] Default LibXR commit: 4e9670164541b6af6b600a6d544115a9b3e49d98
+[INFO] Default LibXR commit: 989378c9817d30376c4168ec0b6e6572be0d7b27
 [INFO] Cloning LibXR from https://github.com/xrobot-org/libxr.git
 [INFO] Added the LibXR submodule (https://github.com/xrobot-org/libxr.git).
-[INFO] Initializing new LibXR submodule to default commit 4e9670164541b6af6b600a6d544115a9b3e49d98
+[INFO] Initializing new LibXR submodule to default commit 989378c9817d30376c4168ec0b6e6572be0d7b27
 [INFO] Found .ioc file: .\STM32F103RC.ioc
 [INFO] Creating .gitignore file...
 [INFO] Creating .gitattributes file...
@@ -130,6 +130,10 @@ $ libxr stm32 setup -t usart1
 [INFO] Next: #include "app_main.h" and call app_main() in the default task StartDefaultTask (Core/Src/main.c), inside USER CODE sections, which CubeMX keeps when it regenerates the code.
 [INFO] Build: cmake --preset debug && cmake --build --preset debug
 ```
+
+上面的提交号对应当前 LibXR 2.0.2 候选。正式发布时，CodeGenerator 会固定发布时 LibXR `master` 的提交，输出中的哈希可能随之变化。
+
+The commit shown above belongs to the current LibXR 2.0.2 candidate. At release, CodeGenerator pins the LibXR `master` commit available at that time, so the hash in the output may change.
 
 工程要求、`.gitattributes` 规则、参数说明及 CMake 工具链切换见 [STM32 代码生成](https://xrobot.work/docs/code_gen/stm32)。
 
