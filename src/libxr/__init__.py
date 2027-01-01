@@ -1,4 +1,3 @@
-"""libxr：解析硬件配置文件（目前为 STM32CubeMX 工程），生成基于 LibXR 的 C++ 工程代码。
-libxr: parses hardware configuration files, currently STM32CubeMX projects, and generates C++
-project code based on LibXR.
+"""libxr：由 STM32CubeMX、TI SysConfig 与 HPM Pinmux Tool 配置生成 LibXR C++ 代码。
+libxr: generates LibXR C++ code from STM32CubeMX, TI SysConfig, and HPM Pinmux Tool configurations.
 """

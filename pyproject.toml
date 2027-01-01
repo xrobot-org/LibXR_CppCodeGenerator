@@ -5,18 +5,28 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "libxr"
 version = "6.0.2"
-description = "C++ code generator for LibXR-based embedded systems, supporting STM32 and modular robotics applications."
+description = "C++ code generator for LibXR projects on STM32, MSPM0, and HPM."
 requires-python = ">=3.10"
 authors = [
-    {name = "Xiao", email = "2592509183@qq.com"}
+    {name = "Xiao", email = "contact@xrobot.work"}
 ]
 maintainers = [
-    {name = "Xiao", email = "2592509183@qq.com"}
+    {name = "Xiao", email = "contact@xrobot.work"}
 ]
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 keywords = ["code generation", "embedded systems", "automation"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: OS Independent",
+]
 dependencies = [
     "pyyaml",
     "packaging",

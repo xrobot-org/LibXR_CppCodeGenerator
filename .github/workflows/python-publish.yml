@@ -85,9 +85,8 @@ jobs:
           with open("pyproject.toml", "rb") as stream:
               version = tomllib.load(stream)["project"]["version"]
           tag = os.environ["GITHUB_REF_NAME"]
-          tag_version = tag[1:] if tag[:1] in ("v", "V") else tag
-          if tag_version != version:
-              sys.exit(f"Release tag {tag} does not match package version {version}")
+          if tag != f"v{version}":
+              sys.exit(f"Release tag {tag} is not v{version} from pyproject.toml")
           print(f"Release tag {tag} matches package version {version}")
           PY
 
@@ -300,4 +299,3 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
-          password: ${{ secrets.TOKEN }}
