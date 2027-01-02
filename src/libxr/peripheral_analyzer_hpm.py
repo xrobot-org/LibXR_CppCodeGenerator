@@ -271,22 +271,36 @@ def parse_project(directory: str, output: str | None = None, summary: bool = Tru
         recognized = pin_layout.recognize_hpm(canonical)
         instance, kind, function = recognized or (canonical, "OTHER", "PIN")
         comparator = re.fullmatch(r"COMP_(\d+)", function)
-        if kind == "I2C" or (kind == "GPTMR" and comparator and not soc_has_pwm):
+        native_pwm = kind == "PWM" and re.fullmatch(r"P_(\d+)", function)
+        if kind in ("USB", "USBPHY"):
+            usb_instance = "USB0" if instance == "USBPHY" else instance
+            record = peripherals.setdefault("USB", {}).setdefault(
+                usb_instance, {"Peripheral": usb_instance, "Pins": {}}
+            )
+            if function in record["Pins"] and record["Pins"][function] != pad:
+                logging.warning(
+                    tr(
+                        f"{hpmpc}: {usb_instance} {function} is assigned to both "
+                        f"{record['Pins'][function]} and {pad}; the later one wins",
+                        f"{hpmpc}：{usb_instance} 的 {function} 同时分给了 "
+                        f"{record['Pins'][function]} 和 {pad}；以后一个为准",
+                    )
+                )
+            record["Pins"][function] = pad
+        elif kind == "I2C" or (kind == "GPTMR" and comparator and not soc_has_pwm) or native_pwm:
             section = "I2C" if kind == "I2C" else "PWM"
             record = peripherals.setdefault(section, {}).setdefault(
                 instance, {"Peripheral": instance, "Pins": {}}
             )
-            if comparator:
-                # GPTMR 的比较器输出：序号是 PWM 通道（pwm_gptmr0_ch1）。
-                # A GPTMR comparator output: its index is the PWM channel (pwm_gptmr0_ch1).
-                index = int(comparator.group(1))
+            if native_pwm or comparator:
+                # 原生 PWM 输出 P_<n> 或 GPTMR 比较器输出 COMP_<n>：同一通道只驱动首个焊盘。
+                # A native PWM output P_<n> or GPTMR comparator COMP_<n>: first pad wins.
+                index = int((native_pwm or comparator).group(1))
                 channels = record.setdefault("Channels", [])
                 taken = next((channel for channel in channels if channel["Index"] == index), None)
                 if taken is None:
                     channels.append({"Index": index, "Pad": pad})
                 elif taken["Pad"] != pad:
-                    # 同一比较器只有一个输出对象，第一个焊盘为准。
-                    # One comparator has one output object; the first pad wins.
                     logging.warning(
                         tr(
                             f"{hpmpc}: {instance} {function} is selected on both {taken['Pad']} "
@@ -335,18 +349,19 @@ def parse_project(directory: str, output: str | None = None, summary: bool = Tru
                 "活动的 pinmux 函数没有选择任何 GPIO 或外设引脚",
             )
         )
-    _save_to_yaml(data, str(output_path))
+    if not _save_to_yaml(data, str(output_path)):
+        sys.exit(1)
     if summary:
         _print_summary(data)
 
 
 def _check_peripherals(hpmpc: Path, peripherals: dict, other: dict) -> None:
-    """生成前的一致性检查：I2C 必须有 SCL 和 SDA，缺一个时不生成，改记入 Other；生成 PWM 的
-    GPTMR 同时选了捕获输入（记在 Other）时给出警告（捕获不生成对象）。
-    The consistency checks before generation: an I2C needs both SCL and SDA, and one missing
-    either is not generated but recorded under Other; a GPTMR that generates PWM and also
-    selects capture inputs (recorded under Other) is warned about (capture generates no
-    object).
+    """生成前的一致性检查：I2C 必须有 SCL 和 SDA，USB 必须有 USB_DM 和 USB_DP，缺一个时不生成，
+    改记入 Other；生成 PWM 的 GPTMR 同时选了捕获输入（记在 Other）时给出警告（捕获不生成对象）。
+    The consistency checks before generation: an I2C needs both SCL and SDA, and a USB needs
+    both USB_DM and USB_DP, so one missing either is not generated but recorded under Other; a
+    GPTMR that generates PWM and also selects capture inputs (recorded under Other) is warned
+    about (capture generates no object).
     """
     for instance, record in list(peripherals.get("I2C", {}).items()):
         missing = [name for name in ("SCL", "SDA") if name not in record["Pins"]]
@@ -360,7 +375,21 @@ def _check_peripherals(hpmpc: Path, peripherals: dict, other: dict) -> None:
             )
             del peripherals["I2C"][instance]
             other[instance] = {"Module": "I2C", **record}
+    for instance, record in list(peripherals.get("USB", {}).items()):
+        missing = [name for name in ("USB_DM", "USB_DP") if name not in record["Pins"]]
+        if missing:
+            logging.warning(
+                tr(
+                    f"{hpmpc}: {instance} has no {' or '.join(missing)} pin; no USB object is "
+                    "generated for it",
+                    f"{hpmpc}：{instance} 没有 {'、'.join(missing)} 引脚；不为它生成 USB 对象",
+                )
+            )
+            del peripherals["USB"][instance]
+            other[instance] = {"Module": "USB", **record}
     for instance in peripherals.get("PWM", {}):
+        if not instance.upper().startswith("GPTMR"):
+            continue
         captures = sorted(other.get(instance, {}).get("Pins", {}))
         if captures:
             logging.warning(
@@ -370,7 +399,7 @@ def _check_peripherals(hpmpc: Path, peripherals: dict, other: dict) -> None:
                     f"{hpmpc}：{instance} 还选了 {'、'.join(captures)}；捕获输入不生成对象",
                 )
             )
-    for section in ("I2C", "PWM"):
+    for section in ("I2C", "PWM", "USB"):
         if section in peripherals and not peripherals[section]:
             del peripherals[section]
 

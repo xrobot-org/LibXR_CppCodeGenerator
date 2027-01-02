@@ -42,8 +42,8 @@ spelling of the file is kept.
 
 对象名：GPIO 用引脚标签（$name 去掉 PIN_ 前缀），UART/I2C/SPI 用外设名的小写（uart0），PWM 是
 pwm_<timer>_c<n>。GPIO 中断遵循 STM32 的约定（模型 O1）：生成器只创建对象，边沿来自 SysConfig；
-RegisterCallback、EnableInterrupt 和回调函数属于消费者（Module 或 User Code）。UART 没有 DMA TX
-（或 SPI 没有一对 DMA 通道）时驱动没有对应的构造路径，生成报错。UART 默认用
+RegisterCallback、EnableInterrupt 和回调函数属于消费者（Module 或 User Code）。UART 必须配置发送 DMA。
+SPI 可以同时配置收发 DMA，也可以都不配，后者在超过轮询阈值时使用 FIFO 中断。UART 默认用
 MSPM0_UART_MAIN_INIT（接收走字节中断）；配了 DMA RX 的 UART Extend 实例用
 MSPM0_UART_EXTEND_INIT（接收走 FULL-DMA 通道上的循环 DMA，接收环大小是 rx_dma_buffer_size），
 RX 通道不是 FULL-DMA 通道时报错；UART Main 实例上的 DMA RX 通道用不上，给出警告。
@@ -51,8 +51,8 @@ Object names: a GPIO takes the pin label (the $name without its PIN_ prefix), a 
 the lower-case peripheral name (uart0), and a PWM is pwm_<timer>_c<n>. GPIO interrupts follow
 the STM32 convention (model O1): the generator creates the object only, the edge comes from
 SysConfig, and RegisterCallback, EnableInterrupt and the callback belong to the consumer (a
-Module or the User Code). The driver has no construction path for a UART without DMA TX (or an
-SPI without a pair of DMA channels), so generation reports an error then. A UART takes
+Module or the User Code). UART requires TX DMA. SPI accepts both DMA channels or neither.
+Without DMA, SPI uses FIFO interrupts above the polling threshold. A UART takes
 MSPM0_UART_MAIN_INIT by default (receive on byte interrupts); a UART Extend instance with DMA RX
 takes MSPM0_UART_EXTEND_INIT (receive by circular DMA on a FULL-DMA channel into a ring of
 rx_dma_buffer_size bytes), an RX channel that is no FULL-DMA channel being an error; the DMA RX
@@ -67,10 +67,10 @@ import re
 import sys
 
 from xr_syntax.cpp import CppDocument
+from xr_syntax.format import Braces, layout_statement
 from xr_syntax.i18n import tr
 
 from libxr import generator_code_stm32 as stm32
-from libxr.cpp_layout import Braces, layout
 from libxr.generator_code_stm32 import GENERATED_NOTICE, INDENT
 
 # generator_code_stm32 的其余接口（登记表、设置、写入助手）经模块属性访问：测试会用
@@ -86,7 +86,7 @@ MSPM0_DEFAULTS = {
     # 只有 MSPM0_UART_EXTEND_INIT 的 UART 有：接收 DMA 环的字节数（偶数）。
     # Only a UART of MSPM0_UART_EXTEND_INIT has it: the bytes of the receive DMA ring (even).
     "UART_EXTEND": {"rx_dma_buffer_size": 128},
-    "I2C": {"buffer_size": 32, "dma_enable_min_size": 8},
+    "I2C": {"buffer_size": 32},
     "SPI": {"tx_buffer_size": 32, "rx_buffer_size": 32, "dma_enable_min_size": 3},
 }
 STM32_ONLY_SECTIONS = (
@@ -114,25 +114,7 @@ UART_TX_MAX = 0xFFFF // UART_TX_ALIGN * UART_TX_ALIGN
 MFCLK_FREQ = 4000000
 LFCLK_FREQ = 32768
 
-IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 DIVIDER_NUMBER = re.compile(r"(?:DIVIDE|RATIO)_(\d+)$")
-
-
-def _comment(text: str, indent: str = "") -> list[str]:
-    """一段注释折行成不超过 90 列的行，每行带 indent 缩进和 "// " 前缀。
-    Wrap a comment into lines of at most 90 columns; every line carries the indent and the
-    "// " prefix.
-    """
-    words, lines, line = text.split(), [], ""
-    for word in words:
-        if line and len(line) + 1 + len(word) > 85:
-            lines.append(f"{indent}// {line}")
-            line = word
-        else:
-            line = f"{line} {word}".strip()
-    if line:
-        lines.append(f"{indent}// {line}")
-    return lines
 
 
 def _fail(message: str):
@@ -215,7 +197,7 @@ def _object_name(name: str, kind: str) -> str:
     otherwise an error is logged and generation exits.
     """
     name = name.lower()
-    if not IDENTIFIER.fullmatch(name):
+    if not stm32.CPP_IDENTIFIER.fullmatch(name):
         _fail(
             tr(
                 f"{name} is not a valid C++ identifier; rename the instance in SysConfig",
@@ -359,7 +341,7 @@ def _clocks(project_data: dict) -> tuple[list[str], dict[str, str]]:
             arguments[instance] = base
             continue
         constant = f"{instance}_CLK_FREQ"
-        spi_lines += _comment(
+        spi_lines += stm32.wrap_comment(
             f"{instance} runs from {text} divided by {div}, as SysConfig configured it; the SPI "
             "driver keeps that clock configuration."
         )
@@ -372,7 +354,7 @@ def _clocks(project_data: dict) -> tuple[list[str], dict[str, str]]:
             f"PD{domain} from {'MCLK (CPUCLK_FREQ)' if domain == 1 else _ulpclk_text(divider)}"
             for domain in sorted(domains)
         )
-        lines = _comment(
+        lines = stm32.wrap_comment(
             f"Input clocks: the BUSCLK of the power domain. {domains_text}. The I2C driver "
             "resets the clock configuration of its peripherals, so the BUSCLK of the domain is "
             "the right argument."
@@ -482,11 +464,11 @@ def _extend_uarts(project_data: dict, uarts: list) -> set[str]:
 
 
 def _buffers(peripherals: dict, extend: set[str]) -> list[str]:
-    """DMA 缓冲区的定义：UART 发送缓冲是两个半区（2 x N，按 size_t 对齐），SPI 收发各一，I2C 是
-    轮询与 DMA 之间的暂存区。
+    """DMA 缓冲区的定义：UART 发送缓冲是两个半区（2 x N，按 size_t 对齐），SPI 收发各一，I2C 为
+    可选的多段写（DMA）拼接暂存区。
     The DMA buffer declarations: a UART transmit buffer holds two halves (2 x N, aligned as
-    size_t), an SPI gets one for each direction and an I2C one staging area between polling and
-    DMA.
+    size_t), an SPI gets one for each direction and an I2C an optional staging buffer for
+    multi-segment DMA writes.
     """
     lines: list[str] = []
     for name, instance, _record, _channel in peripherals.get("UART", []):
@@ -507,31 +489,31 @@ def _buffers(peripherals: dict, extend: set[str]) -> list[str]:
         return []
     if extend:
         heading = [
-            "// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; a UART Extend with",
-            "// DMA RX also gets its receive ring. The SPI DMA buffers are split in two halves as",
-            "// well; the I2C driver uses polling, its buffer is the staging area for DMA transfers.",
+            "// A UART gets two N-byte transmit buffers. A UART Extend with DMA RX also gets a",
+            "// receive ring. SPI has separate RX and TX buffers. I2C can stage multi-segment",
+            "// writes in a DMA buffer.",
         ]
     else:
         heading = [
-            "// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; the receive side",
-            "// runs on byte interrupts. The SPI DMA buffers are split in two halves as well; the",
-            "// I2C driver uses polling, its buffer is the staging area for DMA transfers.",
+            "// A UART gets two N-byte transmit buffers and receives on byte interrupts.",
+            "// SPI has separate RX and TX buffers. I2C can use a DMA buffer for multi-segment",
+            "// writes.",
         ]
     return heading + lines
 
 
 def _notice(project_data: dict) -> list[str]:
-    """文件开头的说明：由哪个 SysConfig 工程生成、SysConfig 负责什么、只改 User Code 区域。
+    """文件开头的说明：由哪个 SysConfig 工程生成、SysConfig 负责什么、只改 User Code 区域；
+    第二行按 90 列折行。
     The notice at the start of the file: which SysConfig project it was generated from, what
-    SysConfig owns and that only the User Code regions are for editing.
+    SysConfig owns and that only the User Code regions are for editing; wraps at 90 columns.
     """
-    return [
-        GENERATED_NOTICE,
-        f"// Generated from {project_data.get('Syscfg', 'the SysConfig project')}"
-        f" ({project_data.get('Mcu', {}).get('Type', '')}); SysConfig configures the",
-        "// clocks, pins, DMA channels and peripherals (SYSCFG_DL_init() in main.c). Put",
-        '// application code between the "User Code Begin" and "User Code End" markers.',
-    ]
+    return [GENERATED_NOTICE] + stm32.wrap_comment(
+        f"Generated from {project_data.get('Syscfg', 'the SysConfig project')}"
+        f" ({project_data.get('Mcu', {}).get('Type', '')}); SysConfig configures the"
+        " clocks, pins, DMA channels and peripherals (SYSCFG_DL_init() in main.c). Put"
+        ' application code between the "User Code Begin" and "User Code End" markers.'
+    )
 
 
 def _includes(project_data: dict, use_xrobot: bool) -> list[str]:
@@ -575,14 +557,16 @@ def _gpio_section(gpio: dict) -> list[str]:
     summary = " and ".join(
         f"{', '.join(pins)} as {direction} pins" for direction, pins in by_direction.items()
     )
-    lines = _comment(
+    lines = stm32.wrap_comment(
         f"GPIO: SysConfig configured {summary}. The interrupt edge comes from SysConfig; "
         "RegisterCallback and EnableInterrupt belong to the consumer (a Module or the "
         "User Code).",
         INDENT,
     )
     for label, pin in gpio.items():
-        lines += layout(f"static MSPM0GPIO {label}", [pin["Port"], pin["PinMacro"], pin["IOMUX"]])
+        lines += layout_statement(
+            f"static MSPM0GPIO {label}", [pin["Port"], pin["PinMacro"], pin["IOMUX"]]
+        )
     return lines
 
 
@@ -600,7 +584,7 @@ def _uart_section(uarts: list, extend: set[str]) -> list[str]:
         heading += "on byte interrupts."
     else:
         heading = "TX with DMA; the receive side runs on byte interrupts."
-    lines = _comment(f"UART: {heading}", INDENT)
+    lines = stm32.wrap_comment(f"UART: {heading}", INDENT)
     for name, instance, record, _channel in uarts:
         if not record.get("DMA_TX"):
             _fail(
@@ -622,7 +606,7 @@ def _uart_section(uarts: list, extend: set[str]) -> list[str]:
         tx_buf = f"{name}_tx_buf"
         if instance in extend:
             rx_buf = f"{name}_rx_dma_buf"
-            lines += layout(
+            lines += layout_statement(
                 f"static MSPM0UART {name}",
                 [
                     f"MSPM0_UART_EXTEND_INIT({instance}",
@@ -637,7 +621,7 @@ def _uart_section(uarts: list, extend: set[str]) -> list[str]:
                 ],
             )
             continue
-        lines += layout(
+        lines += layout_statement(
             f"static MSPM0UART {name}",
             [
                 f"MSPM0_UART_MAIN_INIT({instance}",
@@ -652,24 +636,27 @@ def _uart_section(uarts: list, extend: set[str]) -> list[str]:
 
 
 def _i2c_section(i2cs: list, clocks: dict[str, str]) -> list[str]:
-    """I2C 对象：轮询驱动，缓冲是 DMA 传输的暂存区；时钟是所在电源域的 BUSCLK（clocks 中的
-    实参，见 _clocks()）。
-    The I2C objects: the polling driver whose buffer stages DMA transfers; the clock is the
-    BUSCLK of the power domain (the argument in clocks, see _clocks()).
+    """I2C 对象：中断异步驱动，缓冲是可选的多段写（DMA）拼接暂存区；时钟是所在电源域的
+    BUSCLK（clocks 中的实参，见 _clocks()）。
+    The I2C objects: async interrupt driver with an optional staging buffer for multi-segment
+    DMA writes; the clock is the BUSCLK of the power domain (the argument in clocks, see
+    _clocks()).
     """
     if not i2cs:
         return []
-    lines = [f"{INDENT}// I2C: polling; the buffer stages DMA transfers."]
+    lines = [
+        f"{INDENT}// I2C: async interrupt; optional staging buffer for multi-segment DMA writes."
+    ]
     for name, instance, _record, _channel in i2cs:
-        settings = _instance_settings("I2C", name)
-        lines += layout(
+        if "dma_enable_min_size" in _settings_of("I2C", name):
+            stm32._warn_deprecated_i2c_dma_min_size(name)
+        lines += layout_statement(
             f"static MSPM0I2C {name}",
             [
                 f"MSPM0_I2C_INIT({instance}",
                 clocks[instance],
                 f"{name}_buf",
-                f"sizeof({name}_buf)",
-                f"{settings['dma_enable_min_size']})",
+                f"sizeof({name}_buf))",
                 Braces(f"{instance}_BUS_SPEED_HZ"),
             ],
         )
@@ -677,27 +664,47 @@ def _i2c_section(i2cs: list, clocks: dict[str, str]) -> list[str]:
 
 
 def _spi_section(spis: list, clocks: dict[str, str]) -> list[str]:
-    """SPI 对象：收发各一个 DMA 通道；时钟是 SysConfig 配给它的输入时钟（clocks 中的实参，见
-    _clocks()）。
-    The SPI objects: one DMA channel for each direction; the clock is the input clock SysConfig
-    configured for it (the argument in clocks, see _clocks()).
+    """SPI 对象：收发各一个 DMA 通道或双方向均不用 DMA（走 FIFO 中断异步）；时钟是 SysConfig 配给
+    它的输入时钟（clocks 中的实参，见 _clocks()）。
+    The SPI objects: one DMA channel for each direction, or neither direction with DMA (FIFO
+    interrupt async); the clock is the input clock SysConfig configured for it (the argument in
+    clocks, see _clocks()).
     """
     if not spis:
         return []
-    lines = [f"{INDENT}// SPI: DMA for transfers longer than the threshold."]
+    lines = [f"{INDENT}// SPI uses DMA or FIFO interrupts for transfers above the threshold."]
     for name, instance, record, _channel in spis:
         dma_rx, dma_tx = record.get("DMA_RX"), record.get("DMA_TX")
+        if not dma_rx and not dma_tx:
+            settings = _instance_settings("SPI", name)
+            irqn = f"{instance}_INST_INT_IRQN"
+            lines += layout_statement(
+                f"static MSPM0SPI {name}",
+                [
+                    Braces(
+                        f"{instance}_INST",
+                        irqn,
+                        f"static_cast<uint32_t>({clocks[instance]})",
+                        f"MSPM0SPI::ResolveIndex({irqn})",
+                    ),
+                    f"{name}_rx_buf",
+                    f"{name}_tx_buf",
+                    str(settings["dma_enable_min_size"]),
+                ],
+            )
+            continue
         if not dma_rx or not dma_tx:
             _fail(
                 tr(
-                    f"{instance}: the MSPM0 SPI driver constructs only with one DMA channel for "
-                    f"RX and one for TX, and the SysConfig project has RX {dma_rx or 'none'}, "
-                    f"TX {dma_tx or 'none'}. Configure SPI > DMA Configuration (DMA Event 1/2 "
-                    "triggers: one RX, one TX), run `libxr parse` again, or drop the SPI",
-                    f"{instance}：MSPM0 的 SPI 驱动只支持收发各一个 DMA 通道的构造，而 SysConfig "
-                    f"工程里 RX 为 {dma_rx or '没有'}，TX 为 {dma_tx or '没有'}。请配置 SPI > DMA "
-                    "Configuration（DMA Event 1/2 的触发：一个 RX，一个 TX）后重新运行 "
-                    "`libxr parse`，或删去这个 SPI",
+                    f"{instance}: the MSPM0 SPI driver constructs either with both RX and TX DMA "
+                    f"channels or with neither, and the SysConfig project has RX "
+                    f"{dma_rx or 'none'}, TX {dma_tx or 'none'}. Configure SPI > DMA "
+                    "Configuration (both RX and TX triggers, or neither) and run `libxr parse` "
+                    "again",
+                    f"{instance}：MSPM0 的 SPI 驱动只支持收发双 DMA 通道或双方向均不用 DMA，而 "
+                    f"SysConfig 工程里 RX 为 {dma_rx or '没有'}，TX 为 {dma_tx or '没有'}。请配置 "
+                    "SPI > DMA Configuration（同时开启 RX 与 TX 触发，或都不开）后重新运行 "
+                    "`libxr parse`",
                 )
             )
         if str(record.get("DMA_RX_TRIGGER", "")).endswith("_RX_TIMEOUT"):
@@ -717,7 +724,7 @@ def _spi_section(spis: list, clocks: dict[str, str]) -> list[str]:
                 )
             )
         settings = _instance_settings("SPI", name)
-        lines += layout(
+        lines += layout_statement(
             f"static MSPM0SPI {name}",
             [
                 f"MSPM0_SPI_INIT({instance}",
@@ -750,13 +757,15 @@ def _pwm_section(pwms: list) -> list[str]:
     ]
     frequencies: dict[str, dict[str, int]] = {}
     for name, instance, _record, channel in pwms:
-        lines += layout(f"static MSPM0PWM {name}", [f"MSPM0_PWM_CH({instance}, {channel})"])
+        lines += layout_statement(
+            f"static MSPM0PWM {name}", [f"MSPM0_PWM_CH({instance}, {channel})"]
+        )
         settings = _settings_of("PWM", name)
         frequency = settings.setdefault("frequency", None)
         if frequency is not None:
             frequency = stm32._integer(f"PWM.{name}.frequency", frequency)
             frequencies.setdefault(instance, {})[name] = frequency
-            lines += layout(f"{name}.SetConfig", [Braces(str(frequency))])
+            lines += layout_statement(f"{name}.SetConfig", [Braces(str(frequency))])
     for instance, channels in frequencies.items():
         if len(set(channels.values())) > 1:
             listed = ", ".join(f"{name} {value}" for name, value in channels.items())
@@ -833,8 +842,8 @@ def _terminal_section(peripherals: dict) -> list[str]:
     stm32._register_device("terminal", terminal_type)
     return [
         f"{INDENT}// Terminal on {source}",
-        f"{INDENT}STDIO::read_ = {source}.read_port_;",
-        f"{INDENT}STDIO::write_ = {source}.write_port_;",
+        f"{INDENT}STDIO::read_ = {source}.Read.Port();",
+        f"{INDENT}STDIO::write_ = {source}.Write.Port();",
         f'{INDENT}static RamFS ramfs("XRobot");',
         f"{INDENT}static {terminal_type} terminal(ramfs);",
         f"{INDENT}static auto terminal_task = Timer::CreateTask(terminal.TaskFun, &terminal, 10);",
@@ -870,35 +879,6 @@ def _sections(
     return stm32.join_blocks([block for block in blocks if block])
 
 
-def _check_gpio_name(label: str) -> None:
-    """GPIO 对象名（SysConfig 的引脚名）必须是合法、唯一、非关键字且非保留的 C++ 标识符；不满足
-    时报错退出，说明在 SysConfig 中改名。
-    A GPIO object name (the pin name of SysConfig) must be a valid, unique C++ identifier that
-    is neither a keyword nor reserved; otherwise generation exits with an error that says to
-    rename the pin in SysConfig.
-    """
-    if (
-        not IDENTIFIER.fullmatch(label)
-        or label in stm32.CPP_KEYWORDS
-        or "__" in label
-        or re.match(r"_[A-Z]", label)
-    ):
-        problem = ("is not a valid C++ identifier", "不是可用的 C++ 标识符")
-    elif label in stm32.registered_devices:
-        problem = (
-            f"is already used by the {stm32.registered_devices[label]} object",
-            f"已被 {stm32.registered_devices[label]} 对象使用",
-        )
-    else:
-        return
-    _fail(
-        tr(
-            f"GPIO name {label} {problem[0]}; rename the pin in SysConfig",
-            f"GPIO 名字 {label} {problem[1]}；请在 SysConfig 中给引脚改名",
-        )
-    )
-
-
 def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str) -> str:
     """生成 app_main 源文件的完整内容，并填回已有代码中 User Code 区域的内容。
     Generate the full content of the app_main source file and put back the User Code bodies of
@@ -906,9 +886,18 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
     """
     peripherals = _peripherals(project_data)
     gpio = project_data.get("GPIO", {})
-    for label in gpio:
-        _check_gpio_name(str(label))
-        stm32._register_device(label, "GPIO")
+    entries: list[tuple[str, str]] = []
+    existing_objects: dict[int, str] = {}
+    valid_gpio: dict[str, dict] = {}
+    for raw_label, pin in gpio.items():
+        label = str(raw_label)
+        idx = len(entries)
+        entries.append((label, f"GPIO name {label}"))
+        if label in stm32.registered_devices:
+            existing_objects[idx] = stm32.registered_devices[label]
+        elif stm32.CPP_IDENTIFIER.fullmatch(label):
+            stm32._register_device(label, "GPIO")
+            valid_gpio[label] = pin
     uarts = peripherals.get("UART", [])
     extend = _extend_uarts(project_data, uarts)
     default_3 = (
@@ -935,25 +924,50 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
         lines += [""] + buffers
     lines += ["", 'extern "C" void app_main(void)', "{"]
     lines += [f"{INDENT}/* User Code Begin 2 */", f"{INDENT}/* User Code End 2 */", ""]
-    lines += _sections(peripherals, gpio, use_xrobot, clocks, extend)
+    lines += _sections(peripherals, valid_gpio, use_xrobot, clocks, extend)
     lines += ["", f"{INDENT}/* User Code Begin 3 */"] + default_3
     lines.append(f"{INDENT}/* User Code End 3 */")
     if use_xrobot:
         lines.append(f"{INDENT}XROBOT_MAIN();")
     lines.append("}")
-    generated = "\n".join(lines) + "\n"
-    # 与生成代码里其他名字（timebase、ramfs、terminal、时钟常量……）相同的 GPIO 名字。
-    # GPIO names equal to another name of the generated code (timebase, ramfs, terminal, the
-    # clock constants, ...).
-    clashes = stm32.overused_names(gpio, generated, use_xrobot)
-    if clashes:
+    generated = stm32._assemble_source(lines)
+    generated_macros = {
+        macro
+        for pin in gpio.values()
+        if isinstance(pin, dict)
+        for macro in (pin.get("Port"), pin.get("PinMacro"), pin.get("IOMUX"))
+        if macro
+    } | {
+        match.group(1)
+        for define_line in defines
+        if (match := re.match(r"#define\s+([A-Za-z_]\w*)", define_line))
+    }
+
+    def _mspm0_vendor_problem(name: str) -> str:
+        """检查是否与本工程 SysConfig 输出实际定义或派生的宏重名；不冲突返回空串。
+        Check whether a GPIO name collides with a macro emitted in this project's SysConfig output.
+        """
+        if name in generated_macros:
+            return tr(
+                "is a macro of SysConfig output",
+                "是 SysConfig 输出中的宏",
+            )
+        return ""
+
+    problems = stm32.gpio_name_problems(
+        entries,
+        generated,
+        use_xrobot,
+        vendor_problem=_mspm0_vendor_problem,
+        existing_objects=existing_objects,
+    )
+    if problems:
         _fail(
             tr(
-                f"The generated code uses these GPIO names for something else: "
-                f"{', '.join(clashes)}; rename the pins in SysConfig",
-                f"生成代码把这些 GPIO 名字用于别处：{'、'.join(clashes)}；请在 SysConfig 中给"
-                "引脚改名",
+                "rename these pins in SysConfig:\n  ",
+                "请在 SysConfig 中重命名以下引脚：\n  ",
             )
+            + "\n  ".join(problems)
         )
     return stm32._preserve_generated_regions(existing_code, generated)
 
@@ -1071,7 +1085,7 @@ def generate(
         _warn_hand_written(output_path, existing_code, code)
         files = {
             os.path.basename(output_path): code,
-            "app_main.h": stm32.APP_MAIN_HEADER,
+            "app_main.h": stm32.app_main_header(),
             "libxr_config.yaml": stm32.libxr_config_text(),
         }
 

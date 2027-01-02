@@ -158,7 +158,7 @@ class LegacyCommands(TestCase):
                     "silent": True,
                     "auto_confirm": True,
                     "timeout": 60,
-                    "firmware": "migrate",
+                    "firmware": None,
                     "download": True,
                 },
             ),
@@ -264,7 +264,7 @@ class LegacyCommands(TestCase):
             argv = ["-d", str(self.root), "--auto-confirm"]
             self.assertEqual(self.run_old("xr_cubemx_generate", *argv)[0], 0)
             options = generate.call_args.kwargs
-            self.assertEqual((options["firmware"], options["download"]), ("migrate", True))
+            self.assertEqual((options["firmware"], options["download"]), (None, True))
         self.assertEqual(self.run_old("xr_cubemx_generate", *argv, "--download")[0], 2)
 
     def test_the_positional_directory_of_xr_stm32_cmake_still_works(self):

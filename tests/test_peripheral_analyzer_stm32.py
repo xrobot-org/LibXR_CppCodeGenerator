@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fixtures import IOC, TestCase, run_libxr
+from fixtures import IOC, MULTICORE_IOC, TestCase, run_libxr
 
 from libxr import peripheral_analyzer_stm32
 
@@ -115,6 +115,22 @@ ADC_RANKS_IOC = textwrap.dedent(r"""
     """)
 
 
+# 一个双核 .ioc 的最小片段：CortexM7 拥有 USART3，CortexM4 拥有 USART1。
+# A minimal dual-core .ioc excerpt: CortexM7 owns USART3 and CortexM4 owns USART1.
+DUAL_CORE_IOC = textwrap.dedent("""\
+    Mcu.Context0=CortexM7
+    Mcu.Context1=CortexM4
+    Mcu.ContextNb=2
+    Mcu.Family=STM32H7
+    Mcu.Name=STM32H755BIT6
+    Mcu.UserName=STM32H755BIT6
+    CortexM7.IPs=RCC\\:I,NVIC1\\:I,USART3\\:I
+    CortexM4.IPs=RCC\\:I,NVIC2\\:I,USART1\\:I
+    USART1.BaudRate=115200
+    USART3.BaudRate=115200
+    """)
+
+
 class ParseIoc(TestCase):
     """命令行：读取目录中唯一的 .ioc 文件并写出 YAML。
     The command line: read the one .ioc file of a directory and write the YAML.
@@ -174,6 +190,396 @@ class ParseIoc(TestCase):
             ],
         )
         self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_an_unknown_context_fails_the_command(self):
+        (self.project / "demo.ioc").write_text(DUAL_CORE_IOC, encoding="utf-8")
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(self.parse("--context", "CortexM33"), 1)
+        self.assertEqual(
+            logs.output,
+            [
+                f"ERROR:root:{self.project / 'demo.ioc'}: Unknown CubeMX context: CortexM33; "
+                "a context names one core of a multicore project"
+            ],
+        )
+        self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_a_context_without_an_ip_list_fails_the_command(self):
+        (self.project / "demo.ioc").write_text(
+            "Mcu.Context0=CortexM4\nMcu.ContextNb=1\n", encoding="utf-8"
+        )
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(self.parse("--context", "CortexM4"), 1)
+        self.assertEqual(
+            logs.output,
+            [
+                f"ERROR:root:{self.project / 'demo.ioc'}: CubeMX context CortexM4 has no IP "
+                "list; the .ioc file is incomplete"
+            ],
+        )
+        self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_a_single_core_project_has_no_context_to_parse(self):
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(self.parse("--context", "CortexM7"), 1)
+        self.assertEqual(
+            logs.output,
+            [
+                f"ERROR:root:{self.project / 'demo.ioc'}: Unknown CubeMX context: CortexM7; "
+                "a context names one core of a multicore project"
+            ],
+        )
+        self.assertFalse((self.project / ".config.yaml").exists())
+
+    def test_a_known_context_of_a_multicore_project_is_parsed(self):
+        (self.project / "demo.ioc").write_text(DUAL_CORE_IOC, encoding="utf-8")
+        self.assertEqual(self.parse("--context", "CortexM4"), 0)
+        text = (self.project / ".config.yaml").read_text(encoding="utf-8")
+        self.assertIn("USART1", text)
+        self.assertNotIn("USART3", text)
+
+
+class MulticoreContextOwnership(TestCase):
+    """多核 .ioc 的按核解析：共享外设归初始化它的核，时基和引脚归属按上下文分组。
+    The per-core parsing of a multicore .ioc: a shared peripheral belongs to the core
+    initializing it, and timebase and pin ownership follow the context groups.
+    """
+
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.project = Path(temporary.name)
+        (self.project / "demo.ioc").write_text(MULTICORE_IOC, encoding="utf-8")
+
+    def parse(self, context):
+        """解析一个核的硬件，返回配置结构。
+        Parse the hardware of one core and return the configuration structure.
+        """
+        return peripheral_analyzer_stm32.parse_ioc_file(str(self.project / "demo.ioc"), context)
+
+    def test_a_shared_peripheral_belongs_to_the_core_initializing_it(self):
+        cm7 = self.parse("CortexM7")
+        cm4 = self.parse("CortexM4")
+        self.assertIn("USART3", cm7["Peripherals"]["USART"])
+        self.assertNotIn("USART", cm4["Peripherals"])
+        self.assertTrue(cm7["DMA"])
+        self.assertEqual(cm4["DMA"], {"Requests": {}, "Configurations": {}})
+
+    def test_the_timebase_is_read_from_the_nvic_group_of_the_context(self):
+        self.assertEqual(
+            self.parse("CortexM4")["Timebase"], {"Source": "TIM6", "IRQ": "TIM6_DAC_IRQn"}
+        )
+        self.assertEqual(self.parse("CortexM7")["Timebase"], {"Source": "SysTick", "IRQ": None})
+
+    def test_free_pins_and_ports_after_k_are_kept_for_both_cores(self):
+        for context in ("CortexM7", "CortexM4"):
+            with self.subTest(context=context):
+                pins = self.parse(context)["GPIO"]
+                self.assertIn("PC13", pins)
+                self.assertEqual(pins["PC13"].get("Label"), "USER_BUTTON")
+                self.assertIn("PL7", pins)
+        cm7 = self.parse("CortexM7")["GPIO"]
+        self.assertIn("PE1", cm7)
+        self.assertIn("PL5", cm7)
+        self.assertNotIn("PE1", self.parse("CortexM4")["GPIO"])
+
+    def test_a_single_channel_timer_keeps_its_channel_mode_from_the_shared_entry(self):
+        tim16 = self.parse("CortexM7")["Peripherals"]["TIM"]["TIM16"]
+        self.assertFalse(tim16.get("Channels"))
+
+    def test_the_project_manager_entries_of_the_other_core_are_dropped(self):
+        with self.assertLogs(level="WARNING") as logs:
+            cm7 = self.parse("CortexM7")
+        self.assertNotIn("TIM2", cm7["Peripherals"]["TIM"])
+        self.assertTrue(any("LL driver" in message for message in logs.output), logs.output)
+        cm4 = self.parse("CortexM4")
+        self.assertNotIn("TIM6", cm4["Peripherals"].get("TIM", {}))
+        self.assertEqual(cm7["Timebase"]["Source"], "SysTick")
+
+    def test_the_nvic_group_of_a_context_is_kept_for_it(self):
+        raw_map = peripheral_analyzer_stm32._extract_key_value_pairs(io.StringIO(MULTICORE_IOC))
+        cm7 = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM7")
+        cm4 = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM4")
+        self.assertIn("NVIC1.SysTick_IRQn", cm7)
+        self.assertNotIn("NVIC2.SysTick_IRQn", cm7)
+        self.assertIn("NVIC2.SysTick_IRQn", cm4)
+        self.assertNotIn("NVIC1.SysTick_IRQn", cm4)
+        for kept in (cm7, cm4):
+            self.assertIn("SH.GPXTI7.0", kept)
+            self.assertIn("ProjectManager.functionlistsort", kept)
+        self.assertNotIn("MX_TIM6_Init", cm7["ProjectManager.functionlistsort"])
+        self.assertIn("MX_TIM2_Init", cm7["ProjectManager.functionlistsort"])
+        self.assertNotIn("MX_TIM2_Init", cm4["ProjectManager.functionlistsort"])
+        self.assertIn("MX_TIM6_Init", cm4["ProjectManager.functionlistsort"])
+
+    def test_ip_lists_without_init_markers_belong_to_every_context(self):
+        raw_map = peripheral_analyzer_stm32._extract_key_value_pairs(
+            io.StringIO(
+                "Mcu.Context0=CortexM7\n"
+                "Mcu.Context1=CortexM4\n"
+                "Mcu.ContextNb=2\n"
+                "CortexM7.IPs=RCC,USART3,SYS\n"
+                "CortexM4.IPs=RCC,USART1,SYS_M4\n"
+                "USART3.BaudRate=115200\n"
+                "USART1.BaudRate=115200\n"
+            )
+        )
+        cm7 = peripheral_analyzer_stm32._context_ip_names(raw_map, "CortexM7")
+        cm4 = peripheral_analyzer_stm32._context_ip_names(raw_map, "CortexM4")
+        self.assertIn("USART3", cm7)
+        self.assertIn("RCC", cm4)
+        self.assertIn("USART1", cm4)
+        kept = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM4")
+        self.assertIn("USART1.BaudRate", kept)
+        self.assertNotIn("USART3.BaudRate", kept)
+        kept = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM7")
+        self.assertIn("USART3.BaudRate", kept)
+        self.assertNotIn("USART1.BaudRate", kept)
+
+    def test_usb_vectors_and_dedicated_pins_follow_owning_context(self):
+        usb_dual_ioc = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=CORTEX_M7
+            Mcu.IP1=CORTEX_M4
+            Mcu.IP2=NVIC1
+            Mcu.IP3=NVIC2
+            Mcu.IP4=USB_OTG_HS
+            Mcu.IP5=I2C1
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_OTG_HS\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,I2C1\\:I,USB_OTG_HS
+            USB_OTG_HS.IPParameters=VirtualMode
+            USB_OTG_HS.VirtualMode=Device_Only
+            OTG_HS_DM.Signal=USB_OTG_HS_DM
+            OTG_HS_DM.Mode=Device_Only_FS
+            I2C1.ClockSpeed=100000
+            NVIC1.OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true
+            NVIC2.TimeBaseIP=TIM6
+            NVIC2.TimeBase=TIM6_DAC_IRQn
+            ProjectManager.functionlistsort=1-MX_USB_OTG_HS_PCD_Init-USB_OTG_HS-false-HAL-false-CortexM7,1-MX_I2C1_Init-I2C1-false-HAL-false-CortexM4
+            """)
+        ioc_path = self.project / "usb_dual.ioc"
+        ioc_path.write_text(usb_dual_ioc, encoding="utf-8")
+        cm7 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM7")
+        cm4 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM4")
+        otg_hs = cm7["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(otg_hs["Role"], "Device")
+        self.assertEqual(otg_hs["Vectors"], {"OTG_HS_IRQn": {"Enabled": True, "Handler": True}})
+        self.assertNotIn("I2C", cm7["Peripherals"])
+        self.assertIn("I2C1", cm4["Peripherals"]["I2C"])
+        self.assertNotIn("USB", cm4["Peripherals"])
+
+    def test_multicore_default_freertos_context_isolation(self):
+        ioc_text = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=CORTEX_M7
+            Mcu.IP1=CORTEX_M4
+            Mcu.IP2=NVIC1
+            Mcu.IP3=NVIC2
+            Mcu.IP4=FREERTOS_M4
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,FREERTOS_M4\\:I
+            VP_FREERTOS_M4_VS_CMSIS_V2.Mode=CMSIS_V2
+            FREERTOS_M4.INCLUDE_xTimerPendFunctionCall=0
+            """)
+        ioc_path = self.project / "demo.ioc"
+        ioc_path.write_text(ioc_text, encoding="utf-8")
+        cm4_default = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM4")
+        self.assertTrue(cm4_default.get("FreeRTOS"))
+        cm7 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM7")
+        self.assertFalse(cm7.get("FreeRTOS"))
+
+    def test_shared_dac_unowned_af_pins_and_dotted_azrtos_vp_isolation(self):
+        ioc_text = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=DAC1
+            Mcu.IP1=I2C4
+            Mcu.IP2=STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,DAC1\\:I,STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,I2C4\\:I
+            SH.COMP_DAC12_group.0=DAC_OUT2,COMP_DAC12_group
+            SH.COMP_DAC12_group.ConfNb=1
+            PD12.Signal=I2C4_SCL
+            PB1.Signal=GPIO_Output
+            PA0.Signal=GPXTI0
+            VP_STMicroelectronics.X-CUBE-AZRTOS-H7_VS_USBJjUSBX.Mode=USBX
+            STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0_SwParameter=UXOoDeviceOoCoreStack\\:true
+            """)
+        ioc_path = self.project / "azrtos_dual.ioc"
+        ioc_path.write_text(ioc_text, encoding="utf-8")
+        raw_map = peripheral_analyzer_stm32._extract_key_value_pairs(io.StringIO(ioc_text))
+        cm7_filtered = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM7")
+        cm4_filtered = peripheral_analyzer_stm32.filter_ioc_context(raw_map, "CortexM4")
+        # SH.COMP_DAC12_group（含 .ConfNb）只留给拥有 DAC1 的 CM7。
+        self.assertIn("SH.COMP_DAC12_group.0", cm7_filtered)
+        self.assertIn("SH.COMP_DAC12_group.ConfNb", cm7_filtered)
+        self.assertNotIn("SH.COMP_DAC12_group.0", cm4_filtered)
+        self.assertNotIn("SH.COMP_DAC12_group.ConfNb", cm4_filtered)
+        # 无 PinAttribute 的 I2C4_SCL 不泄漏到 CM7，但普通 GPIO/GPXTI 保留。
+        self.assertNotIn("PD12.Signal", cm7_filtered)
+        self.assertIn("PD12.Signal", cm4_filtered)
+        self.assertIn("PB1.Signal", cm7_filtered)
+        self.assertIn("PA0.Signal", cm7_filtered)
+        # 无版本与带版本 AZRTOS VP_ 都能正确归属并被 parse_ioc_file 识别为 USBX Device。
+        self.assertIn("VP_STMicroelectronics.X-CUBE-AZRTOS-H7_VS_USBJjUSBX.Mode", cm7_filtered)
+        self.assertNotIn("VP_STMicroelectronics.X-CUBE-AZRTOS-H7_VS_USBJjUSBX.Mode", cm4_filtered)
+        cm7_parsed = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM7")
+        cm4_parsed = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM4")
+        self.assertEqual(cm7_parsed["Peripherals"]["USB"]["USBX"]["Role"], "Device")
+        self.assertNotIn("USB", cm4_parsed["Peripherals"])
+
+        # 带版本号的 VP_ 同样能通过 parse_ioc_file 检测为 USBX Device（无 USBJjUSBX_Checked=true）。
+        versioned_vp_ioc = ioc_text.replace(
+            "VP_STMicroelectronics.X-CUBE-AZRTOS-H7_VS_USBJjUSBX.Mode",
+            "VP_STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0_VS_USBJjUSBX.Mode",
+        )
+        versioned_path = self.project / "azrtos_versioned_vp.ioc"
+        versioned_path.write_text(versioned_vp_ioc, encoding="utf-8")
+        cm7_ver = peripheral_analyzer_stm32.parse_ioc_file(str(versioned_path), "CortexM7")
+        self.assertEqual(cm7_ver["Peripherals"]["USB"]["USBX"]["Role"], "Device")
+
+        # 无版本 _SwParameter 配合版本化 IP 名也能检测到 USBX Device，且无版本 Checked=false 优先禁用。
+        unver_sw_ioc = ioc_text.replace(
+            "STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0_SwParameter",
+            "STMicroelectronics.X-CUBE-AZRTOS-H7_SwParameter",
+        )
+        unver_sw_path = self.project / "azrtos_unver_sw.ioc"
+        unver_sw_path.write_text(unver_sw_ioc, encoding="utf-8")
+        cm7_unver = peripheral_analyzer_stm32.parse_ioc_file(str(unver_sw_path), "CortexM7")
+        self.assertEqual(cm7_unver["Peripherals"]["USB"]["USBX"]["Role"], "Device")
+
+        checked_false_ioc = (
+            unver_sw_ioc + "STMicroelectronics.X-CUBE-AZRTOS-H7.USBJjUSBX_Checked=false\n"
+        )
+        checked_false_path = self.project / "azrtos_checked_false.ioc"
+        checked_false_path.write_text(checked_false_ioc, encoding="utf-8")
+        cm7_off = peripheral_analyzer_stm32.parse_ioc_file(str(checked_false_path), "CortexM7")
+        self.assertNotIn("USB", cm7_off["Peripherals"])
+
+        # 无 Mcu.ThirdParty* 且 VP_ 带版本号而 _SwParameter 无版本号的混合写法也必须命中 USBX Device。
+        mixed_no_tp_ioc = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I
+            VP_STMicroelectronics.X-CUBE-AZRTOS-H7.1.0.0_VS_USBJjUSBX.Mode=USBX
+            STMicroelectronics.X-CUBE-AZRTOS-H7_SwParameter=UXOoDeviceOoCoreStack\\:true
+            """)
+        mixed_no_tp_path = self.project / "azrtos_mixed_no_tp.ioc"
+        mixed_no_tp_path.write_text(mixed_no_tp_ioc, encoding="utf-8")
+        cm7_mixed = peripheral_analyzer_stm32.parse_ioc_file(str(mixed_no_tp_path), "CortexM7")
+        self.assertEqual(cm7_mixed["Peripherals"]["USB"]["USBX"]["Role"], "Device")
+        mixed_off_path = self.project / "azrtos_mixed_no_tp_off.ioc"
+        mixed_off_path.write_text(
+            mixed_no_tp_ioc + "STMicroelectronics.X-CUBE-AZRTOS-H7.USBJjUSBX_Checked=false\n",
+            encoding="utf-8",
+        )
+        self.assertNotIn(
+            "USB",
+            peripheral_analyzer_stm32.parse_ioc_file(str(mixed_off_path), "CortexM7")[
+                "Peripherals"
+            ],
+        )
+
+    def test_multicore_usb_middleware_requires_mcu_ip_and_ignores_static_context_ips(self):
+        from libxr.generator_code_stm32 import generatable_usb_cdc_names
+
+        # 真实双核 .ioc 始终在 <Core>.IPs 静态列出 USB_DEVICE_M* / USB_HOST_M*；只有出现在 Mcu.IP*
+        # 中的中间件才算启用，未在 Mcu.IP* 启用的不得进入 Peripherals.USB，也不得阻断同核硬件 USB。
+        ioc_text = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=USB_OTG_FS
+            Mcu.IP1=USB_DEVICE_M7
+            Mcu.IP2=USB_OTG_HS
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_OTG_FS\\:I,USB_DEVICE_M7\\:I,USB_HOST_M7\\:I,USBPD_M7\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,USB_OTG_HS\\:I,USB_DEVICE_M4\\:I,USB_HOST_M4\\:I
+            USB_OTG_FS.VirtualMode=Device_Only
+            USB_DEVICE_M7.VirtualMode=CDC_FS
+            USB_OTG_HS.VirtualMode=Device_Only
+            NVIC2.OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true
+            """)
+        ioc_path = self.project / "usb_mw_ips.ioc"
+        ioc_path.write_text(ioc_text, encoding="utf-8")
+        cm7 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM7")
+        self.assertEqual(list(cm7["Peripherals"]["USB"].keys()), ["USB_OTG_FS", "USB_DEVICE_M7"])
+        # CM4 仅启用了硬件 USB_OTG_HS，静态列出但未启用的 USB_DEVICE_M4 / USB_HOST_M4 不得出现或冲突。
+        cm4 = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path), "CortexM4")
+        self.assertEqual(list(cm4["Peripherals"]["USB"].keys()), ["USB_OTG_HS"])
+        self.assertEqual(generatable_usb_cdc_names(cm4), {"usb_otg_hs_cdc"})
+
+        # 空白双核 .ioc 在两核 .IPs 都带有未启用 USB_DEVICE_M* / USB_HOST_M* 时不得产生幽灵 USB 段。
+        blank_ioc = textwrap.dedent("""\
+            Mcu.Context0=CortexM7
+            Mcu.Context1=CortexM4
+            Mcu.ContextNb=2
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            Mcu.IP0=CORTEX_M7
+            Mcu.IP1=CORTEX_M4
+            CortexM7.IPs=RCC\\:I,NVIC1\\:I,USB_DEVICE_M7\\:I,USB_HOST_M7\\:I
+            CortexM4.IPs=RCC\\:I,NVIC2\\:I,USB_DEVICE_M4\\:I,USB_HOST_M4\\:I
+            """)
+        blank_path = self.project / "usb_mw_blank.ioc"
+        blank_path.write_text(blank_ioc, encoding="utf-8")
+        self.assertNotIn(
+            "USB",
+            peripheral_analyzer_stm32.parse_ioc_file(str(blank_path), "CortexM7")["Peripherals"],
+        )
+        self.assertNotIn(
+            "USB",
+            peripheral_analyzer_stm32.parse_ioc_file(str(blank_path), "CortexM4")["Peripherals"],
+        )
+
+        # Generate Code 取消时已启用的中间件也应被裁剪并警告。
+        disabled_ioc = (
+            ioc_text
+            + "ProjectManager.functionlistsort=false-1-MX_USB_DEVICE_Init-USB_DEVICE_M7-false-HAL-false-CortexM7\n"
+        )
+        disabled_path = self.project / "usb_mw_disabled.ioc"
+        disabled_path.write_text(disabled_ioc, encoding="utf-8")
+        with self.assertLogs(level="WARNING") as logs:
+            cm7_disabled = peripheral_analyzer_stm32.parse_ioc_file(str(disabled_path), "CortexM7")
+        self.assertNotIn("USB_DEVICE_M7", cm7_disabled["Peripherals"].get("USB", {}))
+        self.assertTrue(any("USB_DEVICE_M7" in msg for msg in logs.output))
+
+    def test_unfiltered_timebase_does_not_mix_fields_across_nvic_groups(self):
+        ioc_text = textwrap.dedent("""\
+            Mcu.Family=STM32H7
+            Mcu.Name=STM32H745
+            Mcu.CPN=STM32H745ZIT3
+            NVIC1.TimeBaseIP=TIM1
+            NVIC2.TimeBase=TIM6_DAC_IRQn
+            """)
+        ioc_path = self.project / "nvic_split.ioc"
+        ioc_path.write_text(ioc_text, encoding="utf-8")
+        parsed = peripheral_analyzer_stm32.parse_ioc_file(str(ioc_path))
+        self.assertEqual(parsed["Timebase"], {"Source": "SysTick", "IRQ": "TIM6_DAC_IRQn"})
 
 
 class ParsedConfiguration(TestCase):
@@ -530,6 +936,7 @@ class UsbRoles(TestCase):
                             "VirtualMode": mode,
                             "Role": role,
                             "PCDHandle": "hpcd_USB_DRD_FS",
+                            "CodeGenRecorded": True,
                         }
                     },
                 )
@@ -543,7 +950,15 @@ class UsbRoles(TestCase):
         ioc = "Mcu.Family=STM32G0\nMcu.CPN=STM32G0B1CBU6\nMcu.IP0=USB_DRD_FS\n"
         with self.assertLogs(level="WARNING"):
             usb = self.parse("", ioc)["Peripherals"]["USB"]
-        self.assertEqual(usb, {"USB_DRD_FS": {"PCDHandle": "hpcd_USB_DRD_FS"}})
+        self.assertEqual(
+            usb,
+            {
+                "USB_DRD_FS": {
+                    "PCDHandle": "hpcd_USB_DRD_FS",
+                    "CodeGenRecorded": True,
+                }
+            },
+        )
 
     def test_the_mode_of_a_profile_gives_the_role(self):
         # fixtures.IOC 中 USB_OTG_HS 只在 Device_Only_FS profile 下写了 VirtualMode。
@@ -555,9 +970,246 @@ class UsbRoles(TestCase):
                 "IPParameters": ["VirtualMode-Device_Only_FS"],
                 "Role": "Device",
                 "profiles": {"Device_Only_FS": {"VirtualMode": "Device_Only_FS"}},
+                "CodeGenRecorded": True,
+                "Vectors": {"OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
             },
         )
         self.assertEqual(usb["USB_OTG_FS"]["Role"], "Device")
+
+    def test_an_otg_instance_records_its_code_generation_settings(self):
+        # NVIC.<IRQ> 的第 6 项是 Generate IRQ handler；functionlistsort 中 USB_OTG_FS 后的 true
+        # 是 Do Not Generate Function Call，HAL 后的 false 是非 static。
+        # Field 6 of NVIC.<IRQ> is Generate IRQ handler; in functionlistsort the true after
+        # USB_OTG_FS is Do Not Generate Function Call and the false after HAL is non-static.
+        ioc = (
+            "Mcu.Family=STM32F4\n"
+            "Mcu.CPN=STM32F407IGH6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\n"
+            "NVIC.OTG_FS_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\n"
+            "NVIC.OTG_FS_WKUP_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+            "ProjectManager.functionlistsort=1-SystemClock_Config-RCC-false-HAL-false,"
+            "2-MX_USB_OTG_FS_PCD_Init-USB_OTG_FS-true-HAL-false\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb = self.parse("", ioc)["Peripherals"]["USB"]["USB_OTG_FS"]
+        self.assertFalse(usb["InitCalled"])
+        self.assertFalse(usb["InitStatic"])
+        self.assertEqual(
+            usb["Vectors"],
+            {
+                "OTG_FS_IRQn": {"Enabled": True, "Handler": False},
+                "OTG_FS_WKUP_IRQn": {"Enabled": True, "Handler": True},
+            },
+        )
+
+    def test_fsdev_and_wba_record_vectors_and_remap(self):
+        ioc_f3 = (
+            "Mcu.Family=STM32F3\n"
+            "Mcu.CPN=STM32F302CBT6\n"
+            "Mcu.IP0=USB\n"
+            "USB.IPParameters=VirtualMode\n"
+            "USB.VirtualMode=Device_Only\n"
+            "SYSCFG.USB_IT_RMP=SYSCFG_USB_IT_RMP_ENABLE\n"
+            "NVIC.USB_LP_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\n"
+            "NVIC.USB_HP_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+            "NVIC.USB_LP_CAN_RX0_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+            "NVIC.USBWakeUp_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_f3 = self.parse("", ioc_f3)["Peripherals"]["USB"]["USB"]
+        self.assertTrue(usb_f3["CodeGenRecorded"])
+        self.assertTrue(usb_f3["UsbItRemap"])
+        self.assertIn("USB_LP_IRQn", usb_f3["Vectors"])
+        self.assertTrue(usb_f3["Vectors"]["USBWakeUp_IRQn"]["Enabled"])
+
+        ioc_wba = (
+            "Mcu.Family=STM32WBA\n"
+            "Mcu.CPN=STM32WBA65RI\n"
+            "Mcu.IP0=USB_OTG_HS\n"
+            "USB_OTG_HS.IPParameters=VirtualMode\n"
+            "USB_OTG_HS.VirtualMode=Device_Only\n"
+            "NVIC.USB_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:false\\:true\\:true\\:true\\:true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_wba = self.parse("", ioc_wba)["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(
+            usb_wba["Vectors"], {"USB_OTG_HS_IRQn": {"Enabled": True, "Handler": False}}
+        )
+
+    def test_azrtos_usbx_detection_respects_checked_and_role(self):
+        # 1) USBJjUSBX_Checked=false 且 _SwParameter 残留 UXOoDeviceOoCoreStack:true（如 DevC ThreadX）
+        # 不得误报 USBX。
+        ioc_unchecked = (
+            "Mcu.Family=STM32F4\n"
+            "Mcu.CPN=STM32F407IGT6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "Mcu.ThirdParty0=STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0.USBJjUSBX_Checked=false\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0_SwParameter="
+            "USBXCcUSBJjUSBXJjUXOoDeviceOoCoreStack\\:true;"
+            "USBXCcUSBJjUSBXJjUXOoDeviceOoControllers\\:true;\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_unchecked = self.parse("", ioc_unchecked)["Peripherals"]["USB"]
+        self.assertNotIn("USBX", usb_unchecked)
+
+        # 2) USBJjUSBX_Checked=true 且启用 UXOoDevice 时记入 USBX (Role=Device)。
+        ioc_dev = (
+            "Mcu.Family=STM32F4\n"
+            "Mcu.CPN=STM32F407IGT6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "Mcu.ThirdParty0=STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0.USBJjUSBX_Checked=true\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-F4.1.1.0_SwParameter="
+            "USBXCcUSBJjUSBXJjUXOoDeviceOoCoreStack\\:true;\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_dev = self.parse("", ioc_dev)["Peripherals"]["USB"]
+        self.assertEqual(usb_dev["USBX"]["Role"], "Device")
+
+        # 3) USBJjUSBX_Checked=true 但仅启用 UXOoHost 时不记为 Device 中间件。
+        ioc_host = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H743IIT6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "Mcu.ThirdParty0=STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0.USBJjUSBX_Checked=true\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0_SwParameter="
+            "USBXCcUSBJjUSBXJjUXOoHostOoCoreStack\\:true;\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Host_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_host = self.parse("", ioc_host)["Peripherals"]["USB"]
+        self.assertNotIn("USBX", usb_host)
+
+        # 4) USBJjUSBX_Checked=true 但仅勾选 CoreSystem（无 UXOoDevice/UXOoHost）时不误记 USBX。
+        ioc_core_only = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H743IIT6\n"
+            "Mcu.IP0=USB_OTG_FS\n"
+            "Mcu.ThirdParty0=STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0.USBJjUSBX_Checked=true\n"
+            "STMicroelectronics.X-CUBE-AZRTOS-H7.3.3.0_SwParameter="
+            "USBXCcUSBJjUSBXJjCoreSystem\\:true;\n"
+            "USB_OTG_FS.IPParameters=VirtualMode\n"
+            "USB_OTG_FS.VirtualMode=Device_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_core_only = self.parse("", ioc_core_only)["Peripherals"]["USB"]
+        self.assertNotIn("USBX", usb_core_only)
+
+        # 5) 原生 Mcu.IP*=USBX 根据 USBX.UX_Host_CoreStack / VP_USBX_ 与 UX_Device_CoreStack 区分角色。
+        ioc_native_host = (
+            "Mcu.Family=STM32N6\n"
+            "Mcu.CPN=STM32N657X0H6\n"
+            "Mcu.IP0=USB1_OTG_HS\n"
+            "Mcu.IP1=USBX\n"
+            "USBX.UX_Host_CoreStack=1\n"
+            "VP_USBX_UX Host CoreStack_HS1.Mode=UX Host CoreStack_HS1\n"
+            "VP_USBX_UX Host CoreStack_HS1.Signal=USBX_VS_UX Host CoreStack_HS1\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_native_host = self.parse("", ioc_native_host)["Peripherals"]["USB"]
+        self.assertEqual(usb_native_host["USBX"]["Role"], "Host")
+
+        ioc_native_dev = (
+            "Mcu.Family=STM32N6\n"
+            "Mcu.CPN=STM32N657X0H6\n"
+            "Mcu.IP0=USB1_OTG_HS\n"
+            "Mcu.IP1=USBX\n"
+            "USBX.UX_Device_CoreStack=1\n"
+            "VP_USBX_UX Device CoreStack_HS1.Mode=UX Device CoreStack_HS1\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_native_dev = self.parse("", ioc_native_dev)["Peripherals"]["USB"]
+        self.assertEqual(usb_native_dev["USBX"]["Role"], "Device")
+
+    def test_stale_device_profile_does_not_override_host_role(self):
+        ioc = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H723VGT6\n"
+            "Mcu.IP0=USB_OTG_HS\n"
+            "PA11.Mode=Host_Only_FS\n"
+            "PA11.Signal=USB_OTG_HS_DM\n"
+            "PA12.Mode=Host_Only_FS\n"
+            "PA12.Signal=USB_OTG_HS_DP\n"
+            "USB_OTG_HS.IPParameters=VirtualMode-Host_Only_FS\n"
+            "USB_OTG_HS.VirtualMode-Device_Only_FS=Device_Only_FS\n"
+            "USB_OTG_HS.VirtualMode-Host_Only_FS=Host_Only_FS\n"
+            "ProjectManager.functionlistsort=1-SystemClock_Config-RCC-false-HAL-false,"
+            "2-MX_USB_OTG_HS_HCD_Init-USB_OTG_HS-false-HAL-true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb = self.parse("", ioc)["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(usb["Role"], "Host")
+        self.assertEqual(usb["ActiveMode"], "Host_Only_FS")
+
+        # 顶层残留旧 VirtualMode=Device_Only 且 IPParameters 明确使用 -Host_Only_FS 时，不得被顶层覆盖。
+        ioc_stale_top = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H723VGT6\n"
+            "Mcu.IP0=USB_OTG_HS\n"
+            "USB_OTG_HS.IPParameters=VirtualMode-Host_Only_FS\n"
+            "USB_OTG_HS.VirtualMode=Device_Only\n"
+            "USB_OTG_HS.VirtualMode-Host_Only_FS=Host_Only_FS\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_stale_top = self.parse("", ioc_stale_top)["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(usb_stale_top["Role"], "Host")
+
+        # IPParameters 只声明无后缀 VirtualMode=Host_Only 时，残留旧 Device_Only profile 不得覆盖角色。
+        ioc_bare_vm = (
+            "Mcu.Family=STM32H7\n"
+            "Mcu.CPN=STM32H723VGT6\n"
+            "Mcu.IP0=USB_OTG_HS\n"
+            "USB_OTG_HS.IPParameters=VirtualMode\n"
+            "USB_OTG_HS.VirtualMode=Host_Only\n"
+            "USB_OTG_HS.VirtualMode-Device_Only=Device_Only\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb_bare_vm = self.parse("", ioc_bare_vm)["Peripherals"]["USB"]["USB_OTG_HS"]
+        self.assertEqual(usb_bare_vm["Role"], "Host")
+
+    def test_dual_hs_otg_instances_record_role_and_vectors(self):
+        ioc = (
+            "Mcu.Family=STM32N6\n"
+            "Mcu.CPN=STM32N657X0H6\n"
+            "Mcu.IP0=USB1_OTG_HS\n"
+            "Mcu.IP1=USB2_OTG_HS\n"
+            "OTG1_HSDM.Mode=Internal_Phy_Device\n"
+            "OTG1_HSDM.Signal=USB1_OTG_HS_DM\n"
+            "OTG1_HSDP.Mode=Internal_Phy_Device\n"
+            "OTG1_HSDP.Signal=USB1_OTG_HS_DP\n"
+            "OTG2_HSDM.Mode=Internal_Phy_Device\n"
+            "OTG2_HSDM.Signal=USB2_OTG_HS_DM\n"
+            "USB1_OTG_HS.IPParameters=VirtualMode\n"
+            "USB1_OTG_HS.VirtualMode=Device_HS\n"
+            "USB2_OTG_HS.IPParameters=VirtualMode\n"
+            "USB2_OTG_HS.VirtualMode=Device_HS\n"
+            "NVIC.USB1_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+            "NVIC.USB2_OTG_HS_IRQn=true\\:5\\:0\\:false\\:false\\:true\\:true\\:true\\:true\\:true\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            usb = self.parse("", ioc)["Peripherals"]["USB"]
+        self.assertEqual(usb["USB1_OTG_HS"]["Role"], "Device")
+        self.assertEqual(usb["USB1_OTG_HS"]["ActiveMode"], "Internal_Phy_Device")
+        self.assertEqual(
+            usb["USB1_OTG_HS"]["Vectors"],
+            {"USB1_OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
+        )
+        self.assertEqual(usb["USB2_OTG_HS"]["Role"], "Device")
+        self.assertEqual(usb["USB2_OTG_HS"]["ActiveMode"], "Internal_Phy_Device")
+        self.assertEqual(
+            usb["USB2_OTG_HS"]["Vectors"],
+            {"USB2_OTG_HS_IRQn": {"Enabled": True, "Handler": True}},
+        )
 
 
 class Rtos(TestCase):
@@ -592,61 +1244,6 @@ class Rtos(TestCase):
                     {name: parsed[name] for name in ("FreeRTOS", "ThreadX") if name in parsed},
                     {section: {"Enabled": True}} if section else {},
                 )
-
-    def test_cmsis_v2_without_xtimerpendfunctioncall_needs_the_override(self):
-        # MC02 的 .ioc 单独生成后编译报 freertos_os2.h 的 #error，以前 parse 不提示，只能靠用户
-        # 代码中的覆盖块。
-        # The .ioc of MC02 generated on its own used to fail with the #error of freertos_os2.h,
-        # with no hint from parse; only an override block in user code fixed it.
-        ioc = (
-            "Mcu.IP9=FREERTOS\nFREERTOS.INCLUDE_xTimerPendFunctionCall=0\n"
-            "Mcu.Pin52=VP_FREERTOS_VS_CMSIS_V2\nVP_FREERTOS_VS_CMSIS_V2.Mode=CMSIS_V2\n"
-            "VP_FREERTOS_VS_CMSIS_V2.Signal=FREERTOS_VS_CMSIS_V2\n"
-        )
-        warning = [
-            "WARNING:root:FreeRTOS uses CMSIS_V2 with INCLUDE_xTimerPendFunctionCall = 0, and "
-            "Core/Inc/FreeRTOSConfig.h does not set configUSE_OS2_EVENTFLAGS_FROM_ISR to 0, so "
-            'freertos_os2.h #error "Definition INCLUDE_xTimerPendFunctionCall must equal 1 to '
-            'implement Event Flags API." stops the build. Override these definitions in the USER '
-            "CODE BEGIN Defines section of Core/Inc/FreeRTOSConfig.h, which CubeMX keeps when it "
-            "regenerates the code:",
-            "WARNING:root:  /* USER CODE BEGIN Defines */",
-            "WARNING:root:  #undef configUSE_TIMERS",
-            "WARNING:root:  #define configUSE_TIMERS 0",
-            "WARNING:root:  #undef configUSE_OS2_TIMER",
-            "WARNING:root:  #define configUSE_OS2_TIMER 0",
-            "WARNING:root:  #undef configUSE_OS2_EVENTFLAGS_FROM_ISR",
-            "WARNING:root:  #define configUSE_OS2_EVENTFLAGS_FROM_ISR 0",
-            "WARNING:root:  /* USER CODE END Defines */",
-        ]
-        # CubeMX 写出的 FreeRTOSConfig.h 中这个值为 1；覆盖块在 USER CODE BEGIN Defines 区中。
-        # The FreeRTOSConfig.h CubeMX writes sets the value to 1; the override block is in the
-        # USER CODE BEGIN Defines section.
-        cubemx = "#define configUSE_OS2_EVENTFLAGS_FROM_ISR    1\n"
-        override = cubemx + "\n".join(peripheral_analyzer_stm32.OS2_TIMER_OVERRIDES) + "\n"
-        for config, extra, warned in (
-            (None, ioc, True),
-            (cubemx, ioc, True),
-            (override, ioc, False),
-            (None, ioc.replace("Mode=CMSIS_V2", "Mode=CMSIS_V1"), False),
-            (None, ioc.replace("PendFunctionCall=0", "PendFunctionCall=1"), False),
-        ):
-            with self.subTest(config=config, extra=extra), tempfile.TemporaryDirectory() as root:
-                path = Path(root) / "demo.ioc"
-                path.write_text(H5_IOC + extra, encoding="utf-8")
-                if config is not None:
-                    (Path(root) / "Core" / "Inc").mkdir(parents=True)
-                    (Path(root) / "Core" / "Inc" / "FreeRTOSConfig.h").write_text(
-                        config, encoding="utf-8"
-                    )
-                with self.assertLogs(level="WARNING") as logs:
-                    peripheral_analyzer_stm32.parse_ioc_file(str(path))
-                found = [
-                    line
-                    for line in logs.output
-                    if "CMSIS_V2" in line or line.startswith("WARNING:root:  ")
-                ]
-                self.assertEqual(found, warning if warned else [])
 
 
 class Pins(TestCase):
@@ -709,6 +1306,128 @@ class RegularConversions(TestCase):
                 lines.sort(key=lambda line: line.split("=")[0].replace("\\", ""))
                 adc3 = self.parse("\n".join(lines) + "\nDma.Request0=ADC3\n")
                 self.assertEqual(adc3["RegularConversions"], channels)
+
+    def test_injected_only_adc_is_marked_and_clears_disabled_regular_channels(self):
+        # F1/F4 写 Channel-N\#ChannelInjectedConversion，G4/H5/H7 写
+        # InjectedChannel-N\#ChannelInjectedConversion；禁用规则转换时残留的规则通道和
+        # 仅用于注入转换的虚拟内部通道都不会进入 RegularConversions / Channels。
+        # F1/F4 write Channel-N\#ChannelInjectedConversion and G4/H5/H7 write
+        # InjectedChannel-N\#ChannelInjectedConversion; when regular conversion is disabled,
+        # stale regular keys and internal virtual-pin channels do not leak into regular lists.
+        ioc = textwrap.dedent(r"""
+            Mcu.Family=STM32G4
+            Mcu.Name=STM32G431CBUx
+            Mcu.IP0=ADC1
+            Mcu.IP1=ADC2
+            Mcu.IP2=ADC3
+            Mcu.IP3=ADC4
+            ADC1.EnableRegularConversion=DISABLE
+            ADC1.EnableInjectedConversion=ENABLE
+            ADC1.Channel-1\#ChannelInjectedConversion=ADC_CHANNEL_1
+            ADC2.EnableRegularConversion=DISABLE
+            ADC2.EnableInjectedConversion=ENABLE
+            ADC2.Channel-0\#ChannelRegularConversion=ADC_CHANNEL_5
+            ADC2.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_TEMPSENSOR
+            VP_ADC2_TempSensor.Signal=ADC2_TempSensor
+            ADC3.EnableInjectedConversion=ENABLE
+            ADC3.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_3
+            ADC4.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_4
+        """)
+        with self.assertLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        for name in ("ADC1", "ADC2", "ADC3", "ADC4"):
+            with self.subTest(adc=name):
+                self.assertTrue(adcs[name]["InjectedOnly"])
+                self.assertNotIn("RegularConversions", adcs[name])
+                self.assertNotIn("Channels", adcs[name])
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            peripheral_analyzer_stm32.print_summary(
+                {
+                    "Mcu": {"Family": "STM32G4", "Type": "STM32G431CBUx"},
+                    "GPIO": {},
+                    "Peripherals": {"ADC": adcs},
+                }
+            )
+        self.assertIn("ADC1: Mode=InjectedOnly", output.getvalue())
+
+    def test_rank_zero_is_not_a_regular_conversion_and_missing_regular_enable_clears_vp_injected(
+        self,
+    ):
+        ioc = textwrap.dedent(r"""
+            Mcu.Family=STM32G4
+            Mcu.Name=STM32G431CBUx
+            Mcu.IP0=ADC1
+            Mcu.IP1=ADC2
+            ADC1.Rank-0\#ChannelRegularConversion=ADC_CHANNEL_1
+            ADC1.EnableInjectedConversion=ENABLE
+            ADC1.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_TEMPSENSOR_ADC1
+            VP_ADC1_VSENSE.Mode=TempSensor
+            VP_ADC1_VSENSE.Signal=ADC1_TempSensor
+            ADC2.Rank-1\#ChannelRegularConversion=ADC_CHANNEL_3
+            ADC2.EnableInjectedConversion=ENABLE
+            ADC2.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_2
+        """)
+        with self.assertLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        self.assertNotIn("Channels", adcs["ADC1"])
+        self.assertNotIn("RegularConversions", adcs["ADC1"])
+        self.assertTrue(adcs["ADC1"]["InjectedOnly"])
+        self.assertNotIn("Channels", adcs["ADC2"])
+        self.assertNotIn("RegularConversions", adcs["ADC2"])
+        self.assertTrue(adcs["ADC2"]["InjectedOnly"])
+
+    def test_mixed_regular_and_injected_adc_keeps_regular_channels_only(self):
+        # 同时启用规则和注入转换（包括省略 EnableRegularConversion 的情况）时，只保留规则通道，
+        # 不标记 InjectedOnly；仅禁用注入转换且有残留注入键时不误标 InjectedOnly。
+        # Enabling both regular and injected conversions (including when EnableRegularConversion
+        # is omitted) keeps only the regular channels without InjectedOnly; a stale injected
+        # channel with EnableInjectedConversion=DISABLE is not marked InjectedOnly.
+        ioc = textwrap.dedent(r"""
+            Mcu.Family=STM32F4
+            Mcu.Name=STM32F407IGHx
+            Mcu.IP0=ADC1
+            Mcu.IP1=ADC2
+            Mcu.IP2=ADC3
+            ADC1.EnableRegularConversion=ENABLE
+            ADC1.EnableInjectedConversion=ENABLE
+            ADC1.Channel-0\#ChannelRegularConversion=ADC_CHANNEL_2
+            ADC1.Channel-1\#ChannelInjectedConversion=ADC_CHANNEL_3
+            ADC2.EnableInjectedConversion=ENABLE
+            ADC2.Channel-0\#ChannelRegularConversion=ADC_CHANNEL_4
+            ADC2.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_5
+            ADC3.EnableRegularConversion=DISABLE
+            ADC3.EnableInjectedConversion=DISABLE
+            ADC3.InjectedChannel-1\#ChannelInjectedConversion=ADC_CHANNEL_6
+        """)
+        with self.assertLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        self.assertEqual(adcs["ADC1"]["RegularConversions"], ["ADC_CHANNEL_2"])
+        self.assertEqual(adcs["ADC1"]["Channels"], ["ADC_CHANNEL_2"])
+        self.assertNotIn("InjectedOnly", adcs["ADC1"])
+        self.assertEqual(adcs["ADC2"]["RegularConversions"], ["ADC_CHANNEL_4"])
+        self.assertEqual(adcs["ADC2"]["Channels"], ["ADC_CHANNEL_4"])
+        self.assertNotIn("InjectedOnly", adcs["ADC2"])
+        self.assertNotIn("InjectedOnly", adcs["ADC3"])
+        self.assertNotIn("RegularConversions", adcs["ADC3"])
+        self.assertNotIn("Channels", adcs["ADC3"])
+
+    def test_injected_only_adc_with_do_not_generate_call_gives_no_init_warning(self):
+        ioc = textwrap.dedent("""\
+            Mcu.Family=STM32F4
+            Mcu.Name=STM32F407IGHx
+            Mcu.IP0=ADC1
+            NVIC.TimeBase=TIM6_DAC_IRQn
+            NVIC.TimeBaseIP=TIM6
+            NVIC.TIM6_DAC_IRQn=true\\:0\\:0\\:false\\:false\\:true\\:false\\:false\\:true\\:true
+            ADC1.EnableRegularConversion=DISABLE
+            ADC1.EnableInjectedConversion=ENABLE
+            ProjectManager.functionlistsort=1-MX_ADC1_Init-ADC1-true-HAL-false
+        """)
+        with self.assertNoLogs(level="WARNING"):
+            adcs = ParsedConfiguration.parse(self, "", ioc)["Peripherals"]["ADC"]
+        self.assertTrue(adcs["ADC1"]["InjectedOnly"])
 
 
 class Timebase(TestCase):

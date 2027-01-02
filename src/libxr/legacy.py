@@ -214,9 +214,9 @@ def _cubemx_cfg(prog: str, argv: list[str]) -> None:
 
 def _cubemx_generate(prog: str, argv: list[str]) -> None:
     """xr_cubemx_generate：-d 必须给出；没有 --ioc 时用按文件名排序的第一个 .ioc；
-    --auto-confirm 确认迁移、下载和许可协议（即 --firmware migrate --download）。
+    --auto-confirm 通过 swmgr 自动安装缺少的固件包（即 --download）。
     xr_cubemx_generate: -d is required; without --ioc, the first .ioc by file name is used;
-    --auto-confirm confirms migration, downloads and licenses (--firmware migrate --download).
+    --auto-confirm installs missing firmware packages automatically via swmgr (--download).
     """
     parser = _parser(
         prog,
@@ -268,8 +268,11 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
         action="append",
         default=None,
         help=tr(
-            "Path that must exist after generation (default: Core/Inc and Drivers)",
-            "生成后必须存在的路径（默认：Core/Inc 和 Drivers）",
+            "Path that must exist after generation (default: Core/Inc and Drivers for "
+            "single-core or each core's Core/Inc for multicore; with --generate-code-dir, "
+            "Inc and Src for single-core or each core's Inc)",
+            "生成后必须存在的路径（单核默认 Core/Inc 和 Drivers，多核检查各核 Core/Inc；配合 "
+            "--generate-code-dir 时单核为 Inc 和 Src，多核检查各核 Inc）",
         ),
     )
     parser.add_argument(
@@ -299,16 +302,18 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
     parser.add_argument(
         "--silent",
         action="store_true",
-        help=tr("Pass -s to STM32CubeMX", "向 STM32CubeMX 传入 -s"),
+        help=tr(
+            "Kept for compatibility; STM32CubeMX runs in -sj mode without -s",
+            "仅作兼容保留；STM32CubeMX 始终以 -sj 模式运行，不再传入 -s",
+        ),
     )
     parser.add_argument(
         "--auto-confirm",
         action="store_true",
         help=tr(
-            "Confirm migration, download and license dialogs "
-            "(libxr stm32 cubemx-gen --firmware migrate --download)",
-            "确认迁移、下载和许可协议对话框（即 libxr stm32 cubemx-gen --firmware migrate "
-            "--download）",
+            "Install missing firmware package automatically via swmgr "
+            "(libxr stm32 cubemx-gen --download)",
+            "自动通过 swmgr 安装缺少的固件包（即 libxr stm32 cubemx-gen --download）",
         ),
     )
     parser.add_argument(
@@ -321,7 +326,7 @@ def _cubemx_generate(prog: str, argv: list[str]) -> None:
         ),
     )
     args = parser.parse_args(argv)
-    args.firmware = "migrate" if args.auto_confirm else None
+    args.firmware = None
     args.download = args.auto_confirm
     if not args.ioc and os.path.isdir(args.directory):
         ioc_files = sorted(name for name in os.listdir(args.directory) if name.endswith(".ioc"))

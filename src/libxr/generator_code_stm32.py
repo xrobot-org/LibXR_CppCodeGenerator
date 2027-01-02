@@ -16,15 +16,31 @@ import os
 import re
 import sys
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import yaml
-from xr_syntax.cpp import CppDocument, identifier_occurrences
+from xr_syntax.cpp import CppDocument, CppFileBuilder, identifier_occurrences
+from xr_syntax.format import COLUMN_LIMIT, Braces, layout_statement
 from xr_syntax.i18n import tr
 
 from libxr import libxr_config_file, update_notice
-from libxr.cpp_layout import COLUMN_LIMIT, Braces, layout
 from libxr.libxr_config_file import LibXRConfigError
+from libxr.peripheral_analyzer_stm32 import is_usb_device_middleware, is_usb_middleware_ip
+from libxr.stm32_db_facts import (
+    FSDEV_IRQ_BY_FAMILY,
+    FSDEV_IRQ_FALLBACK_ORDER,
+    FSDEV_IRQ_PART_OVERRIDES,
+    FSDEV_IRQ_REMAP_OVERRIDES,
+    FSDEV_WAKEUP_IRQS,
+    OTG_EMBEDDED_HS_MODES,
+    OTG_MAIN_IRQ_PREFIX_FAMILIES,
+    OTG_PHY_PARAMETERS,
+    OTG_ULPI_MODES,
+    exti_scheme,
+    fsdev_part_override_irqs,
+    port_gpio_ports,
+)
 
 # --------------------------
 # 全局配置 / Global Configuration
@@ -250,9 +266,15 @@ def generate_peripheral_instances(project_data: dict, use_xrobot: bool = False) 
     """
     blocks: dict[str, list[list[str]]] = {}
     comm_kinds = set()
+    mcu = project_data.get("Mcu", {})
+    family = str(mcu.get("Family") or "").strip().upper()
+    mcu_type = str(mcu.get("Type") or "").strip().upper()
+    has_can = bool(project_data.get("Peripherals", {}).get("CAN"))
     for p_type, instances in project_data.get("Peripherals", {}).items():
         for instance_name, config in instances.items():
-            kind, lines = PeripheralFactory.create(p_type, instance_name, config)
+            kind, lines = PeripheralFactory.create(
+                p_type, instance_name, config, family=family, mcu=mcu_type, has_can=has_can
+            )
             if not lines:
                 continue
             if use_xrobot and p_type.upper() == "FDCAN":
@@ -697,18 +719,52 @@ CPP_KEYWORDS = frozenset(
     ]
 )
 
-# CMSIS/HAL 的对象式宏；与之同名的 GPIO 对象名会被预处理器展开。
-# Object-like CMSIS/HAL macros a GPIO object name would be expanded into.
-_CMSIS_INSTANCE_MACRO = re.compile(
-    r"GPIO[A-Z]|(?:ADC|DAC|TIM|LPTIM|HRTIM|SPI|I2S|I2C|I3C|USART|UART|LPUART|"
-    r"CAN|FDCAN|DMA|BDMA|GPDMA|HPDMA|LPDMA|MDMA|DMAMUX|DMA2D|SAI|SDMMC|SDIO|"
-    r"QUADSPI|OCTOSPI|OCTOSPIM|XSPI|FMC|FSMC|COMP|OPAMP|DFSDM|MDF|ADF|IWDG|"
-    r"WWDG|RTC|TAMP|CRC|RNG|HASH|CRYP|AES|SAES|PKA|ETH|LTDC|DCMI|DCMIPP|PSSI|"
-    r"USB_OTG_FS|USB_OTG_HS|USB|UCPD|TSC|LCD|CEC|SPDIFRX|SWPMI|MDIOS|RCC|PWR|"
-    r"FLASH|EXTI|SYSCFG|DBGMCU|SCB|NVIC|SysTick|MPU|FPU|ITM|DWT|CoreDebug|TPI|"
-    r"ICACHE|DCACHE|GTZC|VREFBUF|CORDIC|FMAC|JPEG|RAMCFG|OTFDEC|IPCC|HSEM)\d*"
-)
-_HAL_MACROS = frozenset({"NULL", "UNUSED", "UID_BASE"})
+CPP_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+_CPP_SIMPLE_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def wrap_comment(text: str, indent: str = "") -> list[str]:
+    """一段注释折行成不超过 90 列的行，超长单词/路径词元按斜杠或列宽切分，每行带 indent 和 "// " 前缀。
+    Wrap a comment into lines of at most 90 columns (splitting long path tokens cleanly), with
+    indent and "// " on every line.
+    """
+    limit = 85
+    words, lines, line = text.split(), [], ""
+    for word in words:
+        if len(word) > limit:
+            if line:
+                lines.append(f"{indent}// {line}")
+                line = ""
+            while len(word) > limit:
+                slash = word.rfind("/", 0, limit)
+                cut = slash + 1 if slash > 0 else limit
+                lines.append(f"{indent}// {word[:cut]}")
+                word = word[cut:]
+            line = word
+        elif line and len(line) + 1 + len(word) > limit:
+            lines.append(f"{indent}// {line}")
+            line = word
+        else:
+            line = f"{line} {word}".strip()
+    if line:
+        lines.append(f"{indent}// {line}")
+    return lines
+
+
+def _escape_cpp_string(value: str) -> str:
+    """把 Python 字符串完整转义为 C++ 双引号字符串字面量正文，控制字符写八进制避免与后续十六进制字母粘连。
+    Escape a Python string for C++ double-quoted literal output using fixed-width octal escapes
+    for other control characters so trailing hex digits stay separate.
+    """
+    out: list[str] = []
+    for ch in value:
+        if ch in _CPP_SIMPLE_ESCAPES:
+            out.append(_CPP_SIMPLE_ESCAPES[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\{ord(ch):03o}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _gpio_object_name(port: str, gpio_data: dict) -> str:
@@ -720,31 +776,61 @@ def _gpio_object_name(port: str, gpio_data: dict) -> str:
     return _sanitize_cpp_identifier(gpio_data.get("Label", "") or port)
 
 
-def overused_names(names, generated_code: str, use_xrobot: bool) -> list[str]:
-    """names 中在生成代码里出现次数超过声明（加 --xrobot 时的 XR_REGISTER 行）的名字：它们与
-    生成代码用到的其他名字相同。注释和字符串里的不算；各平台的 GPIO 名字检查共用。
-    The names among names that occur in the generated code more often than their declaration
-    (plus the XR_REGISTER line with --xrobot): they equal another name the generated code uses.
-    Comments and strings do not count; the GPIO name checks of every platform share this.
+def cpp_name_problem(name: str) -> str:
+    """C++ 对象名因语法、关键字或保留标识符而不能用的原因；可用时为空串。
+    Why a C++ object name cannot be used by language rules (invalid identifier, keyword, or
+    reserved identifier); empty when usable.
+    """
+    if not CPP_IDENTIFIER.fullmatch(name):
+        return tr("is not a valid C++ identifier", "不是合法的 C++ 标识符")
+    if name in CPP_KEYWORDS:
+        return tr("is a C++ keyword", "是 C++ 关键字")
+    if "__" in name or re.match(r"_[A-Z]", name) or name == "main":
+        return tr("is a reserved C++ identifier", "是 C++ 保留标识符")
+    return ""
+
+
+def gpio_name_problems(
+    entries: list[tuple[str, str]],
+    generated_code: str,
+    use_xrobot: bool,
+    *,
+    vendor_problem: Callable[[str], str] | None = None,
+    existing_objects: dict[int, str] | None = None,
+) -> list[str]:
+    """统一检查各平台 GPIO 对象名是否非法、冲突于语言/SDK 宏、已有对象或生成代码中的其他名字。
+    Check across platforms whether any GPIO object name breaks C++ identifier rules or collides
+    with vendor macros, an existing object, or another name the generated code uses.
     """
     counts: dict[str, int] = {}
     for occurrence in identifier_occurrences(generated_code):
         counts[occurrence.text] = counts.get(occurrence.text, 0) + 1
     expected_uses = 2 if use_xrobot else 1
-    return [name for name in names if counts.get(name, 0) > expected_uses]
+    problems: list[str] = []
+    for idx, (name, where) in enumerate(entries):
+        problem = cpp_name_problem(name)
+        if not problem and vendor_problem is not None:
+            problem = vendor_problem(name)
+        if not problem and existing_objects and idx in existing_objects:
+            kind = existing_objects[idx]
+            problem = tr(
+                f"is already used by the {kind} object",
+                f"已被 {kind} 对象使用",
+            )
+        if not problem and counts.get(name, 0) > expected_uses:
+            problem = tr(
+                "collides with a name the generated code uses",
+                "与生成代码使用的名字冲突",
+            )
+        if problem:
+            problems.append(f"{where} {problem}")
+    return problems
 
 
 def check_gpio_names(project_data: dict, generated_code: str, use_xrobot: bool) -> None:
-    """拒绝生成的 app_main 无法声明的 GPIO 对象名。
-    Reject GPIO object names that the generated app_main cannot declare.
-
-    GPIO 对象以其 CubeMX 标签命名。标签若是 C++ 关键字或保留标识符、CMSIS/HAL 宏或 IRQ 名、
-    CubeMX 由其他标签派生的宏，或生成代码中用到的其他名字，就会编译失败或在 app_main 中静默遮蔽
-    该名字。
-    A GPIO object is named after its CubeMX label. A label that is a C++
-    keyword or reserved identifier, a CMSIS/HAL macro or IRQ name, a macro CubeMX derives
-    from another label, or any other name the generated code uses would fail
-    to compile or silently shadow that name inside app_main.
+    """拒绝生成的 app_main 无法声明或与本文件已有标识符冲突的 GPIO 对象名。
+    Reject GPIO object names that the generated app_main cannot declare or that collide with
+    another identifier or label macro generated for this project.
 
     Raises:
         ValueError: 至少一个 GPIO 名字有上述问题；信息列出全部问题。
@@ -752,47 +838,36 @@ def check_gpio_names(project_data: dict, generated_code: str, use_xrobot: bool) 
     """
     gpio = project_data.get("GPIO", {})
     label_macros = {}
-    for data in gpio.values():
+    entries = []
+    for port, data in gpio.items():
         label = data.get("Label", "")
         if label:
             for suffix in ("_Pin", "_GPIO_Port", "_EXTI_IRQn"):
                 label_macros[f"{label}{suffix}"] = label
-    counts = {}
-    for occurrence in identifier_occurrences(generated_code):
-        counts[occurrence.text] = counts.get(occurrence.text, 0) + 1
-    # 声明处出现一次，启用 --xrobot 时 XR_REGISTER 行再出现一次。
-    # Declaration, plus the XR_REGISTER line with --xrobot.
-    expected_uses = 2 if use_xrobot else 1
-    problems = []
-    for port, data in gpio.items():
         name = _gpio_object_name(port, data)
         pin = port.split("-")[0]
-        where = tr(f"GPIO object '{name}' (pin {pin})", f"GPIO 对象 '{name}'（引脚 {pin}）")
-        if name in CPP_KEYWORDS:
-            problems.append(tr(f"{where} is a C++ keyword", f"{where}是 C++ 关键字"))
-        elif "__" in name or re.match(r"_[A-Z]", name):
-            problems.append(
-                tr(f"{where} is a reserved C++ identifier", f"{where}是 C++ 保留标识符")
-            )
-        elif name in label_macros:
+        entries.append(
+            (name, tr(f"GPIO object '{name}' (pin {pin})", f"GPIO 对象 '{name}'（引脚 {pin}）"))
+        )
+
+    def _stm32_vendor_problem(name: str) -> str:
+        """检查是否与本工程其他引脚标签在 main.h 中派生的宏重名；可用时返回空串。
+        Check whether a GPIO name collides with a CubeMX macro derived from another pin label.
+        """
+        if name in label_macros:
             label = label_macros[name]
-            problems.append(
-                tr(
-                    f"{where} is the CubeMX macro of GPIO label '{label}'",
-                    f"{where}是 GPIO 标签 '{label}' 的 CubeMX 宏",
-                )
+            return tr(
+                f"is the CubeMX macro of GPIO label '{label}'",
+                f"是 GPIO 标签 '{label}' 的 CubeMX 宏",
             )
-        elif name in _HAL_MACROS or name.endswith("_IRQn") or _CMSIS_INSTANCE_MACRO.fullmatch(name):
-            problems.append(
-                tr(f"{where} is a CMSIS/HAL macro or IRQ name", f"{where}是 CMSIS/HAL 宏或 IRQ 名")
-            )
-        elif counts.get(name, 0) > expected_uses:
-            problems.append(
-                tr(
-                    f"{where} collides with a name the generated code uses",
-                    f"{where}与生成代码使用的名字冲突",
-                )
-            )
+        return ""
+
+    problems = gpio_name_problems(
+        entries,
+        generated_code,
+        use_xrobot,
+        vendor_problem=_stm32_vendor_problem,
+    )
     if problems:
         raise ValueError(
             tr(
@@ -828,8 +903,9 @@ def generate_gpio_declaration(
         pin_num,
         base_port,
         gpio_data.get("GPXTI", False),
-        project_data.get("Mcu", {}).get("Family", "STM32F4"),
+        project_data.get("Mcu", {}).get("Family") or "",
         project_data.get("Mcu", {}).get("Type") or "",
+        project_data.get("Mcu", {}).get("Context") or "",
     )
     arguments = [port_define, pin_define] + ([irq_define] if irq_define else [])
 
@@ -846,58 +922,62 @@ def generate_gpio_declaration(
     return var_name, arguments
 
 
-# 各 CubeMX 系列（Mcu.Family）的 EXTI 中断向量，取自器件的向量表。
-# 以下系列共用 EXTI0_1/EXTI2_3/EXTI4_15：
-# EXTI interrupt vectors per CubeMX family (Mcu.Family), from the device
-# vector tables. These families share EXTI0_1/EXTI2_3/EXTI4_15:
-_EXTI_SHARED_LINE_FAMILIES = frozenset({"STM32F0", "STM32G0", "STM32L0", "STM32C0", "STM32U0"})
-# 以下系列每条线一个向量，即 EXTI0_IRQn..EXTI15_IRQn（STM32H7 系列中的 STM32H7R/S 器件
-# 也是如此）；其余系列共用 EXTI9_5 和 EXTI15_10。
-# These have one vector per line, EXTI0_IRQn..EXTI15_IRQn (as do the STM32H7R/S
-# parts of the STM32H7 family); the others share EXTI9_5 and EXTI15_10.
-_EXTI_PER_LINE_FAMILIES = frozenset(
-    {"STM32H5", "STM32U3", "STM32U5", "STM32L5", "STM32WBA", "STM32N6"}
-)
-
-
 def _get_exti_irq(
-    pin_num: int, port: str, is_exti: bool, mcu_family: str, mcu_type: str = ""
+    pin_num: int,
+    port: str,
+    is_exti: bool,
+    mcu_family: str,
+    mcu_type: str = "",
+    context: str = "",
 ) -> str:
-    """按 MCU 系列返回引脚的 EXTI 中断号名字；不是 EXTI 引脚时为空字符串。
-    The EXTI IRQ name of a pin for its MCU family; an empty string when the pin is not an EXTI
-    pin.
-
-    STM32WB0 的 PA/PB 引脚使用 GPIOA_IRQn/GPIOB_IRQn；共享向量的系列使用 EXTI0_1_IRQn、
-    EXTI2_3_IRQn 和 EXTI4_15_IRQn；每线一个向量的系列以及 STM32H7R/S 使用 EXTI<n>_IRQn；其余系列
-    的 0~4 线使用 EXTI<n>_IRQn，5~9 线和 10~15 线分别使用 EXTI9_5_IRQn 和 EXTI15_10_IRQn。
-    STM32WB0 PA/PB pins use GPIOA_IRQn/GPIOB_IRQn; the shared-vector families use EXTI0_1_IRQn,
-    EXTI2_3_IRQn and EXTI4_15_IRQn; the per-line families and STM32H7R/S use EXTI<n>_IRQn; the
-    other families use EXTI<n>_IRQn for lines 0 to 4, EXTI9_5_IRQn for lines 5 to 9 and
-    EXTI15_10_IRQn for lines 10 to 15.
+    """按 MCU 系列与多核上下文查 `stm32_db_facts` 返回引脚的 EXTI 中断号名字；不是 EXTI 引脚时为空字符串。
+    Look up the EXTI IRQ name of a pin for its MCU family and optional core context from
+    `stm32_db_facts`; empty when the pin is not an EXTI pin.
     """
     if not is_exti:
         return ""
 
-    if mcu_family.startswith("STM32WB0"):
-        if port.startswith("PA"):
-            return "GPIOA_IRQn"
-        elif port.startswith("PB"):
-            return "GPIOB_IRQn"
-
-    if mcu_family in _EXTI_SHARED_LINE_FAMILIES:
+    scheme = exti_scheme(mcu_family, mcu_type, context)
+    if scheme == "port_gpio":
+        mcu_label = mcu_type or mcu_family
+        allowed_ports = port_gpio_ports(mcu_family, mcu_type)
+        port_upper = port.upper()
+        port_letter = port_upper[1] if len(port_upper) >= 2 and port_upper[0] == "P" else ""
+        if port_letter in allowed_ports:
+            return f"GPIO{port_letter}_IRQn"
+        if allowed_ports:
+            allowed_str = "/".join(f"GPIO{p}_IRQn" for p in allowed_ports)
+            raise LibXRConfigError(
+                tr(
+                    f"{mcu_label} port EXTI only supports {allowed_str}, got {port}",
+                    f"{mcu_label} 的端口 EXTI 仅支持 {allowed_str}，实际收到 {port}",
+                )
+            )
+        raise LibXRConfigError(
+            tr(
+                f"No port EXTI IRQs recorded for {mcu_label} (got {port})",
+                f"未找到 {mcu_label} 的端口 EXTI 中断定义（收到 {port}）",
+            )
+        )
+    if scheme == "shared_0_1_2_3_4_15":
         if pin_num <= 1:
             return "EXTI0_1_IRQn"
         if pin_num <= 3:
             return "EXTI2_3_IRQn"
         return "EXTI4_15_IRQn"
-    elif mcu_family in _EXTI_PER_LINE_FAMILIES or mcu_type.startswith(("STM32H7R", "STM32H7S")):
+    if scheme == "grouped_1_0_3_2_15_4":
+        if pin_num <= 1:
+            return "EXTI1_0_IRQn"
+        if pin_num <= 3:
+            return "EXTI3_2_IRQn"
+        return "EXTI15_4_IRQn"
+    if scheme == "per_line":
         return f"EXTI{pin_num}_IRQn"
-    else:
-        if 5 <= pin_num <= 9:
-            return "EXTI9_5_IRQn"
-        if 10 <= pin_num <= 15:
-            return "EXTI15_10_IRQn"
-        return f"EXTI{pin_num}_IRQn"
+    if 5 <= pin_num <= 9:
+        return "EXTI9_5_IRQn"
+    if 10 <= pin_num <= 15:
+        return "EXTI15_10_IRQn"
+    return f"EXTI{pin_num}_IRQn"
 
 
 # --------------------------
@@ -916,29 +996,184 @@ _USB_INSTANCES = {
     "USB": "USB_FS",
     "USB_FS": "USB_FS",
     "USB_DRD_FS": "USB_FS",
-    "USB_HS": "USB_HS",
     "USB_OTG_FS": "USB_OTG_FS",
     "USB_OTG_HS": "USB_OTG_HS",
+    "USB1_OTG_HS": "USB1_OTG_HS",
+    "USB2_OTG_HS": "USB2_OTG_HS",
+}
+
+_OTG_DEVICE_CLASSES = {
+    "USB_OTG_FS": "STM32USBDeviceOtgFS",
+    "USB_OTG_HS": "STM32USBDeviceOtgHS",
+    "USB1_OTG_HS": "STM32USBDeviceOtgHS1",
+    "USB2_OTG_HS": "STM32USBDeviceOtgHS2",
+}
+
+
+def _is_otg_instance(name: str) -> bool:
+    """规范名 name 是否属于 DWC2 OTG 控制器实例（含双 HS 控制器）。
+    Whether normalized USB name belongs to a DWC2 OTG controller (including dual-HS instances).
+    """
+    return name in _OTG_DEVICE_CLASSES
+
+
+_DEFAULT_PCD_HANDLES = {
+    "USB1_OTG_HS": "hpcd_USB_OTG_HS1",
+    "USB2_OTG_HS": "hpcd_USB_OTG_HS2",
 }
 
 
 def _pcd_handle(instance: str, config: dict) -> str | None:
-    """USB 实例的 PCD 句柄名，例如 hpcd_USB_FS、hpcd_USB_OTG_HS；USB_DRD_FS 系列取 parse 记下的
-    PCDHandle（hpcd_USB_DRD_FS）。中间件等其他实例名和主机模式（Role 为 Host）的实例为 None。
-    The PCD handle name of a USB instance, such as hpcd_USB_FS or hpcd_USB_OTG_HS; families with
-    USB_DRD_FS take the PCDHandle parse recorded (hpcd_USB_DRD_FS). Other instance names, such
-    as middleware, and instances in host mode (Role Host) give None.
+    """USB 实例的 PCD 句柄名，例如 hpcd_USB_FS、hpcd_USB_OTG_HS；USB1_OTG_HS / USB2_OTG_HS 为
+    hpcd_USB_OTG_HS1 / hpcd_USB_OTG_HS2；USB_DRD_FS 系列取 parse 记下的 PCDHandle
+    （hpcd_USB_DRD_FS）。中间件等其他实例名和主机模式（Role 为 Host）的实例为 None。
+    The PCD handle name of a USB instance, such as hpcd_USB_FS, hpcd_USB_OTG_HS,
+    hpcd_USB_OTG_HS1 or hpcd_USB_OTG_HS2; families with USB_DRD_FS take the PCDHandle parse
+    recorded (hpcd_USB_DRD_FS). Other instance names, such as middleware, and instances in host
+    mode (Role Host) give None.
     """
     name = _USB_INSTANCES.get((instance or "").upper())
     if name is None or config.get("Role") == "Host":
         return None
-    return config.get("PCDHandle") or f"hpcd_{name}"
+    return config.get("PCDHandle") or _DEFAULT_PCD_HANDLES.get(name) or f"hpcd_{name}"
+
+
+def _otg_hardware(name: str, config: dict) -> dict:
+    """OTG 实例的硬件配置，对应 LibXR 的 STM32USBOtgDevice::HardwareConfig：phy（Phy 的枚举名）、
+    dma、vbus_sensing 和 high_speed。
+    The hardware configuration of an OTG instance, matching STM32USBOtgDevice::HardwareConfig of
+    LibXR: phy (the enumerator name of Phy), dma, vbus_sensing and high_speed.
+
+    参数取实例的全局参数和设备模式 profile 中的参数。.ioc 只写出与默认值不同的参数，CubeMX 中
+    dma_enable 和 vbus_sensing_enable 默认为 DISABLE。PHY 查 `stm32_db_facts` 中的显式
+    `OTG_PHY_PARAMETERS`，否则按模式查 `OTG_ULPI_MODES` / `OTG_EMBEDDED_HS_MODES`，其余为内置
+    全速 PHY。高速 PHY 默认以高速枚举，speed 为 *_HIGH_IN_FULL 或 *_FULL 时以全速枚举。
+    The parameters are the global ones of the instance and those of its device-mode profile.
+    The .ioc file lists only parameters that differ from their defaults; in CubeMX dma_enable
+    and vbus_sensing_enable default to DISABLE. The PHY comes from `OTG_PHY_PARAMETERS` in
+    `stm32_db_facts`, otherwise from `OTG_ULPI_MODES` / `OTG_EMBEDDED_HS_MODES` on HS controllers;
+    anything else uses the embedded full-speed PHY. A high-speed PHY enumerates at high speed by
+    default and at full speed when speed is *_HIGH_IN_FULL or *_FULL.
+    """
+    profiles = config.get("profiles") or {}
+    active_mode = str(config.get("ActiveMode") or "").strip()
+    ip_params = [str(item) for item in (config.get("IPParameters") or []) if item]
+    params: dict = {}
+    if ip_params:
+        for item in ip_params:
+            if "-" in item:
+                param, prof_name = item.split("-", 1)
+                prof = profiles.get(prof_name)
+                if isinstance(prof, dict) and param in prof:
+                    params[param] = prof[param]
+            elif item in config and item != "profiles":
+                params[item] = config[item]
+    else:
+        params = {key: value for key, value in config.items() if key != "profiles"}
+        matched_profile = None
+        if active_mode:
+            if isinstance(profiles.get(active_mode), dict):
+                matched_profile = profiles[active_mode]
+            else:
+                matched_profile = next(
+                    (
+                        profile
+                        for profile in profiles.values()
+                        if str(profile.get("VirtualMode", "")) == active_mode
+                    ),
+                    None,
+                )
+        if matched_profile is not None:
+            params.update(matched_profile)
+    mode = active_mode or str(params.get("VirtualMode", ""))
+    phy = OTG_PHY_PARAMETERS.get(str(params.get("phy_itface", "")))
+    if phy is None:
+        phy = "EMBEDDED_FS"
+        if name.endswith("_HS") and mode in OTG_ULPI_MODES:
+            phy = "ULPI"
+        elif name.endswith("_HS") and mode in OTG_EMBEDDED_HS_MODES:
+            phy = "EMBEDDED_HS"
+    speed = str(params.get("speed", ""))
+    return {
+        "phy": phy,
+        "dma": params.get("dma_enable") == "ENABLE",
+        "vbus_sensing": params.get("vbus_sensing_enable") == "ENABLE",
+        "high_speed": phy != "EMBEDDED_FS" and not speed.endswith("FULL"),
+    }
+
+
+def _warn_missing_cubemx_handler(name: str, irq: str, dispatch: str) -> None:
+    """用户在 CubeMX 取消 Generate IRQ handler 时提示用户自行提供强符号转发函数。
+    Warn the user to define a strong IRQHandler forwarding to Dispatch when Generate IRQ
+    handler is unticked in CubeMX.
+    """
+    handler = irq[: -len("_IRQn")] + "_IRQHandler"
+    logging.warning(
+        tr(
+            f"{name}: {irq} has Generate IRQ handler unticked in STM32CubeMX; provide "
+            f'`extern "C" void {handler}(void) {{ {dispatch} }}` in user code',
+            f"{name}：STM32CubeMX 中取消了 {irq} 的 Generate IRQ handler；请在用户代码中自行"
+            f'提供 `extern "C" void {handler}(void) {{ {dispatch} }}`',
+        )
+    )
+
+
+def _check_otg_vectors(name: str, config: dict, family: str = "", instance: str = "") -> None:
+    """校验 OTG 实例在 STM32CubeMX NVIC 中的主中断与副中断配置。
+    Validate the STM32CubeMX NVIC configuration of an OTG instance's main and secondary IRQs.
+
+    默认保持 CubeMX 生成 <实例>_IRQHandler() 即可：LibXR 在链接时通过 --wrap=HAL_PCD_Init 与
+    --wrap=HAL_PCD_IRQHandler 接管初始化和中断。主中断缺失或未开启、启用了 *_WKUP_IRQn、或启
+    用了取消 Generate IRQ handler 的副中断时报错；主中断取消 Generate IRQ handler 时警告。
+    CubeMX can leave <instance>_IRQHandler() generated: LibXR wraps HAL_PCD_Init and
+    HAL_PCD_IRQHandler at link time. Raise when the main IRQ is missing/disabled, any *_WKUP_IRQn
+    is enabled, or an enabled secondary IRQ disables Generate IRQ handler; warn when the main
+    IRQ disables Generate IRQ handler.
+    """
+    vectors = config.get("Vectors")
+    if not vectors and not config.get("CodeGenRecorded"):
+        return
+    if name.startswith("USB_OTG_"):
+        stem = name[len("USB_") :]
+        if family.upper() in OTG_MAIN_IRQ_PREFIX_FAMILIES or (
+            vectors and f"USB_{stem}_IRQn" in vectors
+        ):
+            main_irq = f"USB_{stem}_IRQn"
+        else:
+            main_irq = f"{stem}_IRQn"
+    else:
+        main_irq = f"{name}_IRQn"
+    main = dict(vectors[main_irq]) if (vectors and main_irq in vectors) else None
+    if not main or not main.get("Enabled"):
+        raise LibXRConfigError(
+            tr(
+                f"{name}: {main_irq} is not enabled; enable it in STM32CubeMX NVIC",
+                f"{name}：没有开启 {main_irq}；请在 STM32CubeMX 的 NVIC 中开启",
+            )
+        )
+    if not main.get("Handler"):
+        _warn_missing_cubemx_handler(name, main_irq, f"LibXR::STM32USBOtgDevice::Dispatch({name});")
+    if not vectors:
+        return
+    for irq in sorted(vectors):
+        if irq == main_irq:
+            continue
+        sub = dict(vectors[irq])
+        if not sub.get("Enabled"):
+            continue
+        if irq.endswith("_WKUP_IRQn") or not sub.get("Handler"):
+            raise LibXRConfigError(
+                tr(
+                    f"{name}: {irq} must be disabled in STM32CubeMX NVIC",
+                    f"{name}：请在 STM32CubeMX 的 NVIC 中关闭 {irq}",
+                )
+            )
 
 
 def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfigError:
     """设置 key 的值 value 无效时的错误；信息写出 libxr_config_origin、key、value 和应有的值。
-    The error for the invalid value of the setting key; the message names libxr_config_origin,
-    key, value and what the value must be.
+    The error for the invalid value of the setting key; the message names
+    libxr_config_origin, key, value and what the value must be.
     """
     return LibXRConfigError(
         tr(
@@ -948,7 +1183,7 @@ def _invalid_setting(key: str, value, english: str, chinese: str) -> LibXRConfig
     )
 
 
-def _settings(*keys: str) -> dict:
+def _settings(*keys: str, settings_store: dict | None = None) -> dict:
     """libxr_settings 中按 keys 逐层找到的设置段；缺少的段和空值（YAML 中只写了键）改为空映射。
     The settings section reached through keys in libxr_settings, level by level; a missing
     section or an empty value (only the key written in YAML) becomes an empty mapping.
@@ -957,7 +1192,7 @@ def _settings(*keys: str) -> dict:
         LibXRConfigError: 路径上的某个值不是映射；信息中写出到它为止的键。
             A value on the way is not a mapping; the message names the keys up to it.
     """
-    section = libxr_settings
+    section = libxr_settings if settings_store is None else settings_store
     for depth, key in enumerate(keys):
         value = section.get(key)
         if value is None:
@@ -1055,34 +1290,30 @@ def _number(key: str, value) -> float | int:
     raise _invalid_setting(key, value, "a number", "数字")
 
 
-# CubeMX 的这些中间件自己使用 USB 外设的句柄，与 LibXR 的 USB 设备不能同时使用。
-# These CubeMX middlewares use the handle of the USB peripheral themselves and cannot be used
-# together with the LibXR USB device.
-_USB_MIDDLEWARE = ("USB_DEVICE", "USB_HOST", "USBX")
-# USB 段中不是 USB 外设实例的名字：CubeMX 的中间件和 USB PD（USBPD），不生成 USB 设备也不警告。
-# The names in the USB section that are not USB peripheral instances: the CubeMX middleware and
-# USB PD (USBPD); they get no USB device and no warning.
-_NOT_USB_DEVICES = (*_USB_MIDDLEWARE, "USBPD")
+def _default_usb_enables(peripherals: dict, settings_store: dict | None = None) -> None:
+    """为 libxr_config 中还没有 enable 的 USB 实例写入默认值，并检查中间件冲突。
+    Write the default enable of the USB instances that have none in libxr_config and check
+    middleware conflicts.
 
-
-def _default_usb_enables(peripherals: dict) -> None:
-    """为 libxr_config 中还没有 enable 的 USB 实例写入默认值。
-    Write the default enable of the USB instances that have none in libxr_config.
-
-    CubeMX 中不是主机模式的 USB 实例默认启用；工程启用了 CubeMX 的 USB 中间件时都不启用，并记录
-    一条说明。既不是 _USB_INSTANCES 中的实例、也不是中间件（_NOT_USB_DEVICES）的名字记录一条警告，
-    这样的实例不生成对象。
+    CubeMX 中不是主机模式的 USB 实例默认启用；工程启用了 CubeMX 的 USB 设备中间件时都不启用，
+    并记录一条说明；若用户在启用设备中间件的同时显式设 enable: true 则报错。既不是 _USB_INSTANCES
+    中的实例、也不是中间件（is_usb_middleware_ip()）的名字记录一条警告，这样的实例不生成对象。
     A USB instance that is not in host mode in CubeMX is enabled by default; when the project
-    enables a CubeMX USB middleware, none is, and a notice says why. A name that is neither an
-    instance of _USB_INSTANCES nor a middleware (_NOT_USB_DEVICES) is warned about; no object is
+    enables a CubeMX USB device middleware, none is, and a notice says why (or setting
+    enable: true explicitly raises LibXRConfigError). A name that is neither an instance of
+    _USB_INSTANCES nor a middleware (is_usb_middleware_ip()) is warned about; no object is
     generated for it.
     """
     usb = peripherals.get("USB", {})
-    middleware = sorted(name for name in usb if name.upper() in _USB_MIDDLEWARE)
+    device_middleware = sorted(
+        name
+        for name, cfg in usb.items()
+        if is_usb_device_middleware(name) and cfg.get("Role") != "Host"
+    )
     for instance, config in usb.items():
         name = _USB_INSTANCES.get(instance.upper())
         if name is None:
-            if instance.upper() not in _NOT_USB_DEVICES:
+            if not is_usb_middleware_ip(instance):
                 known = ", ".join(_USB_INSTANCES)
                 logging.warning(
                     tr(
@@ -1093,22 +1324,196 @@ def _default_usb_enables(peripherals: dict) -> None:
                     )
                 )
             continue
-        settings = _settings("USB", name.lower())
+        settings = _settings("USB", name.lower(), settings_store=settings_store)
         if "enable" in settings:
+            if (
+                _flag(f"USB.{name.lower()}.enable", settings["enable"])
+                and device_middleware
+                and config.get("Role") != "Host"
+            ):
+                raise LibXRConfigError(
+                    tr(
+                        f"{libxr_config_origin}: USB.{name.lower()}.enable is true, but CubeMX "
+                        f"USB middleware {', '.join(device_middleware)} is enabled and conflicts "
+                        "with LibXR's --wrap=HAL_PCD_Init USB device runtime; disable the CubeMX "
+                        "USB middleware",
+                        f"{libxr_config_origin}：USB.{name.lower()}.enable 为 true，但工程同时"
+                        f"启用了 CubeMX 的 USB 中间件 {'、'.join(device_middleware)}，与 LibXR "
+                        "通过 --wrap=HAL_PCD_Init 接管 USB 设备冲突；请在 CubeMX 关闭该 USB "
+                        "中间件",
+                    )
+                )
             continue
-        settings["enable"] = not middleware and config.get("Role") != "Host"
-        if middleware:
+        settings["enable"] = not device_middleware and config.get("Role") != "Host"
+        if device_middleware and config.get("Role") != "Host":
             logging.info(
                 tr(
                     f"USB.{name.lower()}.enable defaults to false: the CubeMX middleware "
-                    f"{', '.join(middleware)} uses the USB peripheral",
+                    f"{', '.join(device_middleware)} uses the USB peripheral",
                     f"USB.{name.lower()}.enable 默认为 false：CubeMX 的中间件 "
-                    f"{'、'.join(middleware)} 使用了这个 USB 外设",
+                    f"{'、'.join(device_middleware)} 使用了这个 USB 外设",
                 )
             )
 
 
-def _usb_settings(instance: str) -> tuple[str, dict] | None:
+def validate_user_settings(user_settings: dict) -> None:
+    """用默认配置骨架校验用户 YAML 顶层各设置段的类型（如禁止 `USB: []`）。
+    Validate user configuration section types against DEFAULT_SETTINGS (rejecting invalid
+    sections such as `USB: []`).
+    """
+    _deep_merge(copy.deepcopy(DEFAULT_SETTINGS), copy.deepcopy(user_settings))
+
+
+def generatable_usb_cdc_names(data: dict, *, user_settings: dict | None = None) -> set[str]:
+    """用生成器的完整 USB 校验规则计算当前配置实际可生成的 CDC 串口名（如 usb_otg_fs_cdc）。
+    Return the CDC serial names (for example usb_otg_fs_cdc) that can actually be generated
+    for data and user_settings using the generator's full validation pipeline, without mutating
+    module state.
+    """
+    peripherals = copy.deepcopy(data.get("Peripherals") or {})
+    mcu_cfg = data.get("Mcu") or {}
+    family = str(mcu_cfg.get("Family") or "")
+    mcu = str(mcu_cfg.get("Type") or mcu_cfg.get("Name") or "")
+    has_can = bool(peripherals.get("CAN"))
+
+    local_settings = copy.deepcopy(DEFAULT_SETTINGS)
+    names: set[str] = set()
+    try:
+        if user_settings is not None:
+            _deep_merge(local_settings, copy.deepcopy(user_settings))
+        _default_usb_enables(peripherals, settings_store=local_settings)
+        for instance, config in (peripherals.get("USB") or {}).items():
+            usb = _usb_settings(instance, settings_store=local_settings)
+            if usb is None:
+                continue
+            name, inst_cfg = usb
+            if not _flag(f"USB.{name.lower()}.enable", inst_cfg.get("enable", False)):
+                continue
+            if _pcd_handle(instance, config or {}) is None:
+                continue
+            cdcs = _cdc_items(inst_cfg)
+            ep0_sz = _integer("ep0_packet_size", inst_cfg["ep0_packet_size"])
+            if _is_otg_instance(name):
+                _check_otg_vectors(name, config or {}, family, instance)
+                hardware = _otg_hardware(name, config or {})
+                ep0_sz = _settle_otg_ep0(name, inst_cfg, hardware)
+                _settle_otg_fifos(name, inst_cfg, len(cdcs), hardware, ep0_sz, family, mcu)
+            else:
+                _check_fsdev_vectors(name, config or {}, family, mcu, instance)
+                tx_buf_sz = _integer("tx_buffer_size", inst_cfg["tx_buffer_size"], 0)
+                rx_buf_sz = _integer("rx_buffer_size", inst_cfg["rx_buffer_size"], 0)
+                _check_fsdev_pma(
+                    name,
+                    len(cdcs),
+                    ep0_sz,
+                    tx_buf_sz,
+                    rx_buf_sz,
+                    family,
+                    mcu,
+                    has_can,
+                )
+            inst_lower = name.lower()
+            names.update(
+                f"{inst_lower}_cdc" + (str(index + 1) if index else "")
+                for index in range(len(cdcs))
+            )
+    except (LibXRConfigError, ValueError, TypeError):
+        return set()
+    return names
+
+
+def _fsdev_irq_lines(
+    name: str, config: dict, vectors: dict | None, family: str, mcu: str
+) -> tuple[str, ...]:
+    """查 `stm32_db_facts` 窄事实表（型号特例、重映射、系列默认、已记录向量回退）选择 FSDEV / DRD
+    使用的 NVIC 中断线（主线在前）。
+    Select NVIC IRQ lines (primary first) used by FSDEV or DRD from `stm32_db_facts` (part
+    overrides, remap overrides, family defaults, and recorded vector fallback).
+    """
+    fam = family.upper()
+    cpn = mcu.upper()
+    override_irqs = fsdev_part_override_irqs(cpn)
+    if override_irqs is not None:
+        return override_irqs
+    if fam in FSDEV_IRQ_REMAP_OVERRIDES:
+        remap_lines = FSDEV_IRQ_REMAP_OVERRIDES[fam]
+        default_primary = FSDEV_IRQ_BY_FAMILY.get(fam, ("",))[0]
+        if config.get("UsbItRemap") or (
+            not config.get("CodeGenRecorded")
+            and vectors
+            and remap_lines[0] in vectors
+            and default_primary not in vectors
+        ):
+            return remap_lines
+    if fam in FSDEV_IRQ_BY_FAMILY:
+        default_lines = FSDEV_IRQ_BY_FAMILY[fam]
+        if vectors and fam not in FSDEV_IRQ_REMAP_OVERRIDES:
+            for prefix in sorted(FSDEV_IRQ_PART_OVERRIDES, key=lambda p: (-len(p), p)):
+                override_lines = FSDEV_IRQ_PART_OVERRIDES[prefix]
+                if (
+                    prefix.startswith(fam)
+                    and override_lines[0] in vectors
+                    and default_lines[0] not in vectors
+                ):
+                    return override_lines
+        return default_lines
+    if name == "USB_DRD_FS" or config.get("PCDHandle") == "hpcd_USB_DRD_FS":
+        return ("USB_DRD_FS_IRQn",)
+    if vectors:
+        for lines in FSDEV_IRQ_FALLBACK_ORDER:
+            if lines[0] in vectors:
+                return lines
+    return ()
+
+
+def _check_fsdev_vectors(
+    name: str, config: dict, family: str = "", mcu: str = "", instance: str = ""
+) -> None:
+    """校验 FSDEV/DRD 实例在 STM32CubeMX NVIC 中的中断线、唤醒中断与初始化调用设置。
+    Validate NVIC IRQ lines (both LP and HP on dual-line MCUs), wakeup IRQs, and init-call
+    settings for an FSDEV or DRD instance.
+    """
+    vectors = config.get("Vectors")
+    if not vectors and not config.get("CodeGenRecorded"):
+        return
+    if vectors:
+        for irq in FSDEV_WAKEUP_IRQS:
+            if vectors.get(irq, {}).get("Enabled"):
+                raise LibXRConfigError(
+                    tr(
+                        f"{name}: {irq} must be disabled in STM32CubeMX NVIC",
+                        f"{name}：请在 STM32CubeMX 的 NVIC 中关闭 {irq}",
+                    )
+                )
+    irq_lines = _fsdev_irq_lines(name, config, vectors, family, mcu)
+    for irq in irq_lines:
+        entry = dict(vectors[irq]) if (vectors and irq in vectors) else None
+        if not entry or not entry.get("Enabled"):
+            raise LibXRConfigError(
+                tr(
+                    f"{name}: {irq} is not enabled; enable it in STM32CubeMX NVIC",
+                    f"{name}：没有开启 {irq}；请在 STM32CubeMX 的 NVIC 中开启",
+                )
+            )
+        if not entry.get("Handler"):
+            _warn_missing_cubemx_handler(name, irq, "LibXR::STM32USBDeviceDevFs::Dispatch();")
+    if (
+        family.upper() in ("STM32F1", "STM32F3")
+        and config.get("CodeGenRecorded")
+        and not config.get("InitCalled", True)
+    ):
+        function = f"MX_{instance or name}_PCD_Init"
+        logging.warning(
+            tr(
+                f"{name}: {family.upper()} FSDEV relies on {function}() to record the handle "
+                "for soft-disconnect callbacks; keep Do Not Generate Function Call unticked",
+                f"{name}：{family.upper()} FSDEV 依赖 {function}() 记录硬件句柄以支持软断开回"
+                "调，请勿勾选 Do Not Generate Function Call",
+            )
+        )
+
+
+def _usb_settings(instance: str, settings_store: dict | None = None) -> tuple[str, dict] | None:
     """USB 实例的规范名和它在 libxr_settings["USB"] 中的设置；其他实例名（如 USB_DEVICE 中间件）
     为 None。
     The normalized name of a USB instance and its settings in libxr_settings["USB"]; None for
@@ -1122,7 +1527,8 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     https://github.com/openmoko/openmoko-usb-oui/commit/27f3846d77e0d0d10271b809b831f70040c6197a）。
     旧版的 cdc_tx_fifo_size、cdc_rx_fifo_size 和 cdc_queue_size 转换为 cdc 的一项，并在原来的位置
     写回。ep0_packet_size 不是 8、16、32、64 时给出警告并改为 8；其余大小必须是正整数，vid、pid、
-    bcd 必须在 0 到 0xFFFF 之间。
+    bcd 必须在 0 到 0xFFFF 之间，bcd 的每一位十六进制数字必须在 0 到 9 之间（否则警告并改用
+    0x0100）。
     _default_usb_enables() writes the default enable first; when it is still missing it is
     false, and a disabled instance gets no other setting. An enabled instance gets its missing
     settings in a fixed order: packet size, buffer and FIFO sizes, dma_section, the cdc list (one
@@ -1132,8 +1538,9 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     allocation of 1d50:6199). The earlier cdc_tx_fifo_size, cdc_rx_fifo_size and
     cdc_queue_size become one item of cdc, written back where they were. An ep0_packet_size
     other than 8, 16, 32 or 64 is warned about and becomes 8; the other sizes must be positive
-    integers, vid, pid and bcd must lie between 0 and 0xFFFF, and dma_section and the
-    descriptor strings must be strings.
+    integers, vid, pid and bcd must lie between 0 and 0xFFFF, bcd must be valid BCD with each
+    hex digit in 0..9 (otherwise a warning is logged and it becomes 0x0100), and dma_section
+    and the descriptor strings must be strings.
 
     Raises:
         LibXRConfigError: 实例的设置不是映射或 enable 不是布尔值；已启用的实例设置了 cdc_count
@@ -1150,7 +1557,7 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     if name is None:
         return None
     prefix = f"USB.{name.lower()}"
-    cfg = _settings("USB", name.lower())
+    cfg = _settings("USB", name.lower(), settings_store=settings_store)
     if not _flag(f"{prefix}.enable", cfg.setdefault("enable", False)):
         return name, cfg
     if "cdc_count" in cfg:
@@ -1165,7 +1572,7 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
     _convert_legacy_cdc(prefix, cfg)
     try:
         ep0 = _integer("ep0_packet_size", cfg.get("ep0_packet_size", 8))
-    except ValueError:
+    except (ValueError, LibXRConfigError):
         ep0 = None
     if ep0 in (8, 16, 32, 64):
         cfg.setdefault("ep0_packet_size", ep0)
@@ -1179,7 +1586,8 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
             )
         )
         cfg["ep0_packet_size"] = 8
-    is_otg = name.startswith("USB_OTG_")
+    is_otg = _is_otg_instance(name)
+    rx_fifo_defaulted = "rx_fifo_size" not in cfg
     defaults = {
         "tx_buffer_size": 128,
         "rx_buffer_size": 128,
@@ -1203,12 +1611,30 @@ def _usb_settings(instance: str) -> tuple[str, dict] | None:
         "tx_fifo_size",
     ):
         _integer(f"{prefix}.{key}", cfg[key])
-    _check_cdc(prefix, cfg, is_otg)
-    for key in ("vid", "pid", "bcd"):
+    _check_cdc(prefix, cfg, is_otg, rx_fifo_defaulted)
+    for key in ("vid", "pid"):
         _integer(f"{prefix}.{key}", cfg[key], 0, 0xFFFF)
+    bcd = _integer(f"{prefix}.bcd", cfg["bcd"], 0, 0xFFFF)
+    if not _is_valid_bcd(bcd):
+        logging.warning(
+            tr(
+                f"USB {name.lower()}: bcd 0x{bcd:04X} is not valid BCD (each hex digit must be "
+                "0-9); using 0x0100",
+                f"USB {name.lower()}：bcd 0x{bcd:04X} 不是有效的 BCD 编码（每一位十六进制数字必须在 "
+                "0 到 9 之间），改用 0x0100",
+            )
+        )
+        cfg["bcd"] = 0x0100
     for key in ("dma_section", "manufacturer", "product", "serial"):
         cfg[key] = _text(f"{prefix}.{key}", cfg[key])
     return name, cfg
+
+
+def _is_valid_bcd(value: int) -> bool:
+    """返回值是否为 4 位十六进制 BCD 编码（每个半字节 0 到 9）。
+    Return whether value is valid 4-digit Binary-Coded Decimal (every nibble 0 to 9).
+    """
+    return all(((value >> shift) & 0xF) <= 9 for shift in (0, 4, 8, 12))
 
 
 # 一路 CDC 的设置及默认值：发送和接收队列的容量，以及发送请求队列的容量。
@@ -1222,9 +1648,27 @@ _LEGACY_CDC_KEYS = {
     "cdc_rx_fifo_size": "rx_fifo_size",
     "cdc_queue_size": "queue_size",
 }
-# 端点号 EP1 到 EP15 最多容纳的 CDC 路数：每路占两个 IN 端点号。
-# The most CDCs the endpoint numbers EP1 to EP15 hold: each takes two IN endpoint numbers.
+# OTG 端点号 EP1 到 EP15 最多容纳的 CDC 路数：每路占两个 IN 端点号。
+# The most CDCs the OTG endpoint numbers EP1 to EP15 hold: each takes two IN endpoint numbers.
 _MAX_CDC = 7
+# FSDEV/DRD（MAX_EPS = 8，EP0..EP7）最多容纳的 CDC 路数：每路占两个 IN 端点号（EP1..EP6）。
+# The most CDCs FSDEV/DRD (MAX_EPS = 8, EP0..EP7) holds: each takes two IN endpoints (EP1..EP6).
+_MAX_CDC_FSDEV = 3
+# DWC2 OTG 控制器的 DIEPTXF0.TX0FD / DIEPTXFx.INEPTXFD 最小深度为 16 个 32 位字（64 字节）。
+# DWC2 OTG DIEPTXF0.TX0FD / DIEPTXFx.INEPTXFD minimum depth is 16 32-bit words (64 bytes).
+_OTG_MIN_TX_FIFO = 64
+
+
+def _otg_min_rx_fifo(cdc_count: int, high_speed: bool = False) -> int:
+    """DWC2 OTG 共享接收 FIFO 所需的最小字节数（4 字节对齐）：须容纳 DWC2 状态字开销加至少一个
+    最大包，以及为 EP0 和每路 CDC 的 OUT 端点各计 64 字节。
+    Minimum DWC2 OTG shared RX FIFO bytes (4-byte aligned): covers DWC2 status overhead plus
+    one largest packet (512 at high speed, 64 at full speed), and 64 bytes per OUT endpoint.
+    """
+    out_eps = cdc_count + 1
+    rx_overhead = (15 + 2 * out_eps) * 4
+    min_packet = 512 if high_speed else 64
+    return max(64 * out_eps, ((min_packet + rx_overhead + 3) // 4) * 4)
 
 
 def _convert_legacy_cdc(prefix: str, cfg: dict) -> None:
@@ -1269,7 +1713,7 @@ def _convert_legacy_cdc(prefix: str, cfg: dict) -> None:
     )
 
 
-def _check_cdc(prefix: str, cfg: dict, is_otg: bool) -> None:
+def _check_cdc(prefix: str, cfg: dict, is_otg: bool, rx_fifo_defaulted: bool = False) -> None:
     """检查 cdc 列表并给每项补上默认值：非空列表，每项是映射，各值是正整数。
     Check the cdc list and give each item its defaults: a non-empty list whose items are
     mappings with positive integer values.
@@ -1278,15 +1722,16 @@ def _check_cdc(prefix: str, cfg: dict, is_otg: bool) -> None:
     The optional interface is a string and gets no default.
 
     CDC 的路数不得超过端点号 EP1 到 EP15 能容纳的路数；OTG 设备的接收 FIFO 为 EP0 和每路 CDC 的
-    OUT 端点各留 64 字节。
+    OUT 端点各留 64 字节（加上 DWC2 状态字开销），未显式配置 rx_fifo_size 时自动提升到所需下限。
     The number of CDCs may not exceed what the endpoint numbers EP1 to EP15 hold; the receive
-    FIFO of an OTG device keeps 64 bytes for EP0 and for the OUT endpoint of each CDC.
+    FIFO of an OTG device keeps 64 bytes for EP0 and each CDC OUT endpoint plus DWC2 status
+    overhead, automatically raising a defaulted rx_fifo_size to the required minimum.
 
     Raises:
-        LibXRConfigError: cdc 不是非空列表、某项不是映射或某个值无效，路数过多，或 OTG 设备的
-            rx_fifo_size 太小。
+        LibXRConfigError: cdc 不是非空列表、某项不是映射或某个值无效，路数过多，或显式配置的
+            OTG rx_fifo_size 太小。
             cdc is not a non-empty list, an item is not a mapping or a value is invalid, there
-            are too many CDCs, or the rx_fifo_size of an OTG device is too small.
+            are too many CDCs, or an explicitly configured OTG rx_fifo_size is too small.
     """
     cdc = cfg["cdc"]
     key = f"{prefix}.cdc"
@@ -1301,26 +1746,31 @@ def _check_cdc(prefix: str, cfg: dict, is_otg: bool) -> None:
             _integer(f"{key}[{index}].{name}", item.setdefault(name, default))
         if "interface" in item:
             item["interface"] = _text(f"{key}[{index}].interface", item["interface"])
-    if len(cdc) > _MAX_CDC:
+    max_cdc = _MAX_CDC if is_otg else _MAX_CDC_FSDEV
+    if len(cdc) > max_cdc:
         raise LibXRConfigError(
             tr(
                 f"{libxr_config_origin}: {key} lists {len(cdc)} CDCs, but the endpoint numbers "
-                f"hold {_MAX_CDC}",
-                f"{libxr_config_origin}：{key} 列出了 {len(cdc)} 路 CDC，端点号最多容纳 {_MAX_CDC} 路",
+                f"hold {max_cdc}",
+                f"{libxr_config_origin}：{key} 列出了 {len(cdc)} 路 CDC，端点号最多容纳 {max_cdc} 路",
             )
         )
-    needed = 64 * (len(cdc) + 1)
-    if is_otg and _integer(f"{prefix}.rx_fifo_size", cfg["rx_fifo_size"]) < needed:
-        raise LibXRConfigError(
-            tr(
-                f"{libxr_config_origin}: {prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} is too "
-                f"small for {len(cdc)} CDCs; the receive FIFO needs 64 bytes for EP0 and for the "
-                f"OUT endpoint of each CDC, {needed} in all",
-                f"{libxr_config_origin}：{prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} 容不下 "
-                f"{len(cdc)} 路 CDC；接收 FIFO 为 EP0 和每路 CDC 的 OUT 端点各需要 64 字节，"
-                f"共 {needed}",
-            )
-        )
+    if is_otg:
+        needed = _otg_min_rx_fifo(len(cdc), False)
+        rx_fifo = _integer(f"{prefix}.rx_fifo_size", cfg["rx_fifo_size"])
+        if rx_fifo < needed:
+            if rx_fifo_defaulted:
+                cfg["rx_fifo_size"] = needed
+            else:
+                raise LibXRConfigError(
+                    tr(
+                        f"{libxr_config_origin}: {prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} is "
+                        f"too small for {len(cdc)} CDCs; the receive FIFO needs {needed} bytes in "
+                        "all",
+                        f"{libxr_config_origin}：{prefix}.rx_fifo_size {cfg['rx_fifo_size']!r} 容不下 "
+                        f"{len(cdc)} 路 CDC；接收 FIFO 至少需要 {needed} 字节",
+                    )
+                )
 
 
 # 有 L1 数据 cache 的 STM32 系列：Cortex-M7（F7、H7、H7RS）和 Cortex-M55（N6）。这些系列的 CMSIS
@@ -1353,6 +1803,8 @@ _NO_DCACHE_FAMILIES = frozenset(
         "STM32WB0",
         "STM32WBA",
         "STM32WL",
+        "STM32WL3",
+        "STM32WL4",
     }
 )
 # Cortex-M7 和 Cortex-M55 的数据 cache 行固定为 32 字节（CMSIS 的 __SCB_DCACHE_LINE_SIZE）。
@@ -1433,9 +1885,11 @@ def _mcu_label(project_data: dict) -> str:
 
 @dataclass(frozen=True)
 class DmaBuffer:
-    """一个 DMA 缓冲区：名字、元素类型、驱动使用的元素数、所在段和实际存储的元素数。
-    One DMA buffer: its name, element type, the number of elements the driver uses, its section
-    and the number of elements actually stored.
+    """一个 DMA 缓冲区：名字、元素类型、驱动使用的元素数、所在段、实际存储的元素数和驱动要求的
+    最小对齐字节数（0 表示没有要求）。
+    One DMA buffer: its name, element type, the number of elements the driver uses, its section,
+    the number of elements actually stored and the minimum alignment in bytes the driver needs
+    (0 for none).
 
     有数据 cache 时存储的元素数向上取整到 cache 行的整数倍，使缓冲区两端不与其他数据共用
     cache 行；驱动使用的元素数不变。
@@ -1449,6 +1903,7 @@ class DmaBuffer:
     count: int
     section: str
     stored: int
+    alignment: int = 0
 
     def argument(self) -> "str | Braces":
         """传给驱动的参数：存储的元素数与驱动使用的相同时为缓冲区名，否则为 {名字, 字节数}。
@@ -1476,6 +1931,31 @@ def _spi_uses_dma(config: dict) -> bool:
     return all(config.get(f"DMA_{direction}") == "ENABLE" for direction in ("RX", "TX"))
 
 
+def _i2c_uses_dma(config: dict) -> bool:
+    """I2C 实例的配置 config 中至少一个方向开启了 DMA 时为 True；两个方向都未开启时只走中断。
+    True when the configuration config of an I2C instance enables DMA in at least one
+    direction; when neither direction enables DMA, STM32I2C uses interrupt mode only.
+    """
+    return any(config.get(f"DMA_{direction}") == "ENABLE" for direction in ("RX", "TX"))
+
+
+def _warn_deprecated_i2c_dma_min_size(name: str) -> None:
+    """提示 libxr_config.yaml 中残留的 I2C.<name>.dma_enable_min_size 已失效并被忽略。
+    Warn that a legacy I2C.<name>.dma_enable_min_size setting in libxr_config.yaml is
+    deprecated and ignored.
+    """
+    logging.warning(
+        tr(
+            f"libxr_config.yaml: I2C.{name}.dma_enable_min_size is deprecated and ignored; "
+            "the configurable DMA size threshold has been removed and each I2C driver "
+            "selects its own transfer path. Remove this key from libxr_config.yaml",
+            f"libxr_config.yaml：I2C.{name}.dma_enable_min_size 已弃用并被忽略；"
+            "已移除可配置的 DMA 长度阈值，传输路径由各 I2C 驱动按自身规则选择，可从 "
+            "libxr_config.yaml 中删除该键",
+        )
+    )
+
+
 def dma_argument(name: str) -> "str | Braces":
     """名为 name 的 DMA 缓冲区传给驱动的参数；该缓冲区没有登记时直接用名字。
     The argument that passes the DMA buffer name to a driver; the name itself when no such
@@ -1485,25 +1965,300 @@ def dma_argument(name: str) -> "str | Braces":
     return buffer.argument() if buffer else name
 
 
-def _usb_buffer_plan(is_otg: bool, cdc_count: int, ep0: int, tx: int, rx: int) -> list:
+# LibXR 端点槽的对齐：32 位 MCU 上的 HW_CACHE_LINE_SIZE。端点缓冲区的地址和长度都必须是它的
+# 整数倍，与 MCU 有没有数据 cache 无关。
+# The alignment of LibXR endpoint slots: HW_CACHE_LINE_SIZE on a 32-bit MCU. The address and
+# length of an endpoint buffer must both be multiples of it, whether or not the MCU has a data
+# cache.
+_USB_SLOT_ALIGN = 32
+# OTG 驱动在 DMA 模式下 EP0 OUT 使用的缓冲区字节数（容一个 EP0 最大包或 3 个背靠背 SETUP）。
+# The bytes of the buffer the OTG driver uses for EP0 OUT in DMA mode (one EP0 packet of the
+# largest size, or three back-to-back SETUP packets).
+_USB_EP0_DMA_SIZE = 64
+
+
+def _usb_slots(count: int, size: int) -> int:
+    """count 个槽、每槽至少 size 字节时端点缓冲区的字节数；每槽向上取整到 _USB_SLOT_ALIGN。
+    The bytes of an endpoint buffer with count slots of at least size bytes each; each slot is
+    rounded up to _USB_SLOT_ALIGN.
+    """
+    return count * (-(-size // _USB_SLOT_ALIGN) * _USB_SLOT_ALIGN)
+
+
+def _usb_data_buffer(size: int, high_speed: bool) -> int:
+    """数据端点缓冲区的字节数：两个槽，每槽取 size 的一半，按 _USB_SLOT_ALIGN 取整；高速时每槽
+    至少 512（高速批量包只能是 512）。全速时 CDC 取槽放得下的最大合法包长：每槽 32 字节为 32，
+    64 字节及以上为 64。
+    The bytes of a data endpoint buffer: two slots of half of size each, rounded to
+    _USB_SLOT_ALIGN; at high speed each slot is at least 512 (a high-speed bulk packet is 512
+    only). At full speed CDC takes the largest legal packet the slot holds: 32 for a 32-byte
+    slot, 64 from 64 bytes up.
+    """
+    return _usb_slots(2, max(-(-size // 2), 512 if high_speed else _USB_SLOT_ALIGN))
+
+
+def _usb_buffer_plan(
+    cdc_count: int,
+    ep0: int,
+    tx: int,
+    rx: int,
+    high_speed: bool = False,
+    ep0_dma: bool = False,
+    is_otg: bool = True,
+) -> list:
     """USB 设备的端点缓冲区：(名字后缀, 字节数) 的列表。
     The endpoint buffers of a USB device: a list of (name suffix, bytes).
 
     CDC 按顺序分配端点：第 i 个 CDC（从 0 起）的数据 IN 端点为 EP(2i+1)，通知端点为 EP(2i+2)；
-    OTG 的数据 OUT 端点为 EP(i+1)，IN 和 OUT 的端点号各自编号；FSDEV 的数据 OUT 与数据 IN
-    使用同一个端点号。通知端点的缓冲区为 16 字节。
-    CDCs take endpoints in order: the data IN endpoint of CDC i (from 0) is EP(2i+1) and its
-    notification endpoint EP(2i+2); on OTG the data OUT endpoint is EP(i+1), IN and OUT
-    endpoints being numbered separately, while FSDEV uses one endpoint number for data OUT and
-    data IN. The notification buffer is 16 bytes.
+    OTG 的数据 OUT 端点为 EP(i+1)，FSDEV/DRD 的数据 OUT 与数据 IN 同号，为 EP(2i+1)。
+    CDCs take endpoints in order: the data IN endpoint of CDC i (from 0) is EP(2i+1), its
+    notification endpoint EP(2i+2), and its data OUT endpoint EP(i+1) on OTG or EP(2i+1) on
+    FSDEV/DRD (sharing the data IN endpoint number).
+
+    LibXR 把 EP0 的缓冲区当作一个槽，其余端点的缓冲区平分为两个槽，每个槽按 _USB_SLOT_ALIGN
+    对齐；端点的包长取槽放得下的最大合法值。所以 EP0 每个方向至少 ep0 字节；数据端点见
+    _usb_data_buffer()；通知端点每槽 32 字节。ep0_dma 时另有 OTG 驱动在 DMA 模式下使用的 EP0
+    OUT 缓冲区 ep0_dma_buf。
+    LibXR treats the EP0 buffer as one slot and splits the buffer of any other endpoint into
+    two slots, each aligned to _USB_SLOT_ALIGN; an endpoint takes the largest legal packet its
+    slot holds. So EP0 gets at least ep0 bytes per direction; data endpoints follow
+    _usb_data_buffer(); the notification endpoint gets 32 bytes per slot. With ep0_dma there is
+    also ep0_dma_buf, the EP0 OUT buffer the OTG driver uses in DMA mode.
     """
-    plan = [("ep0_in_buf", ep0), ("ep0_out_buf", ep0)]
+    plan = [("ep0_in_buf", _usb_slots(1, ep0)), ("ep0_out_buf", _usb_slots(1, ep0))]
+    if ep0_dma:
+        plan.append(("ep0_dma_buf", _USB_EP0_DMA_SIZE))
     for index in range(cdc_count):
         data, notify = 2 * index + 1, 2 * index + 2
-        plan.append((f"ep{data}_in_buf", tx))
-        plan.append((f"ep{notify}_in_buf", 16))
-        plan.append((f"ep{data if not is_otg else index + 1}_out_buf", rx))
+        out_ep = index + 1 if is_otg else data
+        plan.append((f"ep{data}_in_buf", _usb_data_buffer(tx, high_speed)))
+        plan.append((f"ep{notify}_in_buf", _usb_slots(2, 16)))
+        plan.append((f"ep{out_ep}_out_buf", _usb_data_buffer(rx, high_speed)))
     return plan
+
+
+def _settle_usb_buffer(name: str, usb_cfg: dict, key: str, hardware: dict) -> int:
+    """OTG 实例的数据端点缓冲区设置 key（tx_buffer_size 或 rx_buffer_size）实际分配的字节数；
+    与设置不同时写回 usb_cfg 并记录一条提示，libxr_config.yaml 随之写出分配的值。
+    The bytes actually allocated for the data endpoint buffer setting key (tx_buffer_size or
+    rx_buffer_size) of an OTG instance; when they differ from the setting they are written back
+    to usb_cfg with a notice, so libxr_config.yaml shows the allocated value.
+    """
+    configured = _integer(key, usb_cfg[key])
+    allocated = _usb_data_buffer(configured, hardware.get("high_speed", False))
+    if allocated != configured:
+        if hardware.get("high_speed", False):
+            reason_en = "two slots of at least one 512-byte high-speed bulk packet each"
+            reason_zh = "两个槽，每槽至少放得下一个 512 字节的高速批量包"
+        else:
+            reason_en = "two slots in 32-byte steps"
+            reason_zh = "两个槽，每槽按 32 字节取整"
+        logging.info(
+            tr(
+                f"USB.{name.lower()}.{key} {configured} -> {allocated}: {reason_en}",
+                f"USB.{name.lower()}.{key} {configured} -> {allocated}：{reason_zh}",
+            )
+        )
+        usb_cfg[key] = allocated
+    return allocated
+
+
+def _settle_otg_ep0(name: str, usb_cfg: dict, hardware: dict) -> int:
+    """按 OTG 速度结算 EP0 包大小：高速枚举必须为 64 字节，变化时写回 usb_cfg 并记录提示。
+    Settle an OTG instance's EP0 packet size: high-speed USB requires 64 bytes; writes back
+    changes to usb_cfg with an INFO log.
+    """
+    ep0 = _integer("ep0_packet_size", usb_cfg["ep0_packet_size"])
+    if hardware.get("high_speed", False) and ep0 != 64:
+        logging.info(
+            tr(
+                f"USB.{name.lower()}.ep0_packet_size {ep0} -> 64: high-speed USB requires a "
+                "64-byte EP0 packet size",
+                f"USB.{name.lower()}.ep0_packet_size {ep0} -> 64：高速 USB 的 EP0 包大小必须是 "
+                "64 字节",
+            )
+        )
+        usb_cfg["ep0_packet_size"] = 64
+        return 64
+    return ep0
+
+
+_F4_FS6_PREFIXES = ("STM32F412", "STM32F413", "STM32F423", "STM32F446", "STM32F469", "STM32F479")
+_F4_HS9_PREFIXES = ("STM32F446", "STM32F469", "STM32F479")
+
+
+def _otg_endpoints(name: str, family: str, mcu: str = "") -> int:
+    """DWC2 OTG 控制器的硬件 IN 端点数（含 EP0，对照 stm32_usb_otg.cpp 与 ST CMSIS 头文件）。
+    Hardware IN endpoint count (EP0 included) of a DWC2 OTG controller, matching stm32_usb_otg.cpp
+    and ST CMSIS device headers (where STM32F2/F4 define USB_OTG_{FS,HS}_MAX_IN_ENDPOINTS).
+    """
+    fam = family.upper()
+    cpn = mcu.upper()
+    if name.endswith("_HS"):
+        if fam == "STM32F2":
+            return 6
+        if fam == "STM32F4":
+            return 9 if cpn.startswith(_F4_HS9_PREFIXES) else 6
+        return 9
+    if fam in ("STM32F1", "STM32F2"):
+        return 4
+    if fam == "STM32F4":
+        return 6 if cpn.startswith(_F4_FS6_PREFIXES) else 4
+    if fam == "STM32H7":
+        return 9
+    return 6
+
+
+def _fsdev_pma_limit(family: str, mcu: str, has_can: bool = False) -> int | None:
+    """STM32 FSDEV / DRD 控制器的 PMA 硬件字节上限（对照 stm32_usb_fsdev.hpp）。
+    Hardware PMA byte limit for an STM32 FSDEV/DRD controller (matching stm32_usb_fsdev.hpp),
+    or None if the family/density has no built-in size entry.
+    """
+    fam = family.upper()
+    if fam in ("STM32F1", "STM32L1"):
+        return 512
+    if fam == "STM32F3":
+        cpn = mcu.upper()
+        if cpn.startswith("STM32F373"):
+            return 512
+        match = re.match(r"^STM32F30[23][A-Z]([BC68DE])", cpn)
+        if match:
+            density = match.group(1)
+            if density in ("B", "C"):
+                return 512
+            return 768 if has_can else 1024
+        return None
+    if fam in ("STM32F0", "STM32L0", "STM32G4", "STM32WB", "STM32L4", "STM32L5", "STM32U0"):
+        return 1024
+    if fam in ("STM32G0", "STM32C0", "STM32H5", "STM32U5", "STM32U3"):
+        return 2048
+    return None
+
+
+def _check_fsdev_pma(
+    name: str,
+    cdc_count: int,
+    ep0_sz: int,
+    tx_buf_sz: int,
+    rx_buf_sz: int,
+    family: str,
+    mcu: str,
+    has_can: bool = False,
+) -> tuple[int, int]:
+    """计算 FSDEV/DRD 单包数据 PMA 尺寸并校验 F1 CAN 互斥及总 PMA 占用（含 BTABLE 与 EP0）。
+    Compute single-packet FSDEV/DRD data PMA sizes, reject STM32F1 FSDEV + CAN coexistence, and
+    check total PMA usage (BTABLE + EP0 + CDC bulk/interrupt buffers) against the device PMA
+    limit; returns (pma_rx, pma_tx).
+    """
+    if family.upper() == "STM32F1" and has_can:
+        raise LibXRConfigError(
+            tr(
+                f"{libxr_config_origin}: USB.{name.lower()} cannot be enabled together with CAN "
+                "on STM32F1 FSDEV parts (shared packet SRAM)",
+                f"{libxr_config_origin}：STM32F1 的 FSDEV（USB.{name.lower()}）与经典 CAN 共用分组"
+                "缓冲 SRAM，不能同时启用",
+            )
+        )
+    pma_tx = min(_usb_data_buffer(tx_buf_sz, False) // 2, 64)
+    pma_rx = min(_usb_data_buffer(rx_buf_sz, False) // 2, 64)
+    limit = _fsdev_pma_limit(family, mcu, has_can)
+    total_pma = (1 + 2 * cdc_count) * 8 + 2 * ep0_sz + cdc_count * (pma_rx + pma_tx + 16)
+    if limit is not None and total_pma > limit:
+        raise LibXRConfigError(
+            tr(
+                f"{libxr_config_origin}: USB.{name.lower()} uses {total_pma} bytes of PMA "
+                f"across BTABLE, EP0 ({ep0_sz}) and {cdc_count} CDC(s), exceeding the "
+                f"{limit}-byte controller limit",
+                f"{libxr_config_origin}：USB.{name.lower()} 的 BTABLE、EP0（{ep0_sz}）与 "
+                f"{cdc_count} 路 CDC 共需 {total_pma} 字节 PMA，超过了控制器上限 {limit} 字节",
+            )
+        )
+    return pma_rx, pma_tx
+
+
+def _otg_total_fifo(name: str, family: str) -> int:
+    """DWC2 OTG 控制器的片上 FIFO RAM 总字节数（对照 stm32_usb_otg.cpp）。
+    Total on-chip DWC2 OTG FIFO RAM in bytes (matching stm32_usb_otg.cpp): 4096 B on OTG_HS and
+    STM32H7 OTG_FS, 1280 B on other OTG_FS families.
+    """
+    if name.endswith("_HS") or family.upper() == "STM32H7":
+        return 4096
+    return 1280
+
+
+def _settle_otg_fifos(
+    name: str,
+    usb_cfg: dict,
+    cdc_count: int,
+    hardware: dict,
+    ep0_sz: int = 64,
+    family: str = "",
+    mcu: str = "",
+) -> tuple[int, int]:
+    """根据控制器端点数、高速枚举要求、DWC2 硬件最小深度/4 字节对齐与总 FIFO RAM 上限，
+    结算 OTG 的 tx_fifo_size 和 rx_fifo_size；变化时写回 usb_cfg 并记录一条提示，超出端点数
+    或总 FIFO 时报错。
+    Settle an OTG instance's tx_fifo_size and rx_fifo_size for controller endpoint limits,
+    high-speed packets (512 B), DWC2 4-byte alignment / minimum depth, and total FIFO RAM limit;
+    writes back changed settings to usb_cfg with an INFO log, raises LibXRConfigError on
+    endpoint or FIFO overflow, and returns (tx_fifo_size, rx_fifo_size).
+    """
+    endpoints = _otg_endpoints(name, family, mcu)
+    max_cdc = (endpoints - 1) // 2
+    if cdc_count > max_cdc:
+        raise LibXRConfigError(
+            tr(
+                f"{libxr_config_origin}: USB.{name.lower()}.cdc lists {cdc_count} CDCs, "
+                f"exceeding the {max_cdc}-CDC limit of {name} ({endpoints} endpoints)",
+                f"{libxr_config_origin}：USB.{name.lower()}.cdc 列出了 {cdc_count} 路 CDC，"
+                f"超过了 {name}（{endpoints} 个端点）最多 {max_cdc} 路的上限",
+            )
+        )
+    high_speed = hardware.get("high_speed", False)
+    min_tx = 512 if high_speed else _OTG_MIN_TX_FIFO
+    min_rx = _otg_min_rx_fifo(cdc_count, high_speed)
+    tx_cfg = _integer("tx_fifo_size", usb_cfg["tx_fifo_size"])
+    rx_cfg = _integer("rx_fifo_size", usb_cfg["rx_fifo_size"])
+    tx_settled = ((max(tx_cfg, min_tx) + 3) // 4) * 4
+    rx_settled = ((max(rx_cfg, min_rx) + 3) // 4) * 4
+    total_bytes = (
+        rx_settled + max(ep0_sz, _OTG_MIN_TX_FIFO) + cdc_count * (tx_settled + _OTG_MIN_TX_FIFO)
+    )
+    fifo_limit = _otg_total_fifo(name, family)
+    if total_bytes > fifo_limit:
+        raise LibXRConfigError(
+            tr(
+                f"{libxr_config_origin}: USB.{name.lower()} uses {total_bytes} bytes of OTG FIFO "
+                f"RAM across RX ({rx_settled}), EP0 and {cdc_count} CDC(s), exceeding the "
+                f"{fifo_limit}-byte controller limit",
+                f"{libxr_config_origin}：USB.{name.lower()} 的 RX（{rx_settled}）、EP0 与 "
+                f"{cdc_count} 路 CDC 共需 {total_bytes} 字节 OTG FIFO RAM，超过了控制器上限 "
+                f"{fifo_limit} 字节",
+            )
+        )
+    for key, before, after in (
+        ("tx_fifo_size", tx_cfg, tx_settled),
+        ("rx_fifo_size", rx_cfg, rx_settled),
+    ):
+        if after != before:
+            reason_en = (
+                "high-speed bulk packets require 512-byte FIFOs (plus DWC2 RX overhead)"
+                if high_speed
+                else "DWC2 hardware requires 4-byte aligned FIFOs above minimum depth"
+            )
+            reason_zh = (
+                "高速批量包需要至少 512 字节 FIFO（含 DWC2 接收状态开销）"
+                if high_speed
+                else "DWC2 硬件要求 4 字节对齐且不低于最小 FIFO 深度"
+            )
+            logging.info(
+                tr(
+                    f"USB.{name.lower()}.{key} {before} -> {after}: {reason_en}",
+                    f"USB.{name.lower()}.{key} {before} -> {after}：{reason_zh}",
+                )
+            )
+            usb_cfg[key] = after
+    return tx_settled, rx_settled
 
 
 def _cdc_items(cfg: dict) -> list[dict]:
@@ -1520,6 +2275,20 @@ def _cdc_items(cfg: dict) -> list[dict]:
     ]
 
 
+def _adc_active_channels(config: dict) -> list[str]:
+    """ADC 实例用于生成 STM32ADC 的规则通道列表；仅注入转换或无通道时为空。
+    The regular channel list used to generate STM32ADC for an ADC instance; empty when the
+    ADC uses injected conversion only or has no channels.
+    """
+    if config.get("InjectedOnly"):
+        return []
+    return (
+        list(config.get("RegularConversions", []))
+        if config.get("DMA") == "ENABLE"
+        else list(config.get("Channels", []))
+    )
+
+
 def generate_dma_resources(project_data: dict) -> list[str]:
     """登记外设的 DMA 缓冲区并返回它们的定义，每个缓冲区一行；没有缓冲区时为空列表。
     Register the DMA buffers of the peripherals and return their definitions, one line per
@@ -1527,25 +2296,28 @@ def generate_dma_resources(project_data: dict) -> list[str]:
 
     USART（含 UART、LPUART）为开启 DMA 的方向各生成一个缓冲区；SPI 总是生成发送和接收缓冲区，
     不用 DMA（即两个方向不都有 DMA，见 _spi_uses_dma() 和 _generate_spi()）时缓冲区只由 CPU 访问；
-    I2C 和 ADC 各生成一个缓冲区，ADC 的元素数为通道数乘以每通道元素数；已启用的 USB 实例生成端点
-    缓冲区。缓冲区大小和 dma_section 取自 libxr_settings，缺少时写入默认值，大小必须是正整数；
-    dma_section 非空时声明带 __attribute__((section("...")))。缓冲区按名字的自然顺序排列。
+    I2C 和有规则转换通道的 ADC 各生成一个缓冲区，ADC 的元素数为通道数乘以每通道元素数（仅注入
+    转换或没有规则通道的 ADC 不生成缓冲区）；已启用的 USB 实例生成端点缓冲区。缓冲区大小和
+    dma_section 取自 libxr_settings，缺少时写入默认值，大小必须是正整数；dma_section 非空时声明带
+    __attribute__((section("...")))。缓冲区按名字的自然顺序排列。
     A USART, UART and LPUART included, gets one buffer per direction with DMA enabled; an SPI
     always gets its transmit and receive buffers, accessed by the CPU alone when it does not use
     DMA, that is without DMA in both directions (see _spi_uses_dma() and _generate_spi()); I2C
-    and ADC get one buffer each, the ADC one holding the channel count times the elements per
-    channel; enabled USB instances get endpoint buffers. Buffer sizes and dma_section come from libxr_settings,
-    which receives the defaults for missing values, and sizes must be positive integers; a
-    non-empty dma_section adds __attribute__((section("..."))) to the declarations. The buffers
-    are sorted by name in natural order.
+    and ADC with regular conversion channels get one buffer each, the ADC one holding the
+    channel count times the elements per channel (injected-only ADCs and ADCs without regular
+    channels get no buffer); enabled USB instances get endpoint buffers. Buffer sizes and
+    dma_section come from libxr_settings, which receives the defaults for missing values, and
+    sizes must be positive integers; a non-empty dma_section adds
+    __attribute__((section("..."))) to the declarations. The buffers are sorted by name in
+    natural order.
 
     没有数据 cache 的 MCU 按 4 字节对齐；有数据 cache 的 MCU 按 cache 行对齐，数组长度向上取整到
-    cache 行的整数倍，缓冲区两端不与其他数据共用 cache 行；驱动被告知的大小不变，见
-    DmaBuffer.argument()。
-    An MCU without a data cache aligns to 4 bytes; one with a data cache aligns to the cache
-    line and rounds the array length up to a whole number of cache lines, so no other data
-    shares a cache line with either end of a buffer; the size a driver is told stays, see
-    DmaBuffer.argument().
+    cache 行的整数倍。I2C 使用 DMA 时，以及 SPI 挂有 DMA 句柄的方向，传给驱动的长度也要取整。
+    USB 端点缓冲区总是按 _USB_SLOT_ALIGN 对齐，大小见 _usb_buffer_plan()。
+    Without a data cache, buffers use 4-byte alignment. With a data cache, arrays occupy
+    whole cache lines. I2C with DMA and each SPI direction with a DMA handle also pass the
+    rounded size to the driver. USB endpoint buffers always use _USB_SLOT_ALIGN and the
+    sizes from _usb_buffer_plan().
 
     _DTCM_BSS_FAMILIES 中的系列上有 DMA 访问的缓冲区而 dma_section 为空的实例记录一条警告，见
     _warn_dtcm_buffers()；不用 DMA 的 SPI 的缓冲区只由 CPU 访问，不计入。
@@ -1561,13 +2333,24 @@ def generate_dma_resources(project_data: dict) -> list[str]:
     # The keys of the instance settings with buffers and an empty dma_section, such as SPI.spi1.
     unplaced: list[str] = []
 
-    def add(key: str, element: str, name: str, count: int, section: str) -> None:
-        """登记实例设置 key 的一个缓冲区：count 个 element 类型的元素，位于 section 段。
+    def add(
+        key: str,
+        element: str,
+        name: str,
+        count: int,
+        section: str,
+        alignment: int = 0,
+        track_unplaced: bool = True,
+    ) -> None:
+        """登记实例设置 key 的一个缓冲区：count 个 element 类型的元素，位于 section 段，至少按
+        alignment 字节对齐；track_unplaced 为假（如 CPU 访问的轮询或非 DMA USB 缓冲区）时不计
+        入 DTCM DMA 警告列表。
         Register one buffer of the instance settings key: count elements of the type element in
-        the section section.
+        the section section, aligned to at least alignment bytes; omitted from the DTCM DMA
+        warning list when track_unplaced is False.
         """
-        dma_buffers[name] = DmaBuffer(name, element, count, section, count)
-        if not section and key not in unplaced:
+        dma_buffers[name] = DmaBuffer(name, element, count, section, count, alignment)
+        if track_unplaced and not section and key not in unplaced:
             unplaced.append(key)
 
     def section_of(key: str, instance_config: dict) -> str:
@@ -1618,19 +2401,56 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 )
                 section = section_of(key, instance_config)
 
-                if p_type_base == "SPI" and not _spi_uses_dma(config):
-                    # 不用 DMA 的 SPI 走轮询路径，也经过这两个缓冲区，见 _generate_spi()；CPU
-                    # 访问它们，所在的 RAM 不受 DMA 的限制。
-                    # An SPI without DMA takes the polling path, which goes through these two
-                    # buffers as well, see _generate_spi(); the CPU accesses them, so their RAM
-                    # has no DMA limit.
-                    for direction, size in (("tx", tx_size), ("rx", rx_size)):
-                        name = f"{instance_lower}_{direction}_buf"
-                        dma_buffers[name] = DmaBuffer(name, "uint8_t", size, section, size)
+                if p_type_base == "SPI":
+                    # 单向 DMA 时走轮询，但 STM32SPI 构造函数仍检查挂有 DMA 句柄的方向。
+                    # With one DMA handle SPI polls, but STM32SPI still checks that handle's span.
+                    cache_line = _dcache_line_size(project_data) if tx_dma or rx_dma else 0
+                    uses_dma = _spi_uses_dma(config)
+                    for direction, size, linked in (
+                        ("tx", tx_size, tx_dma),
+                        ("rx", rx_size, rx_dma),
+                    ):
+                        actual_size = size
+                        if linked and cache_line:
+                            actual_size = -(-size // cache_line) * cache_line
+                        if actual_size != size:
+                            setting_name = f"{direction}_buffer_size"
+                            instance_config[setting_name] = actual_size
+                            logging.info(
+                                tr(
+                                    f"{key}.{setting_name} rounded from {size} to "
+                                    f"{actual_size} for D-cache DMA",
+                                    f"{key}.{setting_name} 为适配 D-cache DMA 从 {size} "
+                                    f"调整为 {actual_size}",
+                                )
+                            )
+                        add(
+                            key,
+                            "uint8_t",
+                            f"{instance_lower}_{direction}_buf",
+                            actual_size,
+                            section,
+                            track_unplaced=uses_dma,
+                        )
                     continue
                 if tx_dma:
                     add(key, "uint8_t", f"{instance_lower}_tx_buf", tx_size, section)
                 if rx_dma:
+                    if (
+                        p_type_base == "USART"
+                        and config.get("DMA_RX_TYPE") in ("GPDMA", "HPDMA", "LPDMA")
+                        and (rx_size < 4 or rx_size % 4 != 0 or rx_size > 4 * 65535)
+                    ):
+                        dma_type = config.get("DMA_RX_TYPE")
+                        raise LibXRConfigError(
+                            tr(
+                                f"{key}.rx_buffer_size is {rx_size}: {dma_type} UART RX uses "
+                                "a 4-node circular linked list and requires rx_buffer_size to be "
+                                "a multiple of 4 in 4..262140",
+                                f"{key}.rx_buffer_size 为 {rx_size}：{dma_type} UART 接收使用"
+                                "四节点环形链表，要求 rx_buffer_size 为 4..262140 内 4 的倍数",
+                            )
+                        )
                     add(key, "uint8_t", f"{instance_lower}_rx_buf", rx_size, section)
 
         # I2C/ADC 外设
@@ -1638,6 +2458,10 @@ def generate_dma_resources(project_data: dict) -> list[str]:
         elif p_type_base in ["I2C", "ADC"]:
             for instance, config in instances.items():
                 instance_lower = instance.lower()
+                if p_type_base == "ADC":
+                    active_channels = _adc_active_channels(config)
+                    if not active_channels:
+                        continue
                 instance_config = _settings(p_type_base, instance_lower)
                 key = f"{p_type_base}.{instance_lower}"
                 buf_size = _integer(
@@ -1651,30 +2475,58 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 # ADC 缓冲区为 uint16_t，I2C 为 uint8_t
                 # ADC buffer is uint16_t, I2C is uint8_t
                 if p_type_base == "ADC":
-                    # 通道选择规则：DMA 开启→RegularConversions，否则→Channels
-                    # Channel selection: RegularConversions with DMA enabled, otherwise Channels
-                    active_channels = (
-                        config.get("RegularConversions", [])
-                        if config.get("DMA") == "ENABLE"
-                        else config.get("Channels", [])
-                    )
-                    # 至少保留 1 份缓冲
-                    # Keep at least one channel's share of the buffer
-                    ch_cnt = max(1, len(active_channels))
                     # 每通道的 uint16_t 元素数
                     # uint16_t elements per channel
                     elems_per_channel = max(1, int(buf_size // 2))
+                    if elems_per_channel > 255:
+                        raise LibXRConfigError(
+                            tr(
+                                f"{key}.buffer_size is {buf_size} bytes; the maximum is 510 bytes",
+                                f"{key}.buffer_size 为 {buf_size} 字节；最大值为 510 字节",
+                            )
+                        )
                     # 总元素数 = 通道数 × 每通道元素数
                     # Total elements = channel count × elements per channel
                     add(
                         key,
                         "uint16_t",
                         f"{instance_lower}_buf",
-                        ch_cnt * elems_per_channel,
+                        len(active_channels) * elems_per_channel,
                         section,
+                        track_unplaced=(config.get("DMA") == "ENABLE"),
                     )
                 else:
-                    add(key, "uint8_t", f"{instance_lower}_buf", buf_size, section)
+                    i2c_dma = _i2c_uses_dma(config)
+                    cache_line = _dcache_line_size(project_data) if i2c_dma else 0
+                    if cache_line:
+                        actual_size = -(-buf_size // cache_line) * cache_line
+                        if actual_size != buf_size:
+                            instance_config["buffer_size"] = actual_size
+                            logging.info(
+                                tr(
+                                    f"{key}.buffer_size rounded from {buf_size} to "
+                                    f"{actual_size} for D-cache DMA",
+                                    f"{key}.buffer_size 为适配 D-cache DMA 从 {buf_size} "
+                                    f"调整为 {actual_size}",
+                                )
+                            )
+                        add(
+                            key,
+                            "uint8_t",
+                            f"{instance_lower}_buf",
+                            actual_size,
+                            section,
+                            cache_line,
+                        )
+                        continue
+                    add(
+                        key,
+                        "uint8_t",
+                        f"{instance_lower}_buf",
+                        buf_size,
+                        section,
+                        track_unplaced=i2c_dma,
+                    )
 
         elif p_type_base == "USB":
             # 为每个已启用的 USB 实例生成端点缓冲区（所在段由 dma_section 决定）。
@@ -1689,12 +2541,58 @@ def generate_dma_resources(project_data: dict) -> list[str]:
                 ep0 = _integer("ep0_packet_size", usb_cfg["ep0_packet_size"])
                 tx_sz = _integer("tx_buffer_size", usb_cfg["tx_buffer_size"])
                 rx_sz = _integer("rx_buffer_size", usb_cfg["rx_buffer_size"])
+                is_otg = _is_otg_instance(name)
+                hardware = _otg_hardware(name, instances[instance]) if is_otg else {}
+                cdcs = _cdc_items(usb_cfg)
+                mcu_info = project_data.get("Mcu", {})
+                family_name = str(mcu_info.get("Family") or "")
+                mcu_name = str(mcu_info.get("Type") or "")
+                if is_otg:
+                    ep0 = _settle_otg_ep0(name, usb_cfg, hardware)
+                    tx_sz = _settle_usb_buffer(name, usb_cfg, "tx_buffer_size", hardware)
+                    rx_sz = _settle_usb_buffer(name, usb_cfg, "rx_buffer_size", hardware)
+                    _settle_otg_fifos(
+                        name,
+                        usb_cfg,
+                        len(cdcs),
+                        hardware,
+                        ep0,
+                        family_name,
+                        mcu_name,
+                    )
+                else:
+                    has_can = bool(project_data.get("Peripherals", {}).get("CAN"))
+                    _check_fsdev_pma(
+                        name,
+                        len(cdcs),
+                        ep0,
+                        tx_sz,
+                        rx_sz,
+                        family_name,
+                        mcu_name,
+                        has_can,
+                    )
                 plan = _usb_buffer_plan(
-                    name.startswith("USB_OTG_"), len(_cdc_items(usb_cfg)), ep0, tx_sz, rx_sz
+                    len(cdcs),
+                    ep0,
+                    tx_sz,
+                    rx_sz,
+                    hardware.get("high_speed", False),
+                    hardware.get("dma", False),
+                    is_otg=is_otg,
                 )
+                section = section_of(f"USB.{name.lower()}", usb_cfg)
+                uses_dma = is_otg and hardware.get("dma", False)
                 for suffix, size in plan:
-                    section = usb_cfg["dma_section"]
-                    add(f"USB.{name.lower()}", "uint8_t", f"{name.lower()}_{suffix}", size, section)
+                    add(
+                        f"USB.{name.lower()}",
+                        "uint8_t",
+                        f"{name.lower()}_{suffix}",
+                        size,
+                        section,
+                        _USB_SLOT_ALIGN,
+                        track_unplaced=uses_dma,
+                    )
 
     if not dma_buffers:
         return []
@@ -1712,7 +2610,8 @@ def generate_dma_resources(project_data: dict) -> list[str]:
     lines = [f"// DMA buffers ({_mcu_label(project_data)}: {note})"]
     alignment = line or 4
     for name in sorted(dma_buffers, key=_natural_key):
-        lines.extend(_dma_declaration(dma_buffers[name], alignment))
+        buffer = dma_buffers[name]
+        lines.extend(_dma_declaration(buffer, max(alignment, buffer.alignment)))
     return lines
 
 
@@ -1776,12 +2675,21 @@ class PeripheralFactory:
     """
 
     @staticmethod
-    def create(p_type: str, instance: str, config: dict) -> tuple:
+    def create(
+        p_type: str,
+        instance: str,
+        config: dict,
+        family: str = "",
+        mcu: str = "",
+        has_can: bool = False,
+    ) -> tuple:
         """调用 p_type 对应的生成方法并返回 (种类, 各行)；类型名不区分大小写，没有对应方法时
         为 ("", [])。
         Call the generator method of p_type, case-insensitively, and return (kind, lines);
         ("", []) when the type has none.
         """
+        if p_type.upper() == "USB":
+            return PeripheralFactory._generate_usb(instance, config, family, mcu, has_can=has_can)
         handler_map = {
             "ADC": PeripheralFactory._generate_adc,
             "DAC": PeripheralFactory._generate_dac,
@@ -1794,7 +2702,6 @@ class PeripheralFactory:
             "USART": PeripheralFactory._generate_uart,
             "I2C": PeripheralFactory._generate_i2c,
             "IWDG": PeripheralFactory._generate_iwdg,
-            "USB": PeripheralFactory._generate_usb,
         }
         generator = handler_map.get(p_type.upper())
         return generator(instance, config) if generator else ("", [])
@@ -1805,28 +2712,48 @@ class PeripheralFactory:
         Generate the STM32ADC object and a reference per channel; RegularConversions with DMA
         enabled, Channels otherwise.
 
-        参考电压取 libxr_settings 中的 vref（默认 3.3）；每个通道引用 <adc>_<channel> 登记为 ADC。
-        同一通道排在多个 rank 时，第一次的引用沿用该名字，之后的加上 rank 后缀，例如
-        adc1_adc_channel_8_rank12。不带 --xrobot 时，没有 XR_REGISTER 引用这些通道引用，各用
-        UNUSED 标记。
-        The reference voltage is vref from libxr_settings (default 3.3); each channel reference
-        <adc>_<channel> is registered as ADC. When a channel is in several ranks, its first
-        reference keeps that name and later ones get a rank suffix, for example
-        adc1_adc_channel_8_rank12. Without --xrobot no XR_REGISTER refers to these channel
-        references, so each is marked with UNUSED.
+        仅启用注入转换（InjectedOnly）的 ADC 不生成 STM32ADC 对象，记录警告并在 ADC 节输出说明
+        注释；其他没有可用规则通道的 ADC 记录警告后跳过。参考电压取 libxr_settings 中的 vref
+        （默认 3.3）；每个通道引用 <adc>_<channel> 登记为 ADC。同一通道排在多个 rank 时，第一次的
+        引用沿用该名字，之后的加上 rank 后缀，例如 adc1_adc_channel_8_rank12。不带 --xrobot 时，
+        没有 XR_REGISTER 引用这些通道引用，各用 UNUSED 标记。
+        An injected-only ADC (InjectedOnly) does not generate an STM32ADC object; it logs a
+        warning and emits a note comment in the ADC section. Any other ADC without regular
+        channels is skipped with a warning. The reference voltage is vref from libxr_settings
+        (default 3.3); each channel reference <adc>_<channel> is registered as ADC. When a
+        channel is in several ranks, its first reference keeps that name and later ones get a
+        rank suffix, for example adc1_adc_channel_8_rank12. Without --xrobot no XR_REGISTER
+        refers to these channel references, so each is marked with UNUSED.
         """
-        conversions = (
-            config.get("RegularConversions", [])
-            if config.get("DMA") == "ENABLE"
-            else config.get("Channels", [])
-        )
+        conversions = _adc_active_channels(config)
+        if not conversions:
+            if config.get("InjectedOnly"):
+                logging.warning(
+                    tr(
+                        f"{instance} is not generated: it uses injected conversion only, and "
+                        "STM32ADC supports regular ADC only",
+                        f"{instance} 不会生成：它仅启用了注入转换，STM32ADC 目前只支持规则转换",
+                    )
+                )
+                return "adc", wrap_comment(
+                    f"{instance} uses injected conversion only; "
+                    "STM32ADC supports regular ADC only.",
+                    INDENT,
+                )
+            logging.warning(
+                tr(
+                    f"{instance} is not generated: it has no regular conversion channels",
+                    f"{instance} 不会生成：它没有可用的规则转换通道",
+                )
+            )
+            return "", []
         name = instance.lower()
         adc_config = _settings("ADC", name)
         vref = _number(f"ADC.{name}.vref", adc_config.setdefault("vref", 3.3))
 
         _use_header("stm32_adc.hpp")
         _use_handle("ADC_HandleTypeDef", f"h{name}")
-        lines = layout(
+        lines = layout_statement(
             f"static STM32ADC {name}",
             [f"&h{name}", dma_argument(f"{name}_buf"), Braces(*conversions), str(vref)],
         )
@@ -1837,7 +2764,9 @@ class PeripheralFactory:
             if channel_name in names:
                 channel_name = f"{channel_name}_rank{index + 1}"
             names.add(channel_name)
-            lines += layout(f"static auto& {channel_name} = {name}.GetChannel", [str(index)])
+            lines += layout_statement(
+                f"static auto& {channel_name} = {name}.GetChannel", [str(index)]
+            )
             if not generating_for_xrobot:
                 lines.append(f"{INDENT}UNUSED({channel_name});")
             _register_device(channel_name, "ADC")
@@ -1865,6 +2794,8 @@ class PeripheralFactory:
             f"DAC.{name}.init_voltage", dac_config.setdefault("init_voltage", 0.0)
         )
         vref = _number(f"DAC.{name}.vref", dac_config.setdefault("vref", 3.3))
+        if vref <= 0:
+            raise _invalid_setting(f"DAC.{name}.vref", vref, "a positive number", "正数")
         _use_header("stm32_dac.hpp")
         _use_handle("DAC_HandleTypeDef", f"h{name}")
         lines = []
@@ -1875,7 +2806,7 @@ class PeripheralFactory:
             var_name = f"{name}_{out_name.lower()}"
             if var_name.startswith("dac_dac_"):
                 var_name = var_name.replace("dac_dac_", "dac_")
-            lines += layout(
+            lines += layout_statement(
                 f"static STM32DAC {var_name}",
                 [f"&h{name}", channel_id, str(init_voltage), str(vref)],
             )
@@ -1907,29 +2838,38 @@ class PeripheralFactory:
         handle = f"h{name.replace('usart', 'uart')}"
         _use_header("stm32_uart.hpp")
         _use_handle("UART_HandleTypeDef", handle)
-        lines = layout(f"static STM32UART {name}", [f"&{handle}", rx_buf, tx_buf, str(tx_queue)])
+        lines = layout_statement(
+            f"static STM32UART {name}", [f"&{handle}", rx_buf, tx_buf, str(tx_queue)]
+        )
         _register_device(name, "UART")
         return "uart", lines
 
     @staticmethod
     def _generate_i2c(instance: str, config: dict) -> tuple:
-        """生成使用 <instance>_buf 缓冲区的 STM32I2C 对象；dma_enable_min_size 默认为 3。
-        Generate the STM32I2C object with the <instance>_buf buffer; dma_enable_min_size
-        defaults to 3.
+        """生成使用 `<instance>_buf` 缓冲区的 STM32I2C 对象。
+        Generate the STM32I2C object with the `<instance>_buf` buffer.
+
+        新版 `STM32I2C` 构造函数只接收句柄与缓冲区（全异步 DMA / IT，不再接收
+        `dma_enable_min_size`）；任意方向开启 DMA 时仍通过 `_i2c_uses_dma()` 追踪
+        `<instance>_buf` 的 DMA 段放置；配置文件里遗留 `dma_enable_min_size` 时发出
+        弃用警告并忽略。
+        The `STM32I2C` constructor takes only the HAL handle and buffer (fully async
+        DMA/IT without `dma_enable_min_size`); `_i2c_uses_dma()` tracks DMA placement of
+        `<instance>_buf` whenever RX or TX enables DMA, and a legacy
+        `dma_enable_min_size` key logs a deprecation warning and is ignored.
         """
+        del config
         name = instance.lower()
-        i2c_config = _settings("I2C", name)
-        dma_min_size = _integer(
-            f"I2C.{name}.dma_enable_min_size",
-            i2c_config.setdefault("dma_enable_min_size", 3),
-            0,
-        )
+        i2c_settings = libxr_settings.get("I2C")
+        instance_cfg = i2c_settings.get(name) if isinstance(i2c_settings, dict) else None
+        if isinstance(instance_cfg, dict) and "dma_enable_min_size" in instance_cfg:
+            _warn_deprecated_i2c_dma_min_size(name)
         _use_header("stm32_i2c.hpp")
         _use_handle("I2C_HandleTypeDef", f"h{name}")
         _register_device(name, "I2C")
-        return "i2c", layout(
+        return "i2c", layout_statement(
             f"static STM32I2C {name}",
-            [f"&h{name}", dma_argument(f"{name}_buf"), str(dma_min_size)],
+            [f"&h{name}", dma_argument(f"{name}_buf")],
         )
 
     @staticmethod
@@ -1955,7 +2895,7 @@ class PeripheralFactory:
             complementary = ch_cfg.get("Complementary", False)
             if complementary and ch_num.endswith("n"):
                 ch_num = ch_num[:-1]
-            lines += layout(
+            lines += layout_statement(
                 f"static STM32PWM {dev_name}",
                 [f"&h{name}", f"TIM_CHANNEL_{ch_num}", "true" if complementary else "false"],
             )
@@ -1975,7 +2915,7 @@ class PeripheralFactory:
         _use_header("stm32_canfd.hpp")
         _use_handle("FDCAN_HandleTypeDef", f"h{name}")
         _register_device(name, "FDCAN")
-        return "can", layout(f"static STM32CANFD {name}", [f"&h{name}", str(queue_size)])
+        return "can", layout_statement(f"static STM32CANFD {name}", [f"&h{name}", str(queue_size)])
 
     @staticmethod
     def _generate_can(instance: str, config: dict) -> tuple:
@@ -1996,7 +2936,7 @@ class PeripheralFactory:
             "CAN",
             tr(f"classic CAN peripheral {instance}", f"经典 CAN 外设 {instance}"),
         )
-        return "can", layout(f"static STM32CAN {name}", [f"&h{name}", str(queue_size)])
+        return "can", layout_statement(f"static STM32CAN {name}", [f"&h{name}", str(queue_size)])
 
     @staticmethod
     def _generate_spi(instance: str, config: dict) -> tuple:
@@ -2047,7 +2987,7 @@ class PeripheralFactory:
         _use_header("stm32_spi.hpp")
         _use_handle("SPI_HandleTypeDef", f"h{name}")
         _register_device(name, "SPI")
-        return "spi", layout(
+        return "spi", layout_statement(
             f"static STM32SPI {name}", [f"&h{name}", rx_buf, tx_buf, str(dma_min_size)]
         )
 
@@ -2056,47 +2996,80 @@ class PeripheralFactory:
         """生成已启用 IWDG 的 STM32Watchdog 对象；未启用时不生成代码。
         Generate the STM32Watchdog object of an enabled IWDG; a disabled one produces no code.
 
-        超时和喂狗间隔取自 libxr_settings，默认为 1000 ms 和 250 ms。
-        Timeout and feed interval come from libxr_settings and default to 1000 ms and 250 ms.
+        喂狗间隔默认继承 Watchdog.feed_interval_ms（250 ms），必须短于超时（默认 1000 ms）。
+        The feed interval defaults to Watchdog.feed_interval_ms (250 ms) and must be shorter
+        than the timeout (1000 ms by default).
         """
+        name = instance.lower()
+        if name == "iwdg2":
+            if config.get("Enabled"):
+                logging.warning(
+                    tr(
+                        "IWDG2 is enabled but LibXR supports only IWDG and IWDG1; skipped",
+                        "IWDG2 已启用，但 LibXR 仅支持 IWDG 和 IWDG1；已跳过",
+                    )
+                )
+            return "", []
         if not config.get("Enabled"):
             return "", []
-        name = instance.lower()
+        wdg_config = _settings("Watchdog")
+        default_feed = _integer(
+            "Watchdog.feed_interval_ms", wdg_config.setdefault("feed_interval_ms", 250)
+        )
         iwdg_config = _settings("IWDG", name)
         key = f"IWDG.{name}"
         timeout_ms = _integer(f"{key}.timeout_ms", iwdg_config.setdefault("timeout_ms", 1000))
+        feed_key = key if "feed_interval_ms" in iwdg_config else "Watchdog"
         feed_ms = _integer(
-            f"{key}.feed_interval_ms", iwdg_config.setdefault("feed_interval_ms", 250)
+            f"{feed_key}.feed_interval_ms", iwdg_config.setdefault("feed_interval_ms", default_feed)
         )
+        if feed_ms >= timeout_ms:
+            raise LibXRConfigError(
+                tr(
+                    f"{libxr_config_origin}: {feed_key}.feed_interval_ms ({feed_ms} ms) must be "
+                    f"shorter than {key}.timeout_ms ({timeout_ms} ms)",
+                    f"{libxr_config_origin}：{feed_key}.feed_interval_ms（{feed_ms} ms）必须小于 "
+                    f"{key}.timeout_ms（{timeout_ms} ms）",
+                )
+            )
         _use_header("stm32_watchdog.hpp")
         _use_handle("IWDG_HandleTypeDef", f"h{name}")
         _register_device(name, "Watchdog")
-        return "watchdog", layout(
+        return "watchdog", layout_statement(
             f"static STM32Watchdog {name}", [f"&h{name}", str(timeout_ms), str(feed_ms)]
         )
 
     @staticmethod
-    def _generate_usb(instance: str, config: dict) -> tuple:
+    def _generate_usb(
+        instance: str, config: dict, family: str = "", mcu: str = "", has_can: bool = False
+    ) -> tuple:
         """生成 USB 设备对象及其 CDC 串口，并把最终的 USB 设置写入 libxr_settings。
         Generate the USB device object with its CDC serial ports and write the final USB
         settings to libxr_settings.
 
         实例名和设置来自 _usb_settings()；其他实例名（如 USB_DEVICE 中间件）和未启用的实例不生成
         代码，启用了但在 CubeMX 中是主机模式的实例记录警告后不生成。设备对象以实例名命名（如
-        usb_otg_fs），使用 _pcd_handle() 给出的句柄，引用 generate_dma_resources() 定义的端点
-        缓冲区，本方法不定义缓冲区。CDC 串口 <实例>_cdc、<实例>_cdc2 …… 按顺序分配端点，规则见
-        _usb_buffer_plan()，各登记为 UART。
+        usb_otg_fs），引用 generate_dma_resources() 定义的端点缓冲区，本方法不定义缓冲区。OTG
+        设备的第一个参数是 _otg_hardware() 给出的硬件配置，FSDEV/DRD 设备的 RX/TX 列表按端点号
+        从 EP0 起，并通过 _check_otg_vectors() / _check_fsdev_vectors() 校验 NVIC 配置。CDC 串口
+        <实例>_cdc、<实例>_cdc2 …… 按顺序分配端点，规则见 _usb_buffer_plan()，各登记为 UART。
         The instance name and settings come from _usb_settings(); other instance names, such as
         the USB_DEVICE middleware, and disabled instances produce no code, and an enabled
         instance in host mode in CubeMX is skipped with a warning. The device object is named
-        after the instance, for example usb_otg_fs, uses the handle _pcd_handle() gives and
-        references the endpoint buffers that generate_dma_resources() defines; this method
-        defines no buffer. The CDC serial ports <instance>_cdc, <instance>_cdc2 ... take
-        endpoints in order, see _usb_buffer_plan(), and are each registered as UART.
+        after the instance, for example usb_otg_fs, and references the endpoint buffers that
+        generate_dma_resources() defines; this method defines no buffer. The first argument of
+        an OTG device is the hardware configuration _otg_hardware() gives, an FSDEV or DRD
+        device takes the RX and TX lists running from EP0, and _check_otg_vectors() /
+        _check_fsdev_vectors() validate the NVIC configuration. The CDC serial ports <instance>_cdc,
+        <instance>_cdc2 ... take endpoints in order, see _usb_buffer_plan(), and are each
+        registered as UART.
 
         Raises:
-            LibXRConfigError: 设置了 cdc_count，或某个设置无效（见 _usb_settings()）。
-                cdc_count is set, or a setting is invalid (see _usb_settings()).
+            LibXRConfigError: 设置了 cdc_count，某个设置无效（见 _usb_settings()），或 USB 的
+                中断配置不符合要求（见 _check_otg_vectors() / _check_fsdev_vectors()）。
+                cdc_count is set, a setting is invalid (see _usb_settings()), or the NVIC
+                configuration of a USB instance is invalid (see _check_otg_vectors() /
+                _check_fsdev_vectors()).
         """
         usb = _usb_settings(instance)
         if usb is None:
@@ -2125,43 +3098,40 @@ class PeripheralFactory:
             )
             return "", []
 
-        is_otg = name.startswith("USB_OTG_")
-        speed = "HS" if name.endswith("_HS") else "FS"
+        is_otg = _is_otg_instance(name)
 
         ep0_sz = _integer("ep0_packet_size", inst_cfg["ep0_packet_size"])
         # _usb_settings() 已检查这些数值，这里只取出整数。
         # _usb_settings() has checked these numbers; this only reads the integers.
         number = {
             key: _integer(key, inst_cfg[key], 0)
-            for key in ("rx_buffer_size", "tx_fifo_size", "rx_fifo_size", "vid", "pid", "bcd")
+            for key in ("tx_buffer_size", "rx_buffer_size", "vid", "pid", "bcd")
         }
-        rx_buf_sz = number["rx_buffer_size"]  # USB DMA 缓冲区 / USB DMA
-        tx_fifo_size = number["tx_fifo_size"]  # EP1 硬件 FIFO / EP1 HW FIFO
-        # OTG 共享的接收 FIFO / OTG shared RX FIFO
-        rx_fifo_size = number["rx_fifo_size"]
+        tx_buf_sz = number["tx_buffer_size"]
+        rx_buf_sz = number["rx_buffer_size"]
         vid = number["vid"]
         pid = number["pid"]
         bcd = number["bcd"]
-        manufacturer = inst_cfg["manufacturer"].replace('"', '\\"')
-        product = inst_cfg["product"].replace('"', '\\"')
-        serial = inst_cfg["serial"].replace('"', '\\"')
+        manufacturer = _escape_cpp_string(inst_cfg["manufacturer"])
+        product = _escape_cpp_string(inst_cfg["product"])
+        serial = _escape_cpp_string(inst_cfg["serial"])
         cdcs = _cdc_items(inst_cfg)
+
+        _use_header("stm32_usb_otg.hpp" if is_otg else "stm32_usb_fsdev.hpp")
+        _use_header("stm32_hardware_id.hpp")
+        _use_header("cdc_uart.hpp")
+        if is_otg:
+            _check_otg_vectors(name, config, family, instance)
+            hardware = _otg_hardware(name, config)
+            ep0_sz = _settle_otg_ep0(name, inst_cfg, hardware)
+        else:
+            _check_fsdev_vectors(name, config, family, mcu, instance)
 
         # EP0 包大小的枚举值
         # Size enum for EP0
         size_enum = {8: "SIZE_8", 16: "SIZE_16", 32: "SIZE_32", 64: "SIZE_64"}[ep0_sz]
         strings = f"{inst_lower}_strings"
-        instance_type = (
-            "STM32USBDeviceOtgFS"
-            if (is_otg and speed == "FS")
-            else "STM32USBDeviceOtgHS"
-            if (is_otg and speed == "HS")
-            else "STM32USBDeviceDevFs"
-        )
-
-        _use_header("stm32_usb_dev.hpp")
-        _use_header("cdc_uart.hpp")
-        _use_handle("PCD_HandleTypeDef", pcd_handle)
+        instance_type = _OTG_DEVICE_CLASSES[name] if is_otg else "STM32USBDeviceDevFs"
 
         def endpoint(number: int) -> str:
             """端点号 number 对应的 USB::Endpoint::EPNumber 枚举值。
@@ -2171,7 +3141,7 @@ class PeripheralFactory:
 
         title = name.replace("_", " ")
         lines = [f"{INDENT}// {title}: {len(cdcs)} CDC"]
-        lines += layout(
+        lines += layout_statement(
             f"static constexpr auto {strings} = USB::DescriptorStrings::MakeLanguagePack",
             ["USB::DescriptorStrings::Language::EN_US", f'"{manufacturer}"', f'"{product}"']
             + [f'"{serial}"'],
@@ -2186,13 +3156,17 @@ class PeripheralFactory:
             cdc_name = f"{inst_lower}_cdc" + (str(index + 1) if index else "")
             cdc_names.append(cdc_name)
             data_in = 2 * index + 1
+            # 数据 OUT 与数据 IN 在 OTG 上各自编号为 EP(i+1)，在 FSDEV/DRD 上与数据 IN 共用
+            # 奇端点号 EP(2i+1)，以免与偶号 INTR IN 端点冲突 EP_TYPE。
+            # The data OUT endpoint is EP(i+1) on OTG and shares odd endpoint EP(2i+1) with
+            # data IN on FSDEV/DRD so even INTR IN endpoints never collide on EP_TYPE.
             data_out = index + 1 if is_otg else data_in
             # 设置了 interface 时它同时作为控制接口和数据接口的名字；主机按它区分 VID:PID 相同的
             # 各路 CDC。
             # A set interface names both the control and the data interface; the host tells the
             # CDCs that share VID:PID apart by it.
-            interface = cdc["interface"].replace('"', '\\"')
-            lines += layout(
+            interface = _escape_cpp_string(cdc["interface"])
+            lines += layout_statement(
                 f"static USB::CDCUart {cdc_name}",
                 [
                     endpoint(data_in),
@@ -2212,33 +3186,53 @@ class PeripheralFactory:
             return dma_argument(f"{inst_lower}_{suffix}")
 
         if is_otg:
+            otg_tx_fifo, rx_fifo_size = _settle_otg_fifos(
+                name, inst_cfg, len(cdcs), hardware, ep0_sz, family, mcu
+            )
             out_buffers = [buffer("ep0_out_buf")]
-            in_configs = [Braces(buffer("ep0_in_buf"), str(ep0_sz))]
+            in_configs = [Braces(buffer("ep0_in_buf"), str(max(ep0_sz, _OTG_MIN_TX_FIFO)))]
             for index in range(len(cdcs)):
                 out_buffers.append(buffer(f"ep{index + 1}_out_buf"))
-                in_configs.append(Braces(buffer(f"ep{2 * index + 1}_in_buf"), str(tx_fifo_size)))
-                in_configs.append(Braces(buffer(f"ep{2 * index + 2}_in_buf"), "16"))
-            endpoints = [str(rx_fifo_size), Braces(*out_buffers), Braces(*in_configs)]
+                in_configs.append(Braces(buffer(f"ep{2 * index + 1}_in_buf"), str(otg_tx_fifo)))
+                in_configs.append(
+                    Braces(buffer(f"ep{2 * index + 2}_in_buf"), str(_OTG_MIN_TX_FIFO))
+                )
+            # STM32USBOtgDevice::HardwareConfig 的聚合初始化：PHY、DMA、VBUS 检测、高速，DMA 时
+            # 再加 EP0 OUT 缓冲区。
+            # Aggregate initialization of STM32USBOtgDevice::HardwareConfig: PHY, DMA, VBUS
+            # sensing and high speed, plus the EP0 OUT buffer with DMA.
+            first = Braces(
+                f"STM32USBOtgDevice::Phy::{hardware['phy']}",
+                *(
+                    "true" if hardware[key] else "false"
+                    for key in ("dma", "vbus_sensing", "high_speed")
+                ),
+                *([buffer("ep0_dma_buf")] if hardware["dma"] else []),
+            )
+            endpoints = [first, str(rx_fifo_size), Braces(*out_buffers), Braces(*in_configs)]
         else:
-            configs = [
-                Braces(buffer("ep0_in_buf"), buffer("ep0_out_buf"), str(ep0_sz), str(ep0_sz))
-            ]
+            # FSDEV/DRD：RX 与 TX 列表按端点号从 EP0 起，每项是 {槽内存, PMA 字节数}；数据端点
+            # 每次在单包 PMA（全速最大 64 B）与双槽 RAM 间拷贝，不用的偶号 OUT 端点传
+            # {{nullptr, 0}, 0} 跳过。
+            # FSDEV/DRD: RX and TX lists run from EP0 by endpoint number with
+            # {slot memory, PMA bytes}; bulk data copies one packet (<= 64 B) per PMA half,
+            # and unused even OUT indices pass {{nullptr, 0}, 0} to skip.
+            pma_rx, pma_tx = _check_fsdev_pma(
+                name, len(cdcs), ep0_sz, tx_buf_sz, rx_buf_sz, family, mcu, has_can=has_can
+            )
+            out_configs = [Braces(buffer("ep0_out_buf"), str(ep0_sz))]
+            in_configs = [Braces(buffer("ep0_in_buf"), str(ep0_sz))]
             for index in range(len(cdcs)):
                 data = 2 * index + 1
-                configs.append(
-                    Braces(
-                        buffer(f"ep{data}_in_buf"),
-                        buffer(f"ep{data}_out_buf"),
-                        str(tx_fifo_size),
-                        str(rx_buf_sz),
-                    )
-                )
-                configs.append(Braces(buffer(f"ep{data + 1}_in_buf"), "16", "true"))
-            endpoints = [Braces(*configs)]
-        lines += layout(
+                if index > 0:
+                    out_configs.append(Braces(Braces("nullptr", "0"), "0"))
+                out_configs.append(Braces(buffer(f"ep{data}_out_buf"), str(pma_rx)))
+                in_configs.append(Braces(buffer(f"ep{data}_in_buf"), str(pma_tx)))
+                in_configs.append(Braces(buffer(f"ep{data + 1}_in_buf"), "16"))
+            endpoints = [Braces(*out_configs), Braces(*in_configs)]
+        lines += layout_statement(
             f"static {instance_type} {inst_lower}",
-            [f"&{pcd_handle}"]
-            + endpoints
+            endpoints
             + [
                 f"USB::DeviceDescriptor::PacketSize0::{size_enum}",
                 f"0x{vid:X}",
@@ -2246,7 +3240,7 @@ class PeripheralFactory:
                 f"0x{bcd:X}",
                 Braces(f"&{strings}"),
                 Braces(Braces(*[f"&{cdc_name}" for cdc_name in cdc_names])),
-                Braces("reinterpret_cast<void*>(UID_BASE)", "12"),
+                "STM32HardwareID().Data()",
             ],
         )
         lines.append(f"{INDENT}{inst_lower}.Init(false);")
@@ -2270,11 +3264,19 @@ _HEADER_NAMES = {
     "stm32_dac.hpp": ("STM32DAC",),
     "stm32_flash.hpp": ("STM32Flash",),
     "stm32_gpio.hpp": ("STM32GPIO",),
+    "stm32_hardware_id.hpp": ("STM32HardwareID",),
     "stm32_i2c.hpp": ("STM32I2C",),
     "stm32_pwm.hpp": ("STM32PWM",),
     "stm32_spi.hpp": ("STM32SPI",),
     "stm32_uart.hpp": ("STM32UART",),
-    "stm32_usb_dev.hpp": ("STM32USBDeviceDevFs", "STM32USBDeviceOtgFS", "STM32USBDeviceOtgHS"),
+    "stm32_usb_fsdev.hpp": ("STM32USBDeviceDevFs",),
+    "stm32_usb_otg.hpp": (
+        "STM32USBDeviceOtgFS",
+        "STM32USBDeviceOtgHS",
+        "STM32USBDeviceOtgHS1",
+        "STM32USBDeviceOtgHS2",
+        "STM32USBOtgDevice",
+    ),
     "stm32_watchdog.hpp": ("STM32Watchdog",),
 }
 # Peripherals 中的段与它们的 HAL 句柄类型；句柄名是 h 加小写的实例名。
@@ -2750,7 +3752,7 @@ def _generate_core_system(project_data: dict) -> list[str]:
         handler = f"h{source.lower()}"
         if source.startswith("TIM"):
             _use_handle("TIM_HandleTypeDef", handler)
-        timebase = layout("static STM32TimerTimebase timebase", [f"&{handler}"])
+        timebase = layout_statement("static STM32TimerTimebase timebase", [f"&{handler}"])
     else:
         # 默认使用 SysTick / Default to SysTick
         timebase = [f"{INDENT}static STM32Timebase timebase;"]
@@ -2774,7 +3776,7 @@ def _generate_core_system(project_data: dict) -> list[str]:
     return (
         [f"{INDENT}// Timebase and platform"]
         + timebase
-        + layout("PlatformInit", init_args)
+        + layout_statement("PlatformInit", init_args)
         + [f"{INDENT}static STM32PowerManager power_manager;"]
     )
 
@@ -2790,7 +3792,7 @@ def generate_gpio_config(project_data: dict) -> list[str]:
     lines = []
     for port, config in project_data.get("GPIO", {}).items():
         name, arguments = generate_gpio_declaration(port, config, project_data)
-        lines += layout(f"static STM32GPIO {name}", arguments)
+        lines += layout_statement(f"static STM32GPIO {name}", arguments)
     if not lines:
         return []
     _use_header("stm32_gpio.hpp")
@@ -2897,8 +3899,8 @@ def configure_watchdog(project_data: dict) -> list[str]:
     lines = []
     watchdog_instances = []
     for name, cfg in project_data.get("Peripherals", {}).get("IWDG", {}).items():
-        if cfg.get("Enabled"):
-            watchdog_instances.append(name.lower())
+        if cfg.get("Enabled") and name.lower() != "iwdg2":
+            watchdog_instances.append((name.lower(), cfg))
     if not watchdog_instances:
         return lines
 
@@ -2908,7 +3910,7 @@ def configure_watchdog(project_data: dict) -> list[str]:
         "Watchdog.feed_interval_ms", wdg_config.setdefault("feed_interval_ms", 250)
     )
 
-    for name in watchdog_instances:
+    for name, _cfg in watchdog_instances:
         watchdog = f"reinterpret_cast<LibXR::Watchdog*>(&{name})"
         lines.append(f"{INDENT}{name}.Feed();")
         if run_as_thread:
@@ -2919,7 +3921,7 @@ def configure_watchdog(project_data: dict) -> list[str]:
                 "Watchdog.thread_priority", wdg_config.setdefault("thread_priority", 3)
             )
             lines.append(f"{INDENT}static Thread {name}_thread;")
-            lines += layout(
+            lines += layout_statement(
                 f"{name}_thread.Create",
                 [
                     watchdog,
@@ -2930,9 +3932,14 @@ def configure_watchdog(project_data: dict) -> list[str]:
                 ],
             )
         else:
-            lines += layout(
+            instance_config = _settings("IWDG", name)
+            interval = _integer(
+                f"IWDG.{name}.feed_interval_ms",
+                instance_config.setdefault("feed_interval_ms", feed_interval),
+            )
+            lines += layout_statement(
                 f"static auto {name}_task = Timer::CreateTask",
-                [f"{name}.TaskFun", watchdog, str(feed_interval)],
+                [f"{name}.TaskFun", watchdog, str(interval)],
             )
             lines.append(f"{INDENT}Timer::Add({name}_task);")
             lines.append(f"{INDENT}Timer::Start({name}_task);")
@@ -3011,14 +4018,14 @@ def configure_terminal(project_data: dict) -> list[str]:
     terminal_type = f"Terminal<{', '.join(map(str, params))}>"
     lines = [
         f"{INDENT}// Terminal on {terminal_source}",
-        f"{INDENT}STDIO::read_ = {terminal_source}.read_port_;",
-        f"{INDENT}STDIO::write_ = {terminal_source}.write_port_;",
+        f"{INDENT}STDIO::read_ = {terminal_source}.Read.Port();",
+        f"{INDENT}STDIO::write_ = {terminal_source}.Write.Port();",
         f'{INDENT}static RamFS ramfs("XRobot");',
         f"{INDENT}static {terminal_type} terminal(ramfs);",
     ]
     if run_as_thread:
         lines.append(f"{INDENT}static Thread term_thread;")
-        lines += layout(
+        lines += layout_statement(
             "term_thread.Create",
             [
                 "&terminal",
@@ -3029,7 +4036,7 @@ def configure_terminal(project_data: dict) -> list[str]:
             ],
         )
     else:
-        lines += layout(
+        lines += layout_statement(
             "static auto terminal_task = Timer::CreateTask",
             ["terminal.TaskFun", "&terminal", "10"],
         )
@@ -3244,10 +4251,14 @@ def _app_main_notice(project_data: dict) -> list[str]:
     written, otherwise the CubeMX project.
     """
     source = project_data.get("Ioc") or "the CubeMX project"
-    return [
+    lines = [
         f"// Generated by `libxr gen` from {source} and {libxr_config_label}.",
         '// Edit only between "User Code Begin" and "User Code End"; the rest is regenerated.',
     ]
+    if project_data.get("IocDigest"):
+        # LibXR.CMake compares it with the .ioc file (see stm32_cubemx_sync.ioc_digest()).
+        lines.append(f"// {source} digest: {project_data['IocDigest']}")
+    return lines
 
 
 # 不带 --xrobot 生成时 User Code 3 的默认循环，去掉全部空白；5.x 版本写成 while(true) { ... }，
@@ -3296,13 +4307,13 @@ def generate_full_code(
     Generate the full content of the app_main source file and put back the User Code bodies of
     the existing code.
 
-    输出已按 LibXR 的 clang-format 风格排版（见 libxr.cpp_layout），不再用 clang-format 和
+    输出已按 LibXR 的 clang-format 风格排版（见 xr_syntax.format），不再用 clang-format 和
     NOLINT 标记保护。启用 XRobot 时为每个生成的对象输出 XR_REGISTER，并在 User Code 3 之后调用
     XROBOT_MAIN()；否则 User Code 3 的默认内容是一个无限休眠的循环。启用 XRobot 时，已有代码的
     User Code 3 若仍是这个循环（或 libxr 5.x 的默认内容 XRobotMain(peripherals);）则被清空，否则
     XROBOT_MAIN() 永远执行不到。User Code 中其他用到 HardwareContainer 的代码被拒绝（见
     reject_user_hardware_container()）。flash_map 为假表示没有 flash_map.hpp，这时不能启用数据库。
-    The output is laid out in the clang-format style of LibXR (see libxr.cpp_layout) and is
+    The output is laid out in the clang-format style of LibXR (see xr_syntax.format) and is
     not protected by clang-format and NOLINT markers. With XRobot every generated object gets
     an XR_REGISTER line and XROBOT_MAIN() is called after User Code 3; otherwise the default
     body of User Code 3 is a loop that sleeps forever. With XRobot, a User Code 3 of the
@@ -3368,16 +4379,32 @@ def generate_full_code(
     if use_xrobot:
         lines.append(f"{INDENT}XROBOT_MAIN();")
     lines.append("}")
-    generated = "\n".join(lines) + "\n"
+    generated = _assemble_source(lines)
     check_gpio_names(project_data, generated, use_xrobot)
     return _preserve_generated_regions(existing_code, generated)
 
 
-APP_MAIN_HEADER = (
-    "#pragma once\n"
-    + GENERATED_NOTICE
-    + "\n"
-    + """
+def _assemble_source(lines: list[str]) -> str:
+    """把生成的行交给 CppFileBuilder 拼成整份文件：每一行原样追加，最后解析一次。
+    Hand the generated lines to CppFileBuilder: every line is appended as written and the whole
+    file is parsed once at the end.
+
+    结果里有用户手写的 User Code 区域，所以不要求解析结果没有诊断；解析一次是为了让生成结果和读取
+    已有源码走同一套模型，生成器写出自己读不了的东西时能立刻发现。
+    The result holds hand-written User Code regions, so a clean parse is not required; the one parse
+    keeps the generated file and the reading of existing source on the same model, so a generator
+    that writes something it cannot read is caught at once.
+    """
+    builder = CppFileBuilder()
+    for line in lines:
+        builder.raw(line)
+    return builder.build().render()
+
+
+# app_main.h 中 extern "C" 声明的正文；pragma once、生成说明和空行由 app_main_header() 拼上。
+# The body of the extern "C" declaration of app_main.h; app_main_header() adds pragma once, the
+# generated-file notice and the blank line.
+APP_MAIN_HEADER_BODY = """\
 #ifdef __cplusplus
 extern "C"
 {
@@ -3387,9 +4414,20 @@ extern "C"
 
 #ifdef __cplusplus
 }
-#endif
-"""
-)
+#endif"""
+
+
+def app_main_header() -> str:
+    """app_main.h 的内容：pragma once、生成说明和 extern "C" 的声明。
+    The content of app_main.h: pragma once, the generated-file notice and the extern "C"
+    declaration.
+    """
+    builder = CppFileBuilder()
+    builder.directive("#pragma once")
+    builder.raw(GENERATED_NOTICE)
+    builder.raw("")
+    builder.raw(APP_MAIN_HEADER_BODY)
+    return builder.build(require_clean=True).render()
 
 
 def generate_flash_map_cpp(flash_info: dict) -> str:
@@ -3469,12 +4507,16 @@ def flash_map_header(flash_info: dict, mcu_model: str) -> str:
     The content of flash_map.hpp: the generated-file notice, the MCU type, the includes and the
     code of generate_flash_map_cpp().
     """
-    return (
-        f"#pragma once\n{GENERATED_NOTICE}\n// MCU: {mcu_model}\n\n"
-        '#include "main.h"\n#include "stm32_flash.hpp"\n\n'
-        + generate_flash_map_cpp(flash_info)
-        + "\n"
-    )
+    builder = CppFileBuilder()
+    builder.directive("#pragma once")
+    builder.raw(GENERATED_NOTICE)
+    builder.raw(f"// MCU: {mcu_model}")
+    builder.raw("")
+    builder.include("main.h")
+    builder.include("stm32_flash.hpp")
+    builder.raw("")
+    builder.raw(generate_flash_map_cpp(flash_info))
+    return builder.build(require_clean=True).render()
 
 
 def _remove_generated(path: str) -> bool:
@@ -3618,7 +4660,7 @@ def generate(
             os.path.basename(output_path): generate_full_code(
                 project_data, use_xrobot, existing_code, flash_info is not None
             ),
-            "app_main.h": APP_MAIN_HEADER,
+            "app_main.h": app_main_header(),
         }
         if flash_info is None:
             files["flash_map.hpp"] = None

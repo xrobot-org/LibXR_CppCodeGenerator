@@ -18,6 +18,9 @@ using namespace LibXR;
 /* User Code Begin 1 */
 /* User Code End 1 */
 
+// DMA buffers: 64-byte-aligned dma_mgr staging buffer for each I2C.
+alignas(64) static uint8_t i2c3_buf[64];
+
 extern "C" void app_main(void)
 {
   /* User Code Begin 2 */
@@ -35,14 +38,14 @@ extern "C" void app_main(void)
   static HPMGPIO pa10(HPM_GPIO0, GPIO_DI_GPIOA, 10, IRQn_GPIO0_A);
   static HPMGPIO pa3(HPM_GPIO0, GPIO_DI_GPIOA, 3, IRQn_GPIO0_A);
 
-  // I2C: blocking transfers; the DMA-backed background path runs on dma_mgr.
-  static HPMI2C i2c3(HPM_I2C3, clock_i2c3, {100000U});
+  // I2C: async transfers via dma_mgr DMA (with FIFO interrupt fallback).
+  static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});
 
   // PWM on a GPTMR comparator: the SoC has no PWM peripheral, so HPMPWM takes its GPTMR
   // fallback path; the duty comparator is fixed at 0 and SetConfig is called when
   // libxr_config sets a frequency.
   static HPMPWM pwm_gptmr0_ch1(reinterpret_cast<LibXRHpmPwmType*>(HPM_GPTMR0),
-                               clock_gptmr0, 1, 0, HPMPWM::Polarity::NORMAL);
+                               clock_gptmr0, 1, 0, PWM::Polarity::ACTIVE_HIGH);
 
   // Hardware registration
   XR_REGISTER(power_manager, LibXR::PowerManager);

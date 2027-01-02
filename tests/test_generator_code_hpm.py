@@ -19,9 +19,10 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
-from fixtures import DATA, TestCase
+from fixtures import DATA, TestCase, clang_format, requires_clang_format
 
 from libxr import generator_code_hpm as generator
 from libxr.peripheral_analyzer_hpm import parse_project
@@ -148,12 +149,15 @@ class Generation(TestCase):
         root, code = self.generate("hpm5301evklite")
         settings = yaml.safe_load((root / "User" / "libxr_config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(settings["I2C"]["i2c3"]["speed"], 100000)
+        self.assertEqual(settings["I2C"]["i2c3"]["buffer_size"], 64)
         self.assertIn("frequency", settings["PWM"]["pwm_gptmr0_ch1"])
         self.assertNotIn("USART", settings)
         self.assertNotIn("SYSTEM", settings)
-        # 速率按设置写出，重新生成只写有变化的文件之外，文本保持不变。
-        # The speed follows the setting; regenerating the same project writes the same text.
-        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, {100000U});", code)
+        # 速率和缓冲区按设置写出，重新生成只写有变化的文件之外，文本保持不变。
+        # The speed and buffer follow the settings; regenerating the same project writes the same
+        # text.
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});", code)
 
     def test_a_configured_frequency_and_gpio_renames_are_applied(self):
         root, _code = self.generate("hpm5301evklite")
@@ -199,6 +203,151 @@ class Generation(TestCase):
         self.assertIn("static HPMPWM pwm_gptmr0_ch1(", code)
         self.assertIn("XR_REGISTER(pwm_gptmr0_ch1, LibXR::PWM);", code)
 
+    def test_native_pwm_pin_signal_is_parsed_and_uses_stable_compare_index(self):
+        from libxr.pin_layout_hpm import recognize_hpm
+
+        self.assertEqual(recognize_hpm("PWM1_P_6"), ("PWM1", "PWM", "P_6"))
+        self.assertEqual(recognize_hpm("PWM1_FAULT_0"), ("PWM1", "PWM", "FAULT_0"))
+        root = synthetic_project(
+            {"PA06": "PWM1.A.P[6]", "PA02": "PWM1.A.P[2]", "PA10": "PWM1.A.FAULT[0]"},
+            soc="HPM5361",
+        )
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with self.assertNoLogs(level="WARNING"):
+            parse_project(str(root), summary=False)
+        parsed = yaml.safe_load((root / ".config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["Peripherals"]["PWM"]["PWM1"]["Channels"],
+            [{"Index": 6, "Pad": "PA06"}, {"Index": 2, "Pad": "PA02"}],
+        )
+        self.assertEqual(parsed["Peripherals"]["Other"]["PWM1"]["Pins"], {"FAULT_0": "PA10"})
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("PWM")["pwm_pwm1_ch6"] = {"frequency": 20000}
+        code = generator.generate_full_code(parsed, True, "")
+        self.assertIn(
+            "static HPMPWM pwm_pwm1_ch2(HPM_PWM1, clock_mot0, 2, 0, PWM::Polarity::ACTIVE_HIGH);",
+            code,
+        )
+        self.assertIn(
+            "static HPMPWM pwm_pwm1_ch6(HPM_PWM1, clock_mot0, 6, 1, PWM::Polarity::ACTIVE_HIGH);",
+            code,
+        )
+        self.assertIn("pwm_pwm1_ch6.SetConfig({20000});", code)
+        self.assertIn("XR_REGISTER(pwm_pwm1_ch2, LibXR::PWM);", code)
+        self.assertIn("XR_REGISTER(pwm_pwm1_ch6, LibXR::PWM);", code)
+
+    def test_enabled_usb_emits_dlm_storage_clock_device_cdc_and_terminal(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {"enable": True, "cdc": [{}]}
+        project = {
+            "Mcu": {"Type": "HPM5301"},
+            "Peripherals": {
+                "USB": {
+                    "USB0": {"Peripheral": "USB0", "Pins": {"USB_DM": "PA25", "USB_DP": "PA24"}}
+                }
+            },
+        }
+        code = generator.generate_full_code(project, True, "")
+        self.assertIn("#include <new>\n", code)
+        self.assertIn('#include "cdc_uart.hpp"\n', code)
+        self.assertNotIn("usb_descriptor_string.hpp", code)
+        self.assertIn(
+            "alignas(2048) static uint8_t usb0_storage[sizeof(HPMUSBDevice)]\n"
+            '    __attribute__((section(".noncacheable.bss")));',
+            code,
+        )
+        self.assertIn(
+            "alignas(32) static uint8_t usb0_ep1_in_buf[512]\n"
+            '    __attribute__((section(".noncacheable.bss")));',
+            code,
+        )
+        self.assertIn("DriverAsyncCondition::RegisterTickSource();", code)
+        self.assertIn("Timer::CreateTask(DriverAsyncCondition::OnTick, uint32_t{1}, 1);", code)
+        self.assertIn("clock_add_to_group(clock_usb0, 0);", code)
+        self.assertIn("usb_phy_using_internal_vbus(HPM_USB0);", code)
+        self.assertIn("static HPMHardwareID hardware_id;", code)
+        self.assertIn("static USB::CDCUart usb0_cdc(", code)
+        self.assertIn("static HPMUSBDevice* usb0 = new (usb0_storage) HPMUSBDevice(", code)
+        self.assertIn("{&usb0_strings}", code)
+        self.assertIn("{{&usb0_cdc}}", code)
+        self.assertIn("hardware_id.Data());", code)
+        self.assertIn("STDIO::read_ = usb0_cdc.Read.Port();", code)
+        self.assertIn("STDIO::write_ = usb0_cdc.Write.Port();", code)
+        self.assertIn(
+            "static auto terminal_task = Timer::CreateTask(terminal.TaskFun, &terminal, 10);",
+            code,
+        )
+        self.assertIn("XR_REGISTER(usb0_cdc, LibXR::UART);", code)
+        self.assertLess(code.index("clock_add_to_group"), code.index("new (usb0_storage)"))
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {"enable": True, "cdc": [{}]}
+        second = generator.generate_full_code(project, True, "")
+        self.assertEqual(code, second)
+        self.assertIn("/* User Code Begin 2 */", code)
+
+    def test_usb_string_descriptors_and_nonzero_cdc_terminal_are_generated(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {
+            "enable": True,
+            "manufacturer": 'Acme "Labs"',
+            "product": "Controller",
+            "serial": "ID\\01",
+            "cdc": [{}, {}],
+        }
+        generator.stm32.libxr_settings["terminal_source"] = "usb0_cdc2"
+        code = generator.generate_full_code(
+            {"Mcu": {"Type": "HPM5301"}, "Peripherals": {}}, True, ""
+        )
+        self.assertIn('Language::EN_US, "Acme \\"Labs\\"", "Controller", "ID\\\\01"', code)
+        self.assertIn("static USB::CDCUart usb0_cdc(", code)
+        self.assertIn(
+            "static USB::CDCUart usb0_cdc2(USB::Endpoint::EPNumber::EP3, "
+            "USB::Endpoint::EPNumber::EP2, USB::Endpoint::EPNumber::EP4,",
+            " ".join(code.split()),
+        )
+        self.assertIn("STDIO::read_ = usb0_cdc2.Read.Port();", code)
+        self.assertIn("STDIO::write_ = usb0_cdc2.Write.Port();", code)
+        self.assertIn("XR_REGISTER(usb0_cdc, LibXR::UART);", code)
+        self.assertIn("XR_REGISTER(usb0_cdc2, LibXR::UART);", code)
+
+    def test_usb_terminal_source_none_omits_terminal(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        user = root / "User"
+        user.mkdir()
+        (user / "libxr_config.yaml").write_text(
+            "terminal_source: none\nUSB:\n  usb0:\n    enable: true\n", encoding="utf-8"
+        )
+        generator.generate(str(root / ".config.yaml"), str(user / "app_main.cpp"), True, "")
+        code = (user / "app_main.cpp").read_text(encoding="utf-8")
+        self.assertIn("static USB::CDCUart usb0_cdc(", code)
+        self.assertNotIn("STDIO::read_", code)
+        self.assertNotIn("Terminal<", code)
+
+    def test_usb_enable_type_is_validated_even_when_usb_is_disabled(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {"enable": "false"}
+        with self.assertLogs(level="ERROR") as logs, self.assertRaises(SystemExit):
+            generator.generate_full_code({"Mcu": {"Type": "HPM5301"}, "Peripherals": {}}, True, "")
+        self.assertIn("USB.usb0.enable", "\n".join(logs.output))
+
+    def test_usb_descriptor_strings_must_be_text(self):
+        generator.initialize_registry(True)
+        generator.reset_settings()
+        generator.stm32._settings("USB")["usb0"] = {
+            "enable": True,
+            "manufacturer": 123,
+        }
+        with self.assertRaises(generator.stm32.LibXRConfigError) as raised:
+            generator.generate_full_code({"Mcu": {"Type": "HPM5301"}, "Peripherals": {}}, True, "")
+        self.assertIn("USB.usb0.manufacturer", str(raised.exception))
+
     def test_a_soc_with_a_pwm_peripheral_generates_no_gptmr_object(self):
         # 5361 有 PWM 外设：蜂鸣器和加热器的 GPTMR 比较器只作展示，不生成对象也不登记。
         # A HPM5361 has a PWM peripheral: the GPTMR comparators of the buzzer and the
@@ -231,6 +380,8 @@ class Generation(TestCase):
         self.assertNotIn("XROBOT_MAIN();", code)
         # 对象照旧生成。
         # The objects are still generated.
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});", code)
         self.assertIn("static HPMPWM pwm_gptmr0_ch1(", code)
 
     def test_power_manager_is_generated_always_and_registered_only_with_xrobot(self):
@@ -252,7 +403,7 @@ class Generation(TestCase):
         )
         with self.assertLogs(level="ERROR") as logs, self.assertRaises(SystemExit):
             generator.generate(str(root / ".config.yaml"), str(output), True, "")
-        self.assertIn("a name of the HPM SDK or of the generated code", "\n".join(logs.output))
+        self.assertIn("is already used by the PowerManager object", "\n".join(logs.output))
 
 
 class Notices(TestCase):
@@ -557,14 +708,16 @@ class GenerationChecks(TestCase):
     def test_unusable_gpio_names_are_listed_together(self):
         self.assertGenerationFails(
             "GPIO:\n  pa10: int\n  pa3: HPM_GPIO0\n",
-            "GPIO.pa10 'int': a C++ keyword",
-            "GPIO.pa3 'HPM_GPIO0': a name of the HPM SDK or of the generated code",
+            "GPIO.pa10 'int': is a C++ keyword",
+            "GPIO.pa3 'HPM_GPIO0': is a name of the HPM SDK",
         )
         for name, problem in (
-            ("timebase", "a name of the HPM SDK or of the generated code"),
-            ("i2c3", "already the name of a I2C object"),
-            ("__led", "a reserved C++ identifier"),
-            ("1led", "not a valid C++ identifier"),
+            ("timebase", "collides with a name the generated code uses"),
+            ("PWM", "collides with a name the generated code uses"),
+            ("i2c3", "is already used by the I2C object"),
+            ("i2c3_buf", "collides with a name the generated code uses"),
+            ("__led", "is a reserved C++ identifier"),
+            ("1led", "is not a valid C++ identifier"),
         ):
             with self.subTest(name=name):
                 generator.initialize_registry(False)
@@ -572,15 +725,15 @@ class GenerationChecks(TestCase):
                 self.assertGenerationFails(f"GPIO:\n  pa10: '{name}'\n", problem)
 
     def test_sdk_macros_and_generated_names_are_refused_and_plain_names_pass(self):
-        # 审查 C1：类函数宏和生成代码用到的名字（NORMAL 是 PWM 的极性）不能用；gpio_led 可以。
-        # Review C1: function-like macros and names the generated code uses (NORMAL is the
-        # polarity of the PWM) are refused; gpio_led is fine.
+        # 审查 C1：类函数宏和生成代码用到的名字（ACTIVE_HIGH 是 PWM 的极性）不能用；gpio_led 可以。
+        # Review C1: function-like macros and names the generated code uses (ACTIVE_HIGH is
+        # the polarity of the PWM) are refused; gpio_led is fine.
         self.assertGenerationFails("GPIO:\n  pa10: MAX\n", "GPIO.pa10 'MAX'")
         generator.initialize_registry(False)
         generator.reset_settings()
         self.assertGenerationFails(
-            "GPIO:\n  pa10: NORMAL\n",
-            "the generated code uses the names for something else: NORMAL",
+            "GPIO:\n  pa10: ACTIVE_HIGH\n",
+            "GPIO.pa10 'ACTIVE_HIGH': collides with a name the generated code uses",
         )
         generator.initialize_registry(False)
         generator.reset_settings()
@@ -590,12 +743,56 @@ class GenerationChecks(TestCase):
     def test_a_null_or_literal_speed_is_read_as_on_the_other_platforms(self):
         # 审查 C3：null 用默认值，字符串按整数字面量读。
         # Review C3: null takes the default, a string is read as an integer literal.
-        _root, code = self.generate("I2C:\n  i2c3:\n    speed:\n")
+        _root, code = self.generate("I2C:\n  i2c3:\n    speed:\n    buffer_size:\n")
         self.assertIn("{100000U}", code)
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
         generator.initialize_registry(False)
         generator.reset_settings()
-        _root, code = self.generate("I2C:\n  i2c3:\n    speed: '0x61A80'\n")
+        _root, code = self.generate(
+            "I2C:\n  i2c3:\n    speed: '0x61A80'\n    buffer_size: '0x80'\n"
+        )
         self.assertIn("{400000U}", code)
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[128];", code)
+
+    def test_an_i2c_buffer_size_must_be_a_multiple_of_64(self):
+        for value in ("0", "-64", "abc", "1.5", "true"):
+            with self.subTest(value=value):
+                self.assertGenerationFails(
+                    f"I2C:\n  i2c3:\n    buffer_size: {value}\n",
+                    "I2C.i2c3.buffer_size",
+                    "is not a positive integer",
+                )
+        for value in (1, 32, 100):
+            with self.subTest(value=value):
+                self.assertGenerationFails(
+                    f"I2C:\n  i2c3:\n    buffer_size: {value}\n",
+                    "I2C.i2c3.buffer_size",
+                    "not a multiple of 64",
+                )
+
+    def test_multiple_i2c_instances_bind_independent_buffers(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        config_path = root / ".config.yaml"
+        project = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        project["Peripherals"]["I2C"]["I2C2"] = {
+            "Peripheral": "I2C2",
+            "Pins": {"SCL": "PB11", "SDA": "PB10"},
+        }
+        config_path.write_text(yaml.safe_dump(project), encoding="utf-8")
+        (root / "User").mkdir()
+        (root / "User" / "libxr_config.yaml").write_text(
+            "I2C:\n  i2c2:\n    buffer_size: 128\n  i2c3:\n    buffer_size: 64\n",
+            encoding="utf-8",
+        )
+        output = root / "User" / "app_main.cpp"
+        generator.generate(str(config_path), str(output), True, "")
+        code = output.read_text(encoding="utf-8")
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[64];", code)
+        self.assertIn("alignas(64) static uint8_t i2c2_buf[128];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {100000U});", code)
+        self.assertIn("static HPMI2C i2c2(HPM_I2C2, clock_i2c2, i2c2_buf, {100000U});", code)
 
     def test_a_gpio_rename_must_be_a_name(self):
         self.assertGenerationFails("GPIO:\n  pa10: 5\n", "GPIO.pa10 5 is not a name")
@@ -616,11 +813,12 @@ class GenerationChecks(TestCase):
         # The file writes I2C3, PWM_GPTMR0_CH1 and PA10: generation reads these entries as libxr
         # pins does, and writes no second, lower-case copy.
         root, code = self.generate(
-            "I2C:\n  I2C3:\n    speed: 400000\n"
+            "I2C:\n  I2C3:\n    speed: 400000\n    buffer_size: 128\n"
             "PWM:\n  PWM_GPTMR0_CH1:\n    frequency: 1000\n"
             "GPIO:\n  PA10: LED\n"
         )
-        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, {400000U});", code)
+        self.assertIn("alignas(64) static uint8_t i2c3_buf[128];", code)
+        self.assertIn("static HPMI2C i2c3(HPM_I2C3, clock_i2c3, i2c3_buf, {400000U});", code)
         self.assertIn("pwm_gptmr0_ch1.SetConfig({1000});", code)
         self.assertIn("static HPMGPIO LED(", code)
         settings = self.settings(root)
@@ -651,6 +849,112 @@ class GenerationChecks(TestCase):
         notice = " ".join(line.removeprefix("//").strip() for line in code.splitlines()[:6])
         self.assertIn("defines the pins in init_bsp_pins(), which main.c does not call", notice)
 
+        with self.assertRaises(SystemExit), self.assertLogs(level="ERROR") as logs:
+            self.generate("GPIO:\n  pa10: 'foo /*'\n  pa3: timebase\n")
+        error_text = "\n".join(logs.output)
+        self.assertIn("GPIO.pa10 'foo /*': is not a valid C++ identifier", error_text)
+        self.assertIn(
+            "GPIO.pa3 'timebase': collides with a name the generated code uses", error_text
+        )
+
+        generator.initialize_registry(False)
+        generator.reset_settings()
+        with self.assertRaises(SystemExit), self.assertLogs(level="ERROR") as dup_logs:
+            self.generate("GPIO:\n  pa10: same_led\n  pa3: same_led\n")
+        dup_text = "\n".join(dup_logs.output)
+        self.assertNotIn("GPIO.pa10 'same_led'", dup_text)
+        self.assertIn("GPIO.pa3 'same_led': is already used by the GPIO object", dup_text)
+
+    def test_long_hpmpc_path_notice_wraps_within_90_columns(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        config = root / ".config.yaml"
+        loaded = yaml.safe_load(config.read_text(encoding="utf-8"))
+        loaded["Hpmpc"] = "/".join(["nested_board_dir"] * 8) + "/tool_config.hpmpc"
+        config.write_text(yaml.dump(loaded), encoding="utf-8")
+        (root / "User").mkdir()
+        output = root / "User" / "app_main.cpp"
+        generator.generate(str(config), str(output), True, "")
+        notice_lines = []
+        for line in output.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("//"):
+                break
+            notice_lines.append(line)
+        self.assertGreaterEqual(len(notice_lines), 3)
+        for line in notice_lines[1:]:
+            self.assertLessEqual(len(line), 90, msg=f"HPM notice line too long: {line!r}")
+
+    def test_parse_project_exits_when_save_to_yaml_fails(self):
+        root = project_of("hpm5301evklite")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        with (
+            mock.patch("libxr.peripheral_analyzer_hpm._save_to_yaml", return_value=False),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            parse_project(str(root), summary=False)
+        self.assertEqual(raised.exception.code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GeneratedThroughTheFileBuilder(Generation):
+    """app_main 由 CppFileBuilder 拼装，因此生成结果能被 xr-syntax 自己解析。
+    app_main is assembled by CppFileBuilder, so the generated source is something xr-syntax can
+    parse itself.
+    """
+
+    def test_the_generated_source_parses_without_diagnostics(self):
+        from xr_syntax.cpp import CppDocument
+
+        _root, code = self.generate("hpm5301evklite")
+        document = CppDocument.parse(code.encode("utf-8"))
+        self.assertEqual(document.diagnostics, ())
+        self.assertEqual(document.render_bytes(), code.encode("utf-8"))
+
+    def test_the_regenerated_source_is_the_same_bytes(self):
+        _root, code = self.generate("hpm5301evklite")
+        root, _ = self.generate("hpm5301evklite")
+        self.assertEqual((root / "User" / "app_main.cpp").read_bytes(), code.encode("utf-8"))
+
+    @requires_clang_format
+    def test_the_generated_body_matches_clang_format(self):
+        for name in ("hpm5301evklite", "rmcs_slave_lite"):
+            with self.subTest(name=name):
+                _root, code = self.generate(name)
+                body = code.split("using namespace LibXR;", 1)[1]
+                formatted = clang_format(code, "app_main.cpp").split("using namespace LibXR;", 1)[1]
+                self.assertEqual(formatted, body)
+        # 启用双路 USB CDC、终端与 HPM5361 原生 PWM 时，生成体同样与 clang-format 逐字节一致且无
+        # xr-syntax 诊断。
+        # With dual USB CDCs, terminal and native HPM5361 PWM enabled, the generated body matches
+        # clang-format byte-for-byte and parses without xr-syntax diagnostics.
+        from xr_syntax.cpp import CppDocument
+
+        root = synthetic_project(
+            {"PA06": "PWM1.A.P[6]", "PA25": "USBPHY.A.USB_DM", "PA24": "USBPHY.A.USB_DP"},
+            soc="HPM5361",
+        )
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        parse_project(str(root), summary=False)
+        user = root / "User"
+        user.mkdir()
+        (user / "libxr_config.yaml").write_text(
+            "terminal_source: usb0_cdc2\n"
+            "PWM:\n  pwm_pwm1_ch6:\n    frequency: 20000\n"
+            "USB:\n  usb0:\n    enable: true\n    high_speed: true\n"
+            "    manufacturer: XRobot\n    product: HPM5361 USB\n    serial: HPM-\n"
+            "    cdc:\n      - {}\n      - interface: Debug\n",
+            encoding="utf-8",
+        )
+        with self.assertLogs(level="INFO"):
+            generator.generate(str(root / ".config.yaml"), str(user / "app_main.cpp"), True, "")
+        code = (user / "app_main.cpp").read_text(encoding="utf-8")
+        document = CppDocument.parse(code.encode("utf-8"))
+        self.assertEqual(document.diagnostics, ())
+        self.assertEqual(document.render_bytes(), code.encode("utf-8"))
+        body = code.split("using namespace LibXR;", 1)[1]
+        formatted = clang_format(code, "app_main.cpp").split("using namespace LibXR;", 1)[1]
+        self.assertEqual(formatted, body)

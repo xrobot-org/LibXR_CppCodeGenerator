@@ -2,21 +2,19 @@
 libxr gen for an HPM project: generate User/app_main.cpp and libxr_config.yaml from the
 project YAML.
 
-时钟和引脚都由 Pinmux Tool 配置（根目录 main.c 调用 init_bsp_pins 等函数），main.c 是 BSP 的
-财产，生成代码只写 User/ 下的 app_main。对象全部使用 SDK 的宏（HPM_GPIO0、GPIO_DI_GPIOx、
-IRQn_GPIO0_x、HPM_I2Cn、HPM_GPTMRn、clock_i2cn、clock_gptmrn），布局沿 bsp_stm32f103。设置来自
-libxr_config.yaml（首次生成把默认值写进该文件，已有值保持不变）：I2C 的速率，PWM 的频率，GPIO
-的改名表。
-Clocks and pins are configured by the Pinmux Tool (the root main.c calls init_bsp_pins and
-friends), main.c stays BSP-owned, and the generated code is only the app_main under User/.
-Every object uses the SDK macros (HPM_GPIO0, GPIO_DI_GPIOx, IRQn_GPIO0_x, HPM_I2Cn, HPM_GPTMRn,
-clock_i2cn, clock_gptmrn), and the layout follows bsp_stm32f103. The settings come from
-libxr_config.yaml (the first generation writes the defaults into the file and keeps the values
-that are already there): the I2C speed, the PWM frequency and the renames of the GPIO pins.
+BSP 的 main.c 调用 Pinmux Tool 生成的引脚和时钟初始化函数。生成器只写 User/ 下的文件。
+libxr_config.yaml 配置 I2C 速率和 DMA 缓冲区长度、PWM 频率、GPIO 改名和可选的 USB0 设备。
+启用 USB0 时，生成的 app_main 打开 USB0 时钟，默认将终端绑定到第一路 CDC。
+The BSP's main.c calls the pin and clock setup functions from the Pinmux Tool. The generator
+writes only under User/. libxr_config.yaml configures I2C speed and DMA buffer size, PWM
+frequency, GPIO names and the optional USB0 device. With USB0 enabled, app_main enables
+its clock and defaults the terminal to the first CDC interface.
 
 对象名：GPIO 默认按引脚命名（pb11，端口字母小写加行号，用户 2026-10-07 确认），libxr_config 的
-GPIO 段把它映射到新名字；I2C 用外设名的小写（i2c3），PWM 是 pwm_gptmr0_ch1。HPM 的 .hpmpc 不带
-速率和频率，I2C 默认 100 kHz，PWM 只在 libxr_config 给出频率时调用 SetConfig。GPIO 中断遵循
+GPIO 段把它映射到新名字；I2C 用外设名的小写（i2c3）及其 64 字节对齐的 DMA 暂存区（i2c3_buf），
+PWM 是 pwm_gptmr0_ch1。HPM 的 .hpmpc 不带速率、缓冲区长度和频率，I2C 默认 100 kHz / 64 字节
+（且生成器统一要求为 64 字节整数倍以满足编译期 cache 行对齐）；开启 DMA 时异步读上限受
+buffer_size 约束（超限返回 ErrorCode::SIZE_ERR，双段写超限回退 FIFO 中断），PWM 只在 libxr_config 给出频率时调用 SetConfig。GPIO 中断遵循
 STM32 的约定（模型 O1）：生成器只创建对象（HPM 上带端口 IRQ），边沿来自 pinmux；RegisterCallback
 和 EnableInterrupt 属于消费者（Module 或 User Code）。UART、SPI 和 MCAN 只被识别，不生成对象
 （适配层还没合入 libxr）。GPTMR 上的 PWM 走 HPMPWM 的 fallback 路径，只在 SoC 没有 PWM 外设时
@@ -25,9 +23,13 @@ STM32 的约定（模型 O1）：生成器只创建对象（HPM 上带端口 IRQ
 它拒绝。
 Object names: a GPIO defaults to its pin name (pb11, the lower-case port letter plus the line,
 confirmed by the user 2026-10-07) and the GPIO section of libxr_config maps it to a new name; an
-I2C takes the lower-case peripheral name (i2c3) and a PWM is pwm_gptmr0_ch1. The .hpmpc of an
-HPM carries no speed or frequency, so an I2C starts at 100 kHz and a PWM calls SetConfig only
-when libxr_config gives a frequency. GPIO interrupts follow the STM32 convention (model O1):
+I2C takes the lower-case peripheral name (i2c3) with a 64-byte-aligned DMA staging buffer
+(i2c3_buf), and a PWM is pwm_gptmr0_ch1. The .hpmpc of an HPM carries no speed, buffer size or
+frequency, so an I2C starts at 100 kHz / 64 bytes (enforced uniformly as a multiple of 64 bytes
+for compile-time cache-line alignment; async DMA reads exceeding buffer_size return
+ErrorCode::SIZE_ERR while two-segment writes fall back to FIFO IRQ) and a PWM calls SetConfig
+only when libxr_config gives a frequency. GPIO interrupts follow the STM32
+convention (model O1):
 the generator creates the object only (with its port IRQ on HPM), the edge comes from the
 pinmux, and RegisterCallback and EnableInterrupt belong to the consumer (a Module or the User
 Code). UART, SPI and MCAN are recognized but generate no objects (the adapters are still held
@@ -40,74 +42,67 @@ evaluate build options and rejects an XR_REGISTER inside a guard.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
 import sys
 
+from xr_syntax.format import Braces, layout_statement
 from xr_syntax.i18n import tr
 
 from libxr import generator_code_stm32 as stm32
 from libxr import pin_layout
-from libxr.cpp_layout import Braces, layout
-from libxr.generator_code_stm32 import CPP_KEYWORDS, GENERATED_NOTICE, INDENT
+from libxr.generator_code_stm32 import GENERATED_NOTICE, INDENT
 
 # generator_code_stm32 的其余接口（登记表、设置、写入助手）经模块属性访问：测试会用
 # importlib.reload 重载它，直接导入的名字会指向重载前的旧全局对象。
 # The rest of the generator_code_stm32 interface (the registry, the settings, the writing
 # helpers) is reached through module attributes: tests reload it with importlib.reload, and
 # directly imported names would keep pointing at the pre-reload global objects.
-# HPM 各设置段的默认值；STM32 段（USART/TIM/USB……）以及终端设置（HPM 生成器不创建 UART，
-# 没有终端）不适用于 HPM，生成前从默认集合中剔除；文件里写了的照常读入。
-# The defaults of the HPM settings sections; the STM32 sections (USART/TIM/USB, ...) and the
-# terminal settings (the HPM generator creates no UART, so there is no terminal) do not apply
-# to HPM and are removed from the default set before generation; written in the file, they
-# are read as usual.
-HPM_DEFAULTS = {"I2C": {"speed": 100000}}
+HPM_DEFAULTS = {"I2C": {"speed": 100000, "buffer_size": 64}}
+# USB0 默认关闭。选中 CDC 作为终端源时再补齐终端设置。
+# USB0 is opt-in. Fill in terminal defaults when a CDC interface is selected.
+USB_DEFAULT = {
+    "enable": False,
+    "high_speed": False,
+    "tx_buffer_size": 512,
+    "rx_buffer_size": 512,
+    "vid": 4617,
+    "pid": 1,
+    "bcd": 256,
+    "manufacturer": "",
+    "product": "",
+    "serial": "",
+    "cdc": [{"queue_size": 8, "tx_fifo_size": 512, "rx_fifo_size": 512}],
+}
 STM32_ONLY_SECTIONS = (
-    "terminal_source",
-    "Terminal",
+    "software_timer",
     "ADC",
     "TIM",
     "CAN",
     "FDCAN",
-    "USB",
     "database",
-    "software_timer",
     "USART",
     "SYSTEM",
 )
 # HPM 的 I2C 驱动只接受这三个速率（hpm_i2c.hpp 的构造说明）。
 # The HPM I2C driver accepts only these three rates (the constructor notes of hpm_i2c.hpp).
 I2C_SPEEDS = (100000, 400000, 1000000)
+# HPM I2C 在编译期存在 hpm_l1c_drv.h（LIBXR_HPM_I2C_HAS_L1C=1）时断言 DMA 缓冲区地址与长度均按
+# HPM_L1C_CACHELINE_SIZE（64 字节）对齐（hpm_i2c.cpp）；生成器统一按 64 字节约束。
+# When hpm_l1c_drv.h is available at compile time (LIBXR_HPM_I2C_HAS_L1C=1), HPMI2C asserts that
+# both the DMA buffer address and length are multiples of HPM_L1C_CACHELINE_SIZE (64 bytes,
+# hpm_i2c.cpp); the generator enforces 64-byte alignment uniformly.
+I2C_DMA_ALIGN = 64
 # GPTMR fallback 路径的占空比比较器固定为 0，重装比较器由驱动取另一个（hpm_pwm.cpp）。
 # The duty comparator of the GPTMR fallback path is fixed at 0; the driver takes the other
 # one for the reload comparator (hpm_pwm.cpp).
 PWM_DUTY_CMP = 0
+# HPM5300 USB DCD 硬件端点槽上限（EP0..EP7，hpm_soc_feature.h USB_SOC_DCD_MAX_ENDPOINT_COUNT）。
+# Hardware endpoint count of the HPM5300 USB DCD (EP0..EP7, USB_SOC_DCD_MAX_ENDPOINT_COUNT).
+HPM_USB_MAX_ENDPOINTS = 8
 
-IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
-# 生成的 app_main 里用到的名字：GPIO 对象不能叫这些。
-# The names the generated app_main uses: a GPIO object must not be called any of them.
-GENERATED_NAMES = frozenset(
-    {
-        "app_main",
-        "main",
-        "timebase",
-        "power_manager",
-        "PlatformInit",
-        "LibXR",
-        "Thread",
-        "UINT32_MAX",
-        "HPMTimebase",
-        "HPMPowerManager",
-        "HPMGPIO",
-        "HPMI2C",
-        "HPMPWM",
-        "LibXRHpmPwmType",
-        "XR_REGISTER",
-        "XROBOT_MAIN",
-    }
-)
 # HPM SDK 的宏和枚举值的前缀（HPM_GPIO0、GPIO_DI_GPIOA、IRQn_GPIO0_A、clock_i2c3、
 # ATTR_ALIGN……）。gpio_led、board_led 这样的普通名字不在其中。
 # The prefixes of the HPM SDK macros and enumerators (HPM_GPIO0, GPIO_DI_GPIOA, IRQn_GPIO0_A,
@@ -156,23 +151,6 @@ SDK_MACROS = frozenset(
 )
 
 
-def _comment(text: str, indent: str = "") -> list[str]:
-    """一段注释折行成不超过 90 列的行，每行带 indent 缩进和 "// " 前缀。
-    Wrap a comment into lines of at most 90 columns; every line carries the indent and the
-    "// " prefix.
-    """
-    words, lines, line = text.split(), [], ""
-    for word in words:
-        if line and len(line) + 1 + len(word) > 85:
-            lines.append(f"{indent}// {line}")
-            line = word
-        else:
-            line = f"{line} {word}".strip()
-    if line:
-        lines.append(f"{indent}// {line}")
-    return lines
-
-
 def _fail(message: str):
     """记录错误并以状态 1 退出。
     Log an error and exit with status 1.
@@ -217,7 +195,7 @@ def _object_name(name: str, kind: str) -> str:
     otherwise an error is logged and generation exits.
     """
     name = name.lower()
-    if not IDENTIFIER.fullmatch(name):
+    if not stm32.CPP_IDENTIFIER.fullmatch(name):
         _fail(
             tr(
                 f"{name} is not a valid C++ identifier; rename the instance in the Pinmux Tool",
@@ -250,25 +228,38 @@ def _setting_int(key: str, value) -> int:
 
 
 def _peripherals(project_data: dict) -> dict[str, list]:
-    """工程 YAML 中的外设对象：kind -> [(对象名, 实例名, 记录, PWM 通道)]，按 YAML 顺序，同时
-    登记进 XR_REGISTER 的对象表。
+    """工程 YAML 中的外设对象：kind -> [(对象名, 实例名, 记录, 通道信息)]，按 YAML 顺序，同时
+    登记进 XR_REGISTER 的对象表（USB 设备本身不入表，启用的 CDC 串口在 _usb_section 登记）。
     The peripheral objects of the project YAML: kind -> [(object name, instance name, record,
-    PWM channel)], in YAML order, registered into the XR_REGISTER table as well.
+    channel info)], in YAML order, registered into the XR_REGISTER table as well (the USB
+    device itself is not registered; enabled CDC UARTs register in _usb_section).
     """
     result: dict[str, list] = {}
     for kind, records in project_data.get("Peripherals", {}).items():
-        if kind == "Other":
+        if kind in ("Other", "USB"):
             continue
         objects = []
         for instance, record in records.items():
             if kind == "PWM":
-                # GPTMR 的对象名 pwm_gptmr0_ch1；通道序号是 pinmux 的比较器序号。
-                # The object name of a GPTMR is pwm_gptmr0_ch1; the channel index is the
-                # comparator index of the pinmux.
-                for channel in record.get("Channels", []):
-                    index = channel["Index"]
-                    name = _object_name(f"pwm_{str(instance).lower()}_ch{index}", "PWM")
-                    objects.append((name, instance, record, index))
+                channels = sorted(record.get("Channels", []), key=lambda channel: channel["Index"])
+                is_native = str(instance).upper().startswith("PWM")
+                if (
+                    not channels
+                    or len({channel["Index"] for channel in channels}) != len(channels)
+                    or any(channel["Index"] < 0 for channel in channels)
+                ):
+                    _fail(tr("Invalid HPM PWM channel list", "HPM PWM 通道列表无效"))
+                for compare_index, channel in enumerate(channels):
+                    output_index = channel["Index"]
+                    name = _object_name(f"pwm_{str(instance).lower()}_ch{output_index}", "PWM")
+                    objects.append(
+                        (
+                            name,
+                            instance,
+                            record,
+                            (output_index, compare_index if is_native else PWM_DUTY_CMP),
+                        )
+                    )
                     stm32._register_device(name, "PWM")
             else:
                 name = _object_name(str(record["Peripheral"]), kind)
@@ -278,13 +269,23 @@ def _peripherals(project_data: dict) -> dict[str, list]:
     return result
 
 
-def _gpio_names(project_data: dict) -> dict[str, dict]:
+def _hpm_vendor_problem(name: str) -> str:
+    """HPM GPIO 对象名与 HPM SDK 宏/名字重名时返回原因；不冲突返回空串。
+    Why an HPM GPIO object name collides with an HPM SDK macro or symbol; empty when free.
+    """
+    if name in SDK_MACROS or SDK_NAME.fullmatch(name):
+        return tr("is a name of the HPM SDK", "是 HPM SDK 使用的名字")
+    return ""
+
+
+def _gpio_names(
+    project_data: dict,
+) -> tuple[dict[str, dict], list[tuple[str, str]], dict[str, str], list[str]]:
     """GPIO 对象的名字：默认按引脚（pb11），libxr_config 的 GPIO 段把它映射到新名字，值为
-    null 的改名保留默认名；名字必须合法且唯一，不满足时报错退出，改名单里没有的引脚给出警告。
+    null 的改名保留默认名；收集统一名检查所需的条目、已用对象及类型错误。
     The names of the GPIO objects: the pin name (pb11) by default, which the GPIO section of
-    libxr_config maps to a new one while a null rename keeps the default; a name that is not a
-    valid unique identifier logs an error and generation exits, and a rename that names no pin is
-    warned about.
+    libxr_config maps to a new one while a null rename keeps the default; collects entries for
+    post-generation unified name collision checks along with type errors.
     """
     gpio = project_data.get("GPIO", {})
     if not isinstance(stm32.libxr_settings.get("GPIO") or {}, dict):
@@ -315,11 +316,13 @@ def _gpio_names(project_data: dict) -> dict[str, dict]:
                 )
             )
     names: dict[str, dict] = {}
-    problems = []
+    entries: list[tuple[str, str]] = []
+    existing_objects: dict[int, str] = {}
+    type_errors: list[str] = []
     for label, pin in gpio.items():
         rename = renames.setdefault(keys[label], None)
         if rename is not None and not isinstance(rename, str):
-            problems.append(
+            type_errors.append(
                 tr(
                     f"GPIO.{keys[label]} {rename!r} is not a name",
                     f"GPIO.{keys[label]} {rename!r} 不是名字",
@@ -327,47 +330,14 @@ def _gpio_names(project_data: dict) -> dict[str, dict]:
             )
             continue
         name = rename or label
-        problem = _gpio_name_problem(name)
-        if problem:
-            problems.append(f"GPIO.{keys[label]} {name!r}: {problem}")
-            continue
-        stm32._register_device(name, "GPIO")
-        names[name] = pin
-    if problems:
-        _fail(
-            tr(
-                f"{stm32.libxr_config_origin}: rename these GPIO objects:\n  ",
-                f"{stm32.libxr_config_origin}：请重命名以下 GPIO 对象：\n  ",
-            )
-            + "\n  ".join(problems)
-        )
-    return names
-
-
-def _gpio_name_problem(name: str) -> str:
-    """GPIO 对象名不能用的原因；能用时为空串。名字必须是合法的 C++ 标识符，不是关键字或保留
-    标识符，不与 SDK 的宏和函数、生成代码用到的名字或其他对象重名。
-    Why a GPIO object name cannot be used; empty when it can. The name must be a valid C++
-    identifier that is no keyword or reserved identifier and does not collide with an SDK macro
-    or function, a name the generated code uses or another object.
-    """
-    if not IDENTIFIER.fullmatch(name):
-        return tr("not a valid C++ identifier", "不是合法的 C++ 标识符")
-    if name in CPP_KEYWORDS:
-        return tr("a C++ keyword", "是 C++ 关键字")
-    if "__" in name or re.match(r"_[A-Z]", name):
-        return tr("a reserved C++ identifier", "是 C++ 保留标识符")
-    if name in GENERATED_NAMES or name in SDK_MACROS or SDK_NAME.fullmatch(name):
-        return tr(
-            "a name of the HPM SDK or of the generated code",
-            "是 HPM SDK 或生成代码使用的名字",
-        )
-    if name in stm32.registered_devices:
-        return tr(
-            f"already the name of a {stm32.registered_devices[name]} object",
-            f"已是一个 {stm32.registered_devices[name]} 对象的名字",
-        )
-    return ""
+        idx = len(entries)
+        entries.append((name, f"GPIO.{keys[label]} {name!r}:"))
+        if name in stm32.registered_devices:
+            existing_objects[idx] = stm32.registered_devices[name]
+        elif stm32.CPP_IDENTIFIER.fullmatch(name):
+            stm32._register_device(name, "GPIO")
+            names[name] = pin
+    return names, entries, existing_objects, type_errors
 
 
 def _pull_text(pad_ctls: dict) -> str:
@@ -404,7 +374,7 @@ def _gpio_section(project_data: dict, gpio: dict[str, dict]) -> list[str]:
     functions = _functions_text(project_data)
     summary = ", ".join(_gpio_description(label, pin) for label, pin in gpio.items())
     verb = "configured" if _main_calls(project_data) else "defines (main.c does not call it)"
-    lines = _comment(
+    lines = stm32.wrap_comment(
         f"GPIO: {functions} {verb} {summary}. The interrupt edge comes from the pinmux "
         "and every object carries its port IRQ; RegisterCallback and EnableInterrupt belong "
         "to the consumer (a Module or the User Code).",
@@ -412,21 +382,39 @@ def _gpio_section(project_data: dict, gpio: dict[str, dict]) -> list[str]:
     )
     for label, pin in gpio.items():
         port = pin["Port"]
-        lines += layout(
+        lines += layout_statement(
             f"static HPMGPIO {label}",
             ["HPM_GPIO0", f"GPIO_DI_GPIO{port}", str(pin["Line"]), f"IRQn_GPIO0_{port}"],
         )
     return lines
 
 
+def _i2c_buffer_size(name: str) -> int:
+    """I2C 实例的 DMA 缓冲区长度（正整数，且为 64 字节的整数倍）。
+    The DMA buffer size of an I2C instance (a positive integer multiple of 64 bytes).
+    """
+    size = _setting_int(f"I2C.{name}.buffer_size", _instance_settings("I2C", name)["buffer_size"])
+    if size % I2C_DMA_ALIGN != 0:
+        _fail(
+            tr(
+                f"libxr_config.yaml: I2C.{name}.buffer_size {size} is not a multiple of "
+                f"{I2C_DMA_ALIGN}; HPMI2C requires {I2C_DMA_ALIGN}-byte alignment",
+                f"libxr_config.yaml：I2C.{name}.buffer_size {size} 不是 {I2C_DMA_ALIGN} 的倍数；"
+                f"HPMI2C 要求按 {I2C_DMA_ALIGN} 字节对齐",
+            )
+        )
+    return size
+
+
 def _i2c_section(i2cs: list) -> list[str]:
-    """I2C 对象：速率是 libxr_config 中的设置，驱动只接受固定的几档。
-    The I2C objects: the speed is a setting of libxr_config, and the driver accepts only the
-    fixed rates.
+    """I2C 对象：速率和缓冲区长度是 libxr_config 中的设置，驱动只接受固定的几档速率并要求
+    64 字节对齐的 DMA 暂存缓冲区。
+    The I2C objects: the speed and DMA buffer size are settings of libxr_config; the driver
+    accepts only the fixed rates and requires a 64-byte-aligned DMA staging buffer.
     """
     if not i2cs:
         return []
-    lines = [f"{INDENT}// I2C: blocking transfers; the DMA-backed background path runs on dma_mgr."]
+    lines = [f"{INDENT}// I2C: async transfers via dma_mgr DMA (with FIFO interrupt fallback)."]
     for name, instance, _record, _channel in i2cs:
         speed = _setting_int(f"I2C.{name}.speed", _instance_settings("I2C", name)["speed"])
         if speed not in I2C_SPEEDS:
@@ -439,42 +427,63 @@ def _i2c_section(i2cs: list) -> list[str]:
                     f"{', '.join(map(str, I2C_SPEEDS))} 之一；HPM 的 I2C 驱动只支持这几档",
                 )
             )
-        lines += layout(
+        lines += layout_statement(
             f"static HPMI2C {name}",
-            [f"HPM_{instance}", f"clock_{instance.lower()}", Braces(f"{speed}U")],
+            [f"HPM_{instance}", f"clock_{instance.lower()}", f"{name}_buf", Braces(f"{speed}U")],
         )
     return lines
 
 
 def _pwm_section(pwms: list) -> list[str]:
-    """PWM 对象：GPTMR 的每个比较器输出一个 HPMPWM，占空比比较器固定为 0；对象只在 SoC 没有
-    PWM 外设时生成（解析已判定，HPMPWM 在那里走 GPTMR fallback 路径），libxr_config.yaml 中
-    给出频率时才调用 SetConfig。对象和登记都不能包 #if：xrobot 的生成器无法判断编译选项，
-    guard 里的 XR_REGISTER 会被它拒绝。
-    The PWM objects: one HPMPWM per comparator output of a GPTMR, with the duty comparator
-    fixed at 0; an object is generated only when the SoC has no PWM peripheral (decided by
-    the parse, where HPMPWM takes its GPTMR fallback path). SetConfig is called when the
-    frequency is set in libxr_config.yaml. Neither the objects nor the registrations may sit
-    inside #if: xrobot's generator cannot evaluate build options and rejects an XR_REGISTER
-    inside a guard.
+    """PWM 对象：有 PWM 外设的 SoC（如 HPM5361）为每个 P_<n> 输出生成一个原生 HPMPWM，输出通道为
+    n，比较器按该实例内通道升序从 0 分配；没有 PWM 外设的 SoC（如 HPM5301）为每个 GPTMR 比较器
+    生成一个 fallback HPMPWM，占空比比较器固定为 0。libxr_config.yaml 给出正整数频率时调用
+    SetConfig。对象和登记均不包 #if。
+    The PWM objects: on a SoC with a PWM peripheral (such as HPM5361), one native HPMPWM per
+    P_<n> output with output index n and per-instance sequential comparator indices from 0; on
+    a SoC without one (such as HPM5301), one GPTMR fallback HPMPWM per comparator with duty
+    comparator 0. SetConfig is called when libxr_config.yaml sets a positive frequency. Neither
+    objects nor registrations sit inside #if.
     """
     if not pwms:
         return []
-    lines = _comment(
-        "PWM on a GPTMR comparator: the SoC has no PWM peripheral, so HPMPWM takes its GPTMR "
-        "fallback path; the duty comparator is fixed at 0 and SetConfig is called when "
-        "libxr_config sets a frequency.",
-        INDENT,
-    )
-    for name, instance, _record, channel in pwms:
-        lines += layout(
+    any_native = any(str(instance).upper().startswith("PWM") for _, instance, _, _ in pwms)
+    if any_native:
+        lines = stm32.wrap_comment(
+            "PWM: native HPMPWM on HPM_PWMn (clock_mot0); each output channel gets its own "
+            "comparator index and SetConfig is called when libxr_config sets a frequency.",
+            INDENT,
+        )
+    else:
+        lines = stm32.wrap_comment(
+            "PWM on a GPTMR comparator: the SoC has no PWM peripheral, so HPMPWM takes its GPTMR "
+            "fallback path; the duty comparator is fixed at 0 and SetConfig is called when "
+            "libxr_config sets a frequency.",
+            INDENT,
+        )
+    for name, instance, _record, (output_index, compare_index) in pwms:
+        native = str(instance).upper().startswith("PWM")
+        if native:
+            lines += layout_statement(
+                "static_assert",
+                [
+                    f"{output_index}U < PWM_SOC_PWM_MAX_COUNT && {compare_index}U < "
+                    "PWM_SOC_CMP_MAX_COUNT",
+                    '"HPM PWM index exceeds SDK limit"',
+                ],
+            )
+        lines += layout_statement(
             f"static HPMPWM {name}",
             [
-                f"reinterpret_cast<LibXRHpmPwmType*>(HPM_{instance})",
-                f"clock_{instance.lower()}",
-                str(channel),
-                str(PWM_DUTY_CMP),
-                "HPMPWM::Polarity::NORMAL",
+                f"HPM_{instance}"
+                if native
+                else f"reinterpret_cast<LibXRHpmPwmType*>(HPM_{instance})",
+                # HPM5300 系列的原生 PWM 共用 clock_mot0，新增系列时须核对各实例的时钟。
+                # Native PWM on HPM5300 shares clock_mot0. Check the mapping on new families.
+                "clock_mot0" if native else f"clock_{instance.lower()}",
+                str(output_index),
+                str(compare_index),
+                "PWM::Polarity::ACTIVE_HIGH",
             ],
         )
         # null 不调用 SetConfig；给出的频率必须是正整数（赫兹）。
@@ -482,25 +491,231 @@ def _pwm_section(pwms: list) -> list[str]:
         frequency = _keyed_settings("PWM", name).setdefault("frequency", None)
         if frequency is not None:
             frequency = _setting_int(f"PWM.{name}.frequency", frequency)
-            lines += layout(f"{name}.SetConfig", [Braces(str(frequency))])
+            lines += layout_statement(f"{name}.SetConfig", [Braces(str(frequency))])
     return lines
 
 
-def _terminal_section() -> list[str]:
-    """终端：HPM 生成器不创建 UART，terminal_source 没有可用的终端；设置了就给出警告。
-    The terminal: the HPM generator creates no UART, so terminal_source has no terminal to
-    name; a set one is warned about.
+def _usb_config(project_data: dict) -> dict | None:
+    """校验并归一化 USB.usb0 配置；未启用或工程未选择 USB 引脚时返回 None。
+    Validate and normalize USB.usb0 settings; return None when disabled or when the project
+    does not route USB pins.
     """
-    source = str(stm32.libxr_settings.get("terminal_source") or "")
-    if source and source != "none":
-        logging.warning(
+    usb_group = stm32.libxr_settings.get("USB")
+    if usb_group is not None and not isinstance(usb_group, dict):
+        _fail(
             tr(
-                f"terminal_source '{source}' has no effect: the HPM generator creates no "
-                "UART, so the terminal is not initialized",
-                f"terminal_source '{source}' 无效：HPM 生成器不创建 UART，终端不初始化",
+                f"{stm32.libxr_config_origin}: USB {usb_group!r} is not a mapping",
+                f"{stm32.libxr_config_origin}：USB {usb_group!r} 不是映射",
             )
         )
-    return []
+    usb_records = project_data.get("Peripherals", {}).get("USB", {})
+    usb0_record = usb_records.get("USB0") if isinstance(usb_records, dict) else None
+    has_usb_setting = isinstance(usb_group, dict) and any(
+        str(k).lower() == "usb0" for k in usb_group
+    )
+    if usb0_record is None and not has_usb_setting:
+        return None
+
+    usb_group_dict = stm32._settings("USB")
+    usb_key = _key(usb_group_dict, "usb0")
+    raw_usb = usb_group_dict.get(usb_key)
+    if raw_usb is not None and not isinstance(raw_usb, dict):
+        _fail(
+            tr(
+                f"{stm32.libxr_config_origin}: USB.{usb_key} {raw_usb!r} is not a mapping",
+                f"{stm32.libxr_config_origin}：USB.{usb_key} {raw_usb!r} 不是映射",
+            )
+        )
+    usb = _keyed_settings("USB", "usb0")
+    for key, default in USB_DEFAULT.items():
+        if key not in usb or (
+            usb[key] is None and key not in ("manufacturer", "product", "serial")
+        ):
+            usb[key] = copy.deepcopy(default)
+    if not isinstance(usb["enable"], bool):
+        _fail(
+            tr(
+                f"{stm32.libxr_config_origin}: USB.usb0.enable {usb['enable']!r} is not true or "
+                "false",
+                f"{stm32.libxr_config_origin}：USB.usb0.enable {usb['enable']!r} 不是 true 或 "
+                "false",
+            )
+        )
+    if not usb["enable"]:
+        return None
+    if "Hpmpc" in project_data and usb0_record is None:
+        logging.warning(
+            tr(
+                "USB.usb0.enable is true, but USBPHY USB_DM and USB_DP are not selected in the "
+                "Pinmux Tool; skipping USB0",
+                "USB.usb0.enable 为 true，但 Pinmux Tool 未同时选择 USBPHY 的 USB_DM 和 "
+                "USB_DP；跳过 USB0",
+            )
+        )
+        return None
+    if not isinstance(usb["high_speed"], bool):
+        _fail(
+            tr(
+                f"{stm32.libxr_config_origin}: USB.usb0.high_speed {usb['high_speed']!r} is not "
+                "true or false",
+                f"{stm32.libxr_config_origin}：USB.usb0.high_speed {usb['high_speed']!r} 不是 "
+                "true 或 false",
+            )
+        )
+    high_speed = usb["high_speed"]
+    _setting_int("USB.usb0.tx_buffer_size", usb["tx_buffer_size"])
+    _setting_int("USB.usb0.rx_buffer_size", usb["rx_buffer_size"])
+    try:
+        vid = stm32._integer("USB.usb0.vid", usb["vid"], 0, 0xFFFF)
+        pid = stm32._integer("USB.usb0.pid", usb["pid"], 0, 0xFFFF)
+        bcd = stm32._integer("USB.usb0.bcd", usb["bcd"], 0, 0xFFFF)
+    except stm32.LibXRConfigError as error:
+        _fail(str(error))
+    if not stm32._is_valid_bcd(bcd):
+        logging.warning(
+            tr(
+                f"USB usb0: bcd 0x{bcd:04X} is not valid BCD (each hex digit must be 0-9); "
+                "using 0x0100",
+                f"USB usb0：bcd 0x{bcd:04X} 不是有效的 BCD 编码（每位十六进制数字须为 0-9），"
+                "改用 0x0100",
+            )
+        )
+        bcd = 0x0100
+        usb["bcd"] = bcd
+    strings = {}
+    for key in ("manufacturer", "product", "serial"):
+        value = "" if usb.get(key) is None else usb[key]
+        strings[key] = stm32._text(f"USB.usb0.{key}", value)
+        usb[key] = strings[key]
+
+    cdcs_raw = usb.get("cdc")
+    if (
+        not isinstance(cdcs_raw, list)
+        or not cdcs_raw
+        or any(not isinstance(item, dict) for item in cdcs_raw)
+    ):
+        _fail(
+            tr(
+                f"{stm32.libxr_config_origin}: USB.usb0.cdc must be a non-empty list of mappings",
+                f"{stm32.libxr_config_origin}：USB.usb0.cdc 必须是非空的映射列表",
+            )
+        )
+    max_cdc = (HPM_USB_MAX_ENDPOINTS - 1) // 2
+    if len(cdcs_raw) > max_cdc:
+        _fail(
+            tr(
+                f"{stm32.libxr_config_origin}: USB.usb0.cdc lists {len(cdcs_raw)} CDCs, "
+                f"exceeding the {max_cdc}-CDC limit of USB0 ({HPM_USB_MAX_ENDPOINTS} endpoints)",
+                f"{stm32.libxr_config_origin}：USB.usb0.cdc 列出了 {len(cdcs_raw)} 路 CDC，"
+                f"超过了 USB0（{HPM_USB_MAX_ENDPOINTS} 个端点）最多 {max_cdc} 路的上限",
+            )
+        )
+    cdcs = []
+    for index, item in enumerate(cdcs_raw):
+        entry = {}
+        for field, default in (("queue_size", 8), ("tx_fifo_size", 512), ("rx_fifo_size", 512)):
+            val = default if item.get(field) is None else item[field]
+            entry[field] = _setting_int(f"USB.usb0.cdc[{index}].{field}", val)
+            item[field] = entry[field]
+        interface = ""
+        if "interface" in item and item["interface"] is not None:
+            interface = stm32._text(f"USB.usb0.cdc[{index}].interface", item["interface"])
+            item["interface"] = interface
+        entry["interface"] = interface
+        cdcs.append(entry)
+
+    hardware = {"high_speed": high_speed}
+    tx_sz = stm32._settle_usb_buffer("usb0", usb, "tx_buffer_size", hardware)
+    rx_sz = stm32._settle_usb_buffer("usb0", usb, "rx_buffer_size", hardware)
+    pins = usb0_record.get("Pins", {}) if isinstance(usb0_record, dict) else {}
+    return {
+        "high_speed": high_speed,
+        "tx_sz": tx_sz,
+        "rx_sz": rx_sz,
+        "vid": vid,
+        "pid": pid,
+        "bcd": bcd,
+        "strings": strings,
+        "cdcs": cdcs,
+        "has_vbus_pin": "VBUS" in pins,
+    }
+
+
+def _terminal_section(usb_info: dict | None) -> list[str]:
+    """终端：USB 启用且首次未配置 terminal_source 时默认绑定首路 CDC（usb0_cdc）；显式空串或
+    none 关闭终端，指向不存在或未启用的终端源时给出警告。
+    The terminal: defaults to usb0_cdc on first generation when USB is enabled and
+    terminal_source is unset; an empty string or none keeps the terminal off, and an invalid or
+    disabled source logs a warning.
+    """
+    document = stm32.libxr_config_document
+    raw_source = stm32.libxr_settings.get("terminal_source")
+    source = stm32._text("terminal_source", raw_source)
+    if (
+        source == ""
+        and raw_source is None
+        and usb_info is not None
+        and (document is None or "terminal_source" not in document)
+    ):
+        source = "usb0_cdc"
+        stm32.libxr_settings["terminal_source"] = source
+        logging.info(
+            tr(
+                f"terminal_source is not set; using {source}",
+                f"未设置 terminal_source；使用 {source}",
+            )
+        )
+    lower = source.lower()
+    if lower in ("", "none"):
+        return []
+    if stm32.registered_devices.get(lower) != "UART":
+        if re.fullmatch(r"usb0_cdc\d*", lower) and usb_info is None:
+            logging.warning(
+                tr(
+                    f"terminal_source '{source}' has no effect: USB.usb0.enable is false in "
+                    "libxr_config.yaml",
+                    f"terminal_source '{source}' 无效：libxr_config.yaml 中 USB.usb0.enable 为 "
+                    "false",
+                )
+            )
+        else:
+            logging.warning(
+                tr(
+                    f"terminal_source '{source}' has no effect: it is not one of the generated "
+                    "USB CDC UARTs",
+                    f"terminal_source '{source}' 无效：不是已生成的 USB CDC 串口",
+                )
+            )
+        return []
+    term_config = stm32._settings("Terminal")
+    params = []
+    for key, default in (
+        ("read_buff_size", 32),
+        ("max_line_size", 32),
+        ("max_arg_number", 5),
+        ("max_history_number", 5),
+    ):
+        val = default if term_config.get(key) is None else term_config[key]
+        checked = _setting_int(f"Terminal.{key}", val)
+        term_config[key] = checked
+        params.append(checked)
+    terminal_type = f"Terminal<{', '.join(map(str, params))}>"
+    stm32._register_device("ramfs", "RamFS")
+    stm32._register_device("terminal", terminal_type)
+    lines = [
+        f"{INDENT}// Terminal on {lower}",
+        f"{INDENT}STDIO::read_ = {lower}.Read.Port();",
+        f"{INDENT}STDIO::write_ = {lower}.Write.Port();",
+        f'{INDENT}static RamFS ramfs("XRobot");',
+        f"{INDENT}static {terminal_type} terminal(ramfs);",
+    ]
+    lines += layout_statement(
+        "static auto terminal_task = Timer::CreateTask",
+        ["terminal.TaskFun", "&terminal", "10"],
+    )
+    lines.append(f"{INDENT}Timer::Add(terminal_task);")
+    lines.append(f"{INDENT}Timer::Start(terminal_task);")
+    return lines
 
 
 def _registrations(use_xrobot: bool) -> list[str]:
@@ -513,10 +728,14 @@ def _registrations(use_xrobot: bool) -> list[str]:
 
 
 def _sections(
-    project_data: dict, peripherals: dict[str, list], gpio: dict[str, dict], use_xrobot: bool
+    project_data: dict,
+    peripherals: dict[str, list],
+    gpio: dict[str, dict],
+    usb_info: dict | None,
+    use_xrobot: bool,
 ) -> list[str]:
-    """app_main 函数体的各段：时基、GPIO、I2C、PWM、终端和登记。
-    The sections of the app_main body: timebase, GPIO, I2C, PWM, terminal and the
+    """app_main 函数体的各段：时基、GPIO、I2C、PWM、USB、终端和登记。
+    The sections of the app_main body: timebase, GPIO, I2C, PWM, USB, terminal and the
     registrations.
     """
     blocks = [
@@ -529,12 +748,166 @@ def _sections(
         _gpio_section(project_data, gpio),
         _i2c_section(peripherals.get("I2C", [])),
         _pwm_section(peripherals.get("PWM", [])),
-        _terminal_section(),
+        _usb_section(usb_info),
+        _terminal_section(usb_info),
     ]
     registrations = _registrations(use_xrobot)
     if registrations:
         blocks.append([f"{INDENT}// Hardware registration"] + registrations)
     return stm32.join_blocks([block for block in blocks if block])
+
+
+def _usb_storage(usb_info: dict | None) -> list[str]:
+    """USB0 在文件作用域的 .noncacheable.bss（DLM）存储与端点槽缓冲区定义。
+    Namespace-scope .noncacheable.bss (DLM) storage and endpoint slot buffers for USB0.
+    """
+    if usb_info is None:
+        return []
+    lines = stm32.wrap_comment(
+        "USB0 DMA buffers: HPMUSBDevice carries a 2048-byte-aligned dQH table in noncacheable "
+        "DLM, and each endpoint buffer is 32-byte aligned."
+    )
+    lines += stm32._dma_declaration(
+        stm32.DmaBuffer(
+            "usb0_storage", "uint8_t", 0, ".noncacheable.bss", "sizeof(HPMUSBDevice)", 2048
+        ),
+        2048,
+    )
+    plan = stm32._usb_buffer_plan(
+        len(usb_info["cdcs"]),
+        64,
+        usb_info["tx_sz"],
+        usb_info["rx_sz"],
+        usb_info["high_speed"],
+        ep0_dma=False,
+        is_otg=True,
+    )
+    for suffix, size in sorted(plan, key=lambda item: stm32._natural_key(item[0])):
+        lines += stm32._dma_declaration(
+            stm32.DmaBuffer(
+                f"usb0_{suffix}",
+                "uint8_t",
+                size,
+                ".noncacheable.bss",
+                size,
+                stm32._USB_SLOT_ALIGN,
+            ),
+            stm32._USB_SLOT_ALIGN,
+        )
+    return lines
+
+
+def _usb_section(usb_info: dict | None) -> list[str]:
+    """在 app_main 中保证毫秒节拍源与 USB0 时钟/内部 VBUS，并构造 CDC 串口与 HPMUSBDevice。
+    Ensure the millisecond tick source, USB0 clock and internal VBUS in app_main, then
+    construct the CDC UARTs and HPMUSBDevice.
+    """
+    if usb_info is None:
+        return []
+    cdcs = usb_info["cdcs"]
+    strings = usb_info["strings"]
+    lines = [f"{INDENT}// USB0: {len(cdcs)} CDC"]
+    lines += layout_statement(
+        "static_assert",
+        [
+            f"{1 + len(cdcs)}U <= HPMUSBController::MAX_ENDPOINTS && "
+            f"{1 + 2 * len(cdcs)}U <= HPMUSBController::MAX_ENDPOINTS",
+            '"USB0 CDC endpoint count exceeds HPM controller limit"',
+        ],
+    )
+    lines += [
+        f"{INDENT}if (!DriverAsyncCondition::HasTickSource())",
+        f"{INDENT}{{",
+        f"{INDENT * 2}DriverAsyncCondition::RegisterTickSource();",
+        *layout_statement(
+            "static auto usb_tick_task = Timer::CreateTask",
+            ["DriverAsyncCondition::OnTick", "uint32_t{1}", "1"],
+            indent=2 * len(INDENT),
+        ),
+        f"{INDENT * 2}Timer::Add(usb_tick_task);",
+        f"{INDENT * 2}Timer::Start(usb_tick_task);",
+        f"{INDENT}}}",
+        f"{INDENT}clock_add_to_group(clock_usb0, 0);",
+    ]
+    if not usb_info["has_vbus_pin"]:
+        lines.append(f"{INDENT}usb_phy_using_internal_vbus(HPM_USB0);")
+    lines.append(f"{INDENT}static HPMHardwareID hardware_id;")
+    lines += layout_statement(
+        "static constexpr auto usb0_strings = USB::DescriptorStrings::MakeLanguagePack",
+        [
+            "USB::DescriptorStrings::Language::EN_US",
+            f'"{stm32._escape_cpp_string(strings["manufacturer"])}"',
+            f'"{stm32._escape_cpp_string(strings["product"])}"',
+            f'"{stm32._escape_cpp_string(strings["serial"])}"',
+        ],
+    )
+    cdc_names = []
+    for index, cdc in enumerate(cdcs):
+        cdc_name = _object_name("usb0_cdc" + (str(index + 1) if index else ""), "UART")
+        cdc_names.append(cdc_name)
+        stm32._register_device(cdc_name, "UART")
+        interface = stm32._escape_cpp_string(cdc["interface"])
+        lines += layout_statement(
+            f"static USB::CDCUart {cdc_name}",
+            [
+                f"USB::Endpoint::EPNumber::EP{2 * index + 1}",
+                f"USB::Endpoint::EPNumber::EP{index + 1}",
+                f"USB::Endpoint::EPNumber::EP{2 * index + 2}",
+                str(cdc["rx_fifo_size"]),
+                str(cdc["tx_fifo_size"]),
+                str(cdc["queue_size"]),
+                *([f'"{interface}"', f'"{interface}"'] if interface else []),
+            ],
+        )
+    out_cfgs = [Braces("usb0_ep0_out_buf", "sizeof(usb0_ep0_out_buf)")]
+    in_cfgs = [Braces("usb0_ep0_in_buf", "sizeof(usb0_ep0_in_buf)")]
+    for index in range(len(cdcs)):
+        out_cfgs.append(
+            Braces(f"usb0_ep{index + 1}_out_buf", f"sizeof(usb0_ep{index + 1}_out_buf)")
+        )
+        in_cfgs.append(
+            Braces(f"usb0_ep{2 * index + 1}_in_buf", f"sizeof(usb0_ep{2 * index + 1}_in_buf)")
+        )
+        in_cfgs.append(
+            Braces(f"usb0_ep{2 * index + 2}_in_buf", f"sizeof(usb0_ep{2 * index + 2}_in_buf)")
+        )
+    lines += layout_statement(
+        "static HPMUSBDevice* usb0 = new (usb0_storage) HPMUSBDevice",
+        [
+            "HPM_USB0",
+            "IRQn_USB0",
+            "true" if usb_info["high_speed"] else "false",
+            Braces(*out_cfgs),
+            Braces(*in_cfgs),
+            f"0x{usb_info['vid']:X}",
+            f"0x{usb_info['pid']:X}",
+            f"0x{usb_info['bcd']:X}",
+            Braces("&usb0_strings"),
+            Braces(Braces(*(f"&{name}" for name in cdc_names))),
+            "hardware_id.Data()",
+        ],
+    )
+    if not usb_info["has_vbus_pin"]:
+        lines.append(f"{INDENT}usb_phy_using_internal_vbus(HPM_USB0);")
+    lines.append(f"{INDENT}usb0->Init(false);")
+    lines.append(f"{INDENT}usb0->Start(false);")
+    return lines
+
+
+def _buffers(peripherals: dict[str, list]) -> list[str]:
+    """DMA 缓冲区定义：每个 I2C 一个按 64 字节对齐的暂存缓冲区。
+    The DMA buffer declarations: one 64-byte-aligned staging buffer per I2C instance.
+    """
+    i2cs = peripherals.get("I2C", [])
+    if not i2cs:
+        return []
+    lines = stm32.wrap_comment(
+        f"DMA buffers: {I2C_DMA_ALIGN}-byte-aligned dma_mgr staging buffer for each I2C."
+    )
+    for name, _instance, _record, _channel in i2cs:
+        size = _i2c_buffer_size(name)
+        lines.append(f"alignas({I2C_DMA_ALIGN}) static uint8_t {name}_buf[{size}];")
+    return lines
 
 
 def _notice(project_data: dict) -> list[str]:
@@ -547,7 +920,7 @@ def _notice(project_data: dict) -> list[str]:
         pins = f"configures the pins via {functions} in main.c"
     else:
         pins = f"defines the pins in {functions}, which main.c does not call,"
-    return [GENERATED_NOTICE] + _comment(
+    return [GENERATED_NOTICE] + stm32.wrap_comment(
         f"Generated from {project_data.get('Hpmpc', 'the HPM Pinmux Tool project')}"
         f" ({project_data.get('Mcu', {}).get('Type', '')}); the Pinmux Tool {pins} and main.c"
         ' stays BSP-owned. Put application code between the "User Code Begin" and "User Code'
@@ -574,11 +947,11 @@ def _functions_text(project_data: dict) -> str:
     return ", ".join(f"{name}()" for name in names) or "no pinmux function"
 
 
-def _includes(project_data: dict, use_xrobot: bool) -> list[str]:
-    """include 列表：libxr.hpp、hpm_soc.h、用到的 hpm 驱动头和时基头，XRobot 再加
-    xrobot_main.hpp；均按字母顺序。
-    The includes: libxr.hpp, hpm_soc.h, the hpm driver headers in use and the timebase one
-    and, with XRobot, xrobot_main.hpp; all in alphabetical order.
+def _includes(project_data: dict, use_xrobot: bool, usb_enabled: bool = False) -> list[str]:
+    """include 列表：app_main.h，启用 USB 时的 <new>，libxr.hpp 与按字母序排列的驱动/SDK 头文件，
+    XRobot 再加 xrobot_main.hpp。
+    The includes: app_main.h, <new> when USB is enabled, libxr.hpp and the driver/SDK headers in
+    alphabetical order, plus xrobot_main.hpp with XRobot.
     """
     peripherals = project_data.get("Peripherals", {})
     drivers = ["hpm_soc.h", "hpm_timebase.hpp", "hpm_power.hpp"]
@@ -587,16 +960,24 @@ def _includes(project_data: dict, use_xrobot: bool) -> list[str]:
     for kind in ("I2C", "PWM"):
         if peripherals.get(kind):
             drivers.append(f"hpm_{kind.lower()}.hpp")
+    if usb_enabled:
+        drivers.extend(
+            [
+                "cdc_uart.hpp",
+                "driver_async_condition.hpp",
+                "hpm_clock_drv.h",
+                "hpm_hardware_id.hpp",
+                "hpm_usb.hpp",
+                "hpm_usb_drv.h",
+            ]
+        )
     if use_xrobot:
         drivers.append("xrobot_main.hpp")
-    return [
-        '#include "app_main.h"',
-        "",
-        '#include "libxr.hpp"',
-        *[f'#include "{header}"' for header in sorted(drivers)],
-        "",
-        "using namespace LibXR;",
-    ]
+    lines = ['#include "app_main.h"', ""]
+    if usb_enabled:
+        lines += ["#include <new>", ""]
+    lines += ['#include "libxr.hpp"', *[f'#include "{header}"' for header in sorted(drivers)]]
+    return lines + ["", "using namespace LibXR;"]
 
 
 def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str) -> str:
@@ -605,7 +986,8 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
     the existing code.
     """
     peripherals = _peripherals(project_data)
-    gpio = _gpio_names(project_data)
+    gpio, gpio_entries, existing_objects, type_errors = _gpio_names(project_data)
+    usb_info = _usb_config(project_data)
     default_3 = (
         []
         if use_xrobot
@@ -617,29 +999,37 @@ def generate_full_code(project_data: dict, use_xrobot: bool, existing_code: str)
         ]
     )
     lines = _notice(project_data)
-    lines += _includes(project_data, use_xrobot)
+    lines += _includes(project_data, use_xrobot, usb_enabled=(usb_info is not None))
     lines += ["", "/* User Code Begin 1 */", "/* User Code End 1 */"]
+    buffers = _buffers(peripherals)
+    usb_storage = _usb_storage(usb_info)
+    if buffers and usb_storage:
+        lines += [""] + buffers + [""] + usb_storage
+    elif buffers or usb_storage:
+        lines += [""] + buffers + usb_storage
     lines += ["", 'extern "C" void app_main(void)', "{"]
     lines += [f"{INDENT}/* User Code Begin 2 */", f"{INDENT}/* User Code End 2 */", ""]
-    lines += _sections(project_data, peripherals, gpio, use_xrobot)
+    lines += _sections(project_data, peripherals, gpio, usb_info, use_xrobot)
     lines += ["", f"{INDENT}/* User Code Begin 3 */"] + default_3
     lines.append(f"{INDENT}/* User Code End 3 */")
     if use_xrobot:
         lines.append(f"{INDENT}XROBOT_MAIN();")
     lines.append("}")
-    generated = "\n".join(lines) + "\n"
-    # 与生成代码里其他名字相同的 GPIO 名字（固定名单之外的）：数一数出现次数。
-    # GPIO names equal to another name of the generated code (beyond the fixed list): count
-    # the occurrences.
-    clashes = stm32.overused_names(gpio, generated, use_xrobot)
-    if clashes:
+    generated = stm32._assemble_source(lines)
+    problems = type_errors + stm32.gpio_name_problems(
+        gpio_entries,
+        generated,
+        use_xrobot,
+        vendor_problem=_hpm_vendor_problem,
+        existing_objects=existing_objects,
+    )
+    if problems:
         _fail(
             tr(
-                f"{stm32.libxr_config_origin}: rename these GPIO objects; the generated code "
-                f"uses the names for something else: {', '.join(clashes)}",
-                f"{stm32.libxr_config_origin}：请重命名以下 GPIO 对象，生成代码把这些名字用于"
-                f"别处：{'、'.join(clashes)}",
+                f"{stm32.libxr_config_origin}: rename these GPIO objects:\n  ",
+                f"{stm32.libxr_config_origin}：请重命名以下 GPIO 对象：\n  ",
             )
+            + "\n  ".join(problems)
         )
     return stm32._preserve_generated_regions(existing_code, generated)
 
@@ -680,6 +1070,8 @@ def reset_settings() -> None:
     stm32.reset_settings()
     for key in STM32_ONLY_SECTIONS:
         stm32.libxr_settings.pop(key, None)
+    stm32.libxr_settings.pop("Terminal", None)
+    stm32.libxr_settings.pop("terminal_source", None)
     stm32._settings("I2C")
     stm32._settings("PWM")
     stm32._settings("GPIO")
@@ -730,7 +1122,7 @@ def generate(
             os.path.basename(output_path): generate_full_code(
                 project_data, use_xrobot, existing_code
             ),
-            "app_main.h": stm32.APP_MAIN_HEADER,
+            "app_main.h": stm32.app_main_header(),
             "libxr_config.yaml": stm32.libxr_config_text(),
         }
 

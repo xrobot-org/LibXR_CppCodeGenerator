@@ -537,7 +537,8 @@ class Generation(MSPM0TestCase):
         settings = self.settings(root)
         self.assertEqual(settings["terminal_source"], "uart0")
         self.assertEqual(settings["UART"]["uart0"]["tx_buffer_size"], 128)
-        self.assertEqual(settings["I2C"]["i2c0"]["dma_enable_min_size"], 8)
+        self.assertEqual(settings["I2C"]["i2c0"]["buffer_size"], 32)
+        self.assertNotIn("dma_enable_min_size", settings["I2C"]["i2c0"])
         self.assertEqual(settings["SPI"]["spi1"]["tx_buffer_size"], 32)
         self.assertIn("frequency", settings["PWM"]["pwm_tima1_c0"])
         self.assertNotIn("USART", settings)
@@ -545,6 +546,20 @@ class Generation(MSPM0TestCase):
         # 缓冲区按设置写出，重新生成只写有变化的文件之外，文本保持不变。
         # The buffers follow the settings; regenerating the same project writes the same text.
         self.assertIn("static uint8_t uart0_tx_buf[2 * 128];", code)
+
+    def test_legacy_i2c_dma_enable_min_size_logs_deprecation_warning(self):
+        root, _code = self.generate("g3507")
+
+        def add_legacy_key(settings):
+            settings["I2C"]["i2c0"]["dma_enable_min_size"] = 8
+
+        self.settings(root, add_legacy_key)
+        with self.assertLogs(level="WARNING") as logs:
+            code = self.regenerate(root)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("I2C.i2c0.dma_enable_min_size is deprecated and ignored", logs.output[0])
+        self.assertIn("MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf))", code)
+        self.assertEqual(self.settings(root)["I2C"]["i2c0"]["dma_enable_min_size"], 8)
 
     def test_a_configured_frequency_and_changed_sizes_are_applied(self):
         root, _code = self.generate("g3507")
@@ -717,9 +732,49 @@ class Generation(MSPM0TestCase):
             root, lambda data: data["GPIO"].update(timebase=data["GPIO"].pop("USER_LED_1"))
         )
         self.assertIn(
-            "The generated code uses these GPIO names for something else: timebase",
+            "GPIO name timebase collides with a name the generated code uses",
             self.failure(root),
         )
+
+    def test_sysconfig_output_macros_are_rejected(self):
+        root, _code = self.generate("g3507")
+        for bad in (
+            "GPIO_LEDS_PIN_LED1_PIN",
+            "GPIO_LEDS_PIN_LED1_IOMUX",
+            "GPIO_KEYS_PORT",
+            "DMA_CH_UART0_TX_LIBXR_UART_TX",
+        ):
+            with self.subTest(name=bad):
+                generator.initialize_registry(False)
+                generator.reset_settings()
+                self.project_yaml(
+                    root,
+                    lambda data, target=bad: data["GPIO"].update({target: data["GPIO"]["LED1"]}),
+                )
+                try:
+                    msg = self.failure(root)
+                    self.assertIn(f"GPIO name {bad}", msg)
+                finally:
+                    self.project_yaml(root, lambda data, target=bad: data["GPIO"].pop(target, None))
+
+    def test_long_syscfg_path_notice_wraps_within_90_columns(self):
+        root, _code = self.generate("g3507")
+        for syscfg in (
+            "very/deep/nested/configuration/folder/board_v2_controller_rev3.syscfg",
+            f"{'very_long_segment_' * 6}board.syscfg",
+            "/".join(["nested_dir"] * 10) + "/target.syscfg",
+        ):
+            with self.subTest(syscfg=syscfg):
+                self.project_yaml(root, lambda data, path=syscfg: data.update(Syscfg=path))
+                code = self.regenerate(root)
+                notice_lines = []
+                for line in code.splitlines():
+                    if not line.startswith("//"):
+                        break
+                    notice_lines.append(line)
+                self.assertGreaterEqual(len(notice_lines), 3)
+                for line in notice_lines[1:]:
+                    self.assertLessEqual(len(line), 90, msg=f"Notice line too long: {line!r}")
 
     def test_power_manager_is_generated_always_and_registered_only_with_xrobot(self):
         # power_manager 对象总是生成，登记只在使用 XRobot 时；GPIO 不能再叫 power_manager。
@@ -788,6 +843,35 @@ class Generation(MSPM0TestCase):
             "SPI_1: the DMA RX channel DMA_CH_SPI1_RX is triggered by RX timeout",
             self.failure(root),
         )
+
+    def test_an_spi_without_dma_constructs_resources_and_single_dma_is_rejected(self):
+        root, _code = self.generate("variants")
+
+        def drop_one(data):
+            data["Peripherals"]["SPI"]["SPI_1"].pop("DMA_TX", None)
+
+        self.project_yaml(root, drop_one)
+        self.assertIn(
+            "SPI_1: the MSPM0 SPI driver constructs either with both RX and TX DMA channels or "
+            "with neither",
+            self.failure(root),
+        )
+
+        def drop_both(data):
+            data["Peripherals"]["SPI"]["SPI_1"].pop("DMA_RX", None)
+            data["Peripherals"]["SPI"]["SPI_1"].pop("DMA_TX", None)
+
+        generator.initialize_registry(False)
+        generator.reset_settings()
+        self.project_yaml(root, drop_both)
+        code = self.regenerate(root)
+        self.assertNotIn("INVALID_DMA_CHANNEL_CHAN_ID", code)
+        self.assertIn(
+            "SPI_1_INST, SPI_1_INST_INT_IRQN, static_cast<uint32_t>(SPI_1_CLK_FREQ)",
+            code,
+        )
+        self.assertIn("MSPM0SPI::ResolveIndex(SPI_1_INST_INT_IRQN)", code)
+        self.assertIn("spi1_rx_buf, spi1_tx_buf, 3);", code)
 
     def test_a_uart_without_dma_tx_names_the_sysconfig_option(self):
         # L6
@@ -991,3 +1075,23 @@ class Analyzer(TestCase):
         }
         self.assertEqual(analyzer._header_dma_channel("UART_0", "TX", defines), "DMA_CH_UART0_TX")
         self.assertEqual(analyzer._header_dma_channel("UART_0", "RX", defines), "DMA_CH_UART0_RX")
+
+
+class GeneratedThroughTheFileBuilder(Generation):
+    """app_main 由 CppFileBuilder 拼装，因此生成结果能被 xr-syntax 自己解析。
+    app_main is assembled by CppFileBuilder, so the generated source is something xr-syntax can
+    parse itself.
+    """
+
+    def test_the_generated_source_parses_without_diagnostics(self):
+        from xr_syntax.cpp import CppDocument
+
+        _root, code = self.generate("g3507")
+        document = CppDocument.parse(code.encode("utf-8"))
+        self.assertEqual(document.diagnostics, ())
+        self.assertEqual(document.render_bytes(), code.encode("utf-8"))
+
+    def test_the_regenerated_source_is_the_same_bytes(self):
+        _root, code = self.generate("g3507")
+        root, _ = self.generate("g3507")
+        self.assertEqual((root / "User" / "app_main.cpp").read_bytes(), code.encode("utf-8"))

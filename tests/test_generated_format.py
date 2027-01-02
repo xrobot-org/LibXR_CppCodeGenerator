@@ -133,6 +133,27 @@ class RealProjects(GeneratedFormat):
         )
         self.assertIn("CustomCall(   1,2 );", text)
 
+    def test_injected_only_adc_projects_are_formatted(self):
+        for peripherals in (
+            {"ADC": {"ADC1": {"DMA": "DISABLE", "InjectedOnly": True}}},
+            {
+                "ADC": {
+                    "ADC1": {"DMA": "DISABLE", "InjectedOnly": True},
+                    "ADC2": {"DMA": "ENABLE", "RegularConversions": ["ADC_CHANNEL_0"]},
+                }
+            },
+        ):
+            project = {
+                "Mcu": {"Type": "STM32G431CBU6", "Family": "STM32G4"},
+                "GPIO": {},
+                "Peripherals": peripherals,
+                "Timebase": {"Source": "TIM6", "IRQ": "TIM6_DAC_IRQn"},
+            }
+            for use_xrobot in (True, False):
+                with self.subTest(peripherals=peripherals, use_xrobot=use_xrobot):
+                    files = self.generate_files(project, "terminal_source: ''\n", use_xrobot)
+                    self.assertFormatted({"app_main.cpp": files["app_main.cpp"]})
+
 
 @requires_clang_format
 class RandomProjects(GeneratedFormat):
@@ -212,6 +233,9 @@ class RandomProjects(GeneratedFormat):
             # The USB of the STM32H5 is an FSDEV device, the other parts use OTG HS; one to
             # three CDCs.
             fsdev = family == "STM32H5"
+            # STM32F407 的 OTG_HS 仅支持最多 2 路 CDC（6 个端点）。
+            # The OTG_HS of the STM32F407 has 6 IN endpoints (at most 2 CDCs).
+            max_cdc = 2 if family == "STM32F4" else 3
             usb = {
                 "enable": True,
                 "dma_section": rng.choice(["", ".axi_ram", ".dma_buffers_in_a_long_section"]),
@@ -221,7 +245,7 @@ class RandomProjects(GeneratedFormat):
                         "rx_fifo_size": rng.choice([64, 128, 512]),
                         "queue_size": rng.randint(1, 12),
                     }
-                    for _ in range(rng.randint(1, 3))
+                    for _ in range(rng.randint(1, max_cdc))
                 ],
                 "manufacturer": self.word(rng, 3, 40),
                 "product": self.word(rng, 3, 40),

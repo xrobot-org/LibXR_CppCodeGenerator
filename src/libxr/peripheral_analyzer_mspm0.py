@@ -41,7 +41,7 @@ import yaml
 from xr_syntax.i18n import tr
 
 from libxr import pin_layout, pin_project
-from libxr.generator_code_stm32 import CPP_KEYWORDS
+from libxr.generator_code_stm32 import cpp_name_problem
 
 
 def _save_to_yaml(data: dict, output_path: str) -> bool:
@@ -593,7 +593,7 @@ def _gpio_entries(
                 # The trigger polarity of SysConfig defaults to DISABLE (GPIOPin.syscfg.js).
                 record["Interrupt"] = pin.get("polarity", "DISABLE")
             label = _gpio_label(syscfg, group_name, name)
-            if label in device_names or label in CPP_KEYWORDS:
+            if label in device_names or cpp_name_problem(label):
                 _fail(
                     tr(
                         f"{syscfg.name}: the GPIO object name {label} (pin {name} of "

@@ -212,10 +212,19 @@ class Options(TestCase):
         pins = {"run": "cmd_pins"}
         pins_default = {"package": None, "format": "yaml", "directory": None, "libxr_config": None}
         for argv, expected in (
-            (["parse"], {"directory": ".", "output": None, **quiet, "run": "cmd_parse"}),
             (
-                ["parse", "-d", "p", "-o", "o.yaml", "--verbose"],
-                {"directory": "p", "output": "o.yaml", **loud, "run": "cmd_parse"},
+                ["parse"],
+                {"directory": ".", "output": None, "context": "", **quiet, "run": "cmd_parse"},
+            ),
+            (
+                ["parse", "-d", "p", "-o", "o.yaml", "--context", "CortexM7", "--verbose"],
+                {
+                    "directory": "p",
+                    "output": "o.yaml",
+                    "context": "CortexM7",
+                    **loud,
+                    "run": "cmd_parse",
+                },
             ),
             (
                 ["gen", "-i", "x", "-o", "y"],
@@ -476,6 +485,14 @@ class Options(TestCase):
         )
         self.assertIs(self.gen_xrobot("--no-xrobot", existing=xrobot), False)
         self.assertIs(self.gen_xrobot("--xrobot", existing="int x;\n"), True)
+
+    def test_parse_rejects_context_on_non_stm32_platforms(self):
+        (self.root / "board.syscfg").write_text("", encoding="utf-8")
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(
+                run_libxr("parse", "-d", str(self.root), "--context", "CortexM7")[0], 1
+            )
+        self.assertTrue(any("--context is only supported" in m for m in logs.output))
 
 
 if __name__ == "__main__":

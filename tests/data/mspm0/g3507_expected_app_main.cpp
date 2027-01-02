@@ -46,9 +46,9 @@ static constexpr uint32_t PD1_BUSCLK_FREQ = CPUCLK_FREQ;
 #define DMA_CH_UART1_TX_LIBXR_UART_IRQN UART_1_INST_INT_IRQN
 #define DMA_CH_UART1_TX_LIBXR_UART_TX 1
 
-// DMA buffers. A UART gets 2 x N bytes for its two transmit halves; the receive side
-// runs on byte interrupts. The SPI DMA buffers are split in two halves as well; the
-// I2C driver uses polling, its buffer is the staging area for DMA transfers.
+// A UART gets two N-byte transmit buffers and receives on byte interrupts.
+// SPI has separate RX and TX buffers. I2C can use a DMA buffer for multi-segment
+// writes.
 alignas(size_t) static uint8_t uart0_tx_buf[2 * 128];
 alignas(size_t) static uint8_t uart1_tx_buf[2 * 128];
 alignas(4) static uint8_t spi1_rx_buf[32];
@@ -82,13 +82,13 @@ extern "C" void app_main(void)
   static MSPM0UART uart1(MSPM0_UART_MAIN_INIT(UART_1, DMA_CH_UART1_TX, uart1_tx_buf,
                          sizeof(uart1_tx_buf), 5, 128));
 
-  // I2C: polling; the buffer stages DMA transfers.
-  static MSPM0I2C i2c0(MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf),
-                       8), {I2C_0_BUS_SPEED_HZ});
-  static MSPM0I2C i2c1(MSPM0_I2C_INIT(I2C_1, PD0_BUSCLK_FREQ, i2c1_buf, sizeof(i2c1_buf),
-                       8), {I2C_1_BUS_SPEED_HZ});
+  // I2C: async interrupt; optional staging buffer for multi-segment DMA writes.
+  static MSPM0I2C i2c0(MSPM0_I2C_INIT(I2C_0, PD0_BUSCLK_FREQ, i2c0_buf, sizeof(i2c0_buf)),
+                       {I2C_0_BUS_SPEED_HZ});
+  static MSPM0I2C i2c1(MSPM0_I2C_INIT(I2C_1, PD0_BUSCLK_FREQ, i2c1_buf, sizeof(i2c1_buf)),
+                       {I2C_1_BUS_SPEED_HZ});
 
-  // SPI: DMA for transfers longer than the threshold.
+  // SPI uses DMA or FIFO interrupts for transfers above the threshold.
   static MSPM0SPI spi1(MSPM0_SPI_INIT(SPI_1, PD1_BUSCLK_FREQ, DMA_CH_SPI1_RX,
                        DMA_CH_SPI1_TX, spi1_rx_buf, sizeof(spi1_rx_buf), spi1_tx_buf,
                        sizeof(spi1_tx_buf), 3));
@@ -98,8 +98,8 @@ extern "C" void app_main(void)
   static MSPM0PWM pwm_tima1_c1(MSPM0_PWM_CH(PWM_TIMA1, 1));
 
   // Terminal on uart0
-  STDIO::read_ = uart0.read_port_;
-  STDIO::write_ = uart0.write_port_;
+  STDIO::read_ = uart0.Read.Port();
+  STDIO::write_ = uart0.Write.Port();
   static RamFS ramfs("XRobot");
   static Terminal<32, 32, 5, 5> terminal(ramfs);
   static auto terminal_task = Timer::CreateTask(terminal.TaskFun, &terminal, 10);

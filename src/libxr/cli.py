@@ -89,10 +89,13 @@ def _has_hpmpc(directory: str) -> bool:
 def _stm32_parse(args: argparse.Namespace) -> None:
     """用 STM32 解析器运行 libxr parse。
     Run libxr parse with the STM32 parser.
+
+    旧命令（见 legacy.py）的参数没有 --context。
+    The arguments of the old commands (see legacy.py) have no --context.
     """
     from libxr.peripheral_analyzer_stm32 import parse_project
 
-    parse_project(args.directory, args.output)
+    parse_project(args.directory, args.output, context=getattr(args, "context", "") or None)
 
 
 def _stm32_gen(args: argparse.Namespace) -> None:
@@ -126,6 +129,14 @@ def _mspm0_parse(args: argparse.Namespace) -> None:
     """
     from libxr.peripheral_analyzer_mspm0 import parse_project
 
+    if getattr(args, "context", ""):
+        logging.error(
+            tr(
+                "--context is only supported for STM32 CubeMX projects",
+                "--context 仅支持 STM32 CubeMX 工程",
+            )
+        )
+        sys.exit(1)
     parse_project(args.directory, args.output)
 
 
@@ -160,6 +171,14 @@ def _hpm_parse(args: argparse.Namespace) -> None:
     """
     from libxr.peripheral_analyzer_hpm import parse_project
 
+    if getattr(args, "context", ""):
+        logging.error(
+            tr(
+                "--context is only supported for STM32 CubeMX projects",
+                "--context 仅支持 STM32 CubeMX 工程",
+            )
+        )
+        sys.exit(1)
     parse_project(args.directory, args.output)
 
 
@@ -429,6 +448,19 @@ def cmd_stm32_cmake(args: argparse.Namespace) -> None:
     integrate(args.directory)
 
 
+def cmd_stm32_sync(args: argparse.Namespace) -> None:
+    """libxr stm32 sync：STM32CubeMX 生成代码之后更新 LibXR 的生成结果（见 stm32_cubemx_sync）；
+    失败时以状态 1 退出。
+    libxr stm32 sync: bring the LibXR output up to date after STM32CubeMX generated the code
+    (see stm32_cubemx_sync); a failure exits with status 1.
+    """
+    from libxr.stm32_cubemx_sync import sync
+
+    code = sync(args.directory, after_cubemx=args.after_cubemx)
+    if code:
+        sys.exit(code)
+
+
 def cmd_stm32_flash_info(args: argparse.Namespace) -> None:
     """libxr stm32 flash-info：以 YAML 打印一个 STM32 型号的 Flash 布局。
     libxr stm32 flash-info: print the flash layout of an STM32 model as YAML.
@@ -520,6 +552,16 @@ def _add_parse(commands) -> None:
         help=tr(
             "output YAML file (default: .config.yaml in DIRECTORY)",
             "输出的 YAML 文件（默认：DIRECTORY 中的 .config.yaml）",
+        ),
+    )
+    parser.add_argument(
+        "--context",
+        default="",
+        help=tr(
+            "CubeMX context to parse, one core of a multicore project "
+            "(for example CortexM4 or CortexM7; default: all cores together)",
+            "要解析的 CubeMX 上下文，多核工程的一个核"
+            "（如 CortexM4 或 CortexM7；默认：所有核一起解析）",
         ),
     )
 
@@ -744,8 +786,8 @@ def _add_stm32_cubemx_gen(commands) -> None:
         commands,
         "cubemx-gen",
         tr(
-            "run STM32CubeMX in script mode to generate the project",
-            "以脚本模式运行 STM32CubeMX 生成工程",
+            "run STM32CubeMX (>= 6.19.0) in script mode to generate the project",
+            "以脚本模式运行 STM32CubeMX（>= 6.19.0）生成工程",
         ),
         cmd_stm32_cubemx_gen,
     )
@@ -803,8 +845,10 @@ def _add_stm32_cubemx_gen(commands) -> None:
         default=None,
         help=tr(
             "path that must exist after generation; may be repeated (default: Core/Inc and "
-            "Drivers)",
-            "生成后必须存在的路径，可重复给出（默认：Core/Inc 和 Drivers）",
+            "Drivers for single-core or each core's Core/Inc for multicore; with "
+            "--generate-code-dir, Inc and Src for single-core or each core's Inc)",
+            "生成后必须存在的路径，可重复给出（单核默认 Core/Inc 和 Drivers，多核检查各核 "
+            "Core/Inc；配合 --generate-code-dir 时单核为 Inc 和 Src，多核检查各核 Inc）",
         ),
     )
     parser.add_argument(
@@ -834,26 +878,26 @@ def _add_stm32_cubemx_gen(commands) -> None:
     parser.add_argument(
         "--silent",
         action="store_true",
-        help=tr("pass -s to STM32CubeMX", "向 STM32CubeMX 传入 -s"),
+        help=tr(
+            "kept for compatibility; STM32CubeMX now runs in -sj (--script-json) mode",
+            "保留兼容性；STM32CubeMX 现固定以 -sj（--script-json）模式运行",
+        ),
     )
     parser.add_argument(
         "--firmware",
         choices=("keep", "migrate"),
         default=None,
         help=tr(
-            "answer when the project was saved by another STM32CubeMX version: keep its "
-            "firmware package (Continue) or migrate the project (default: stop)",
-            "工程由另一版本的 STM32CubeMX 保存时的回答：keep 沿用它的固件包（Continue），"
-            "migrate 迁移工程（默认：停止）",
+            "kept for compatibility with legacy dialog invocations",
+            "保留兼容性（旧版弹窗处理参数）",
         ),
     )
     parser.add_argument(
         "--download",
         action="store_true",
         help=tr(
-            "let STM32CubeMX download a missing firmware package and accept its license "
-            "(default: stop)",
-            "允许 STM32CubeMX 下载缺少的固件包并接受其许可协议（默认：停止）",
+            "install the firmware package declared in .ioc via CubeMX swmgr before generating",
+            "生成前先通过 CubeMX swmgr 自动安装 .ioc 声明的固件包并接受许可协议",
         ),
     )
     parser.add_argument(
@@ -881,6 +925,33 @@ def _add_stm32_cmake(commands) -> None:
         cmd_stm32_cmake,
     )
     _add_project_directory(parser)
+
+
+def _add_stm32_sync(commands) -> None:
+    """加入 stm32 sync 子命令。
+    Add the stm32 sync subcommand.
+    """
+    parser = _command(
+        commands,
+        "sync",
+        tr(
+            "update the LibXR code after STM32CubeMX generated the project: parse, generate, "
+            "adjust the .ioc file for LibXR and update the CMake integration; STM32CubeMX runs "
+            "it after each code generation once `libxr stm32 setup` has registered it",
+            "STM32CubeMX 生成工程之后更新 LibXR 的代码：解析、生成、为 LibXR 调整 .ioc、更新 "
+            "CMake 集成；`libxr stm32 setup` 登记之后，STM32CubeMX 每次生成代码都会运行它",
+        ),
+        cmd_stm32_sync,
+    )
+    _add_project_directory(parser)
+    parser.add_argument(
+        "--after-cubemx",
+        action="store_true",
+        help=tr(
+            "called by the STM32CubeMX post-generation script",
+            "由 STM32CubeMX 的生成后脚本调用",
+        ),
+    )
 
 
 def _add_project_directory(parser) -> None:
@@ -1075,6 +1146,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_stm32_setup(stm32_commands)
     _add_stm32_cubemx_gen(stm32_commands)
     _add_stm32_cmake(stm32_commands)
+    _add_stm32_sync(stm32_commands)
     _add_stm32_flash_info(stm32_commands)
     _add_stm32_toolchain(stm32_commands)
     hpm = commands.add_parser(
